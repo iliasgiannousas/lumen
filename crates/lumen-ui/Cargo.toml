@@ -1,0 +1,21 @@
+[package]
+name = "lumen-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+lumen-lsp = { path = "../lumen-lsp" }
+lumen-term = { path = "../lumen-term" }
+wgpu = "30.0"
+winit = "0.30"
+glyphon = "0.12"
+pollster = "1.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+arboard = "3"
+nucleo-matcher = "0.3"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

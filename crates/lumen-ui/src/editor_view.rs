@@ -1,0 +1,2048 @@
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+
+use lumen_core::{
+    DEFAULT_SPLIT_RATIO, Document, HighlightKind, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, SplitAxis,
+    SyntaxHighlighter,
+};
+
+pub const SCROLL_BUFFER_LINES: usize = 8;
+pub const FONT_SIZE_LOGICAL: f32 = 14.0;
+pub const LINE_HEIGHT_LOGICAL: f32 = 20.0;
+pub const TOP_PAD_LOGICAL: f32 = 8.0;
+pub const BOTTOM_PAD_LOGICAL: f32 = 8.0;
+pub const GUTTER_PAD_X_LOGICAL: f32 = 12.0;
+pub const TEXT_PAD_X_LOGICAL: f32 = 12.0;
+pub const TAB_BAR_HEIGHT_LOGICAL: f32 = 28.0;
+pub const STATUS_BAR_HEIGHT_LOGICAL: f32 = 26.0;
+pub const STATUS_TEXT_PAD_X_LOGICAL: f32 = 12.0;
+pub const MONO_CELL_WIDTH_LOGICAL: f32 = 8.4;
+pub const GUTTER_DIFF_STRIP_W_LOGICAL: f32 = 4.0;
+pub const GUTTER_DIFF_BAR_W_LOGICAL: f32 = 3.0;
+pub const GUTTER_DIFF_DELETE_TICK_W_LOGICAL: f32 = 6.0;
+pub const GUTTER_DIFF_DELETE_TICK_H_LOGICAL: f32 = 2.0;
+pub const TERMINAL_DEFAULT_HEIGHT_LOGICAL: f32 = 220.0;
+pub const TERMINAL_MIN_HEIGHT_LOGICAL: f32 = 100.0;
+pub const TERMINAL_MAX_HEIGHT_RATIO: f32 = 0.55;
+pub const TERMINAL_HEADER_HEIGHT_LOGICAL: f32 = 24.0;
+pub const TERMINAL_RESIZE_HANDLE_LOGICAL: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTarget {
+    #[default]
+    Editor,
+    SidebarFiles,
+    ProjectSearchInput,
+    ProjectSearchResults,
+    Search,
+    Palette,
+    Terminal,
+}
+
+pub const SIDEBAR_DEFAULT_WIDTH_LOGICAL: f32 = 240.0;
+pub const SIDEBAR_MIN_WIDTH_LOGICAL: f32 = 160.0;
+pub const SIDEBAR_MAX_WIDTH_LOGICAL: f32 = 480.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneRect {
+    pub pane_rect_px: [f32; 4],
+    pub tab_bar: [f32; 4],
+    pub tab_bar_border: [f32; 4],
+    pub gutter: [f32; 4],
+    pub diff_strip: [f32; 4],
+    pub gutter_border: [f32; 4],
+    pub editor: [f32; 4],
+    pub status_hint: [f32; 4],
+    pub text_origin_x_px: f32,
+    pub editor_top_y_px: f32,
+    pub editor_bottom_y_px: f32,
+    pub gutter_w_px: f32,
+}
+
+impl PaneRect {
+    pub const fn zero() -> Self {
+        Self {
+            pane_rect_px: [0.0; 4],
+            tab_bar: [0.0; 4],
+            tab_bar_border: [0.0; 4],
+            gutter: [0.0; 4],
+            diff_strip: [0.0; 4],
+            gutter_border: [0.0; 4],
+            editor: [0.0; 4],
+            status_hint: [0.0; 4],
+            text_origin_x_px: 0.0,
+            editor_top_y_px: 0.0,
+            editor_bottom_y_px: 0.0,
+            gutter_w_px: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitDividerMetrics {
+    pub axis: SplitAxis,
+    pub line_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutMetrics {
+    pub screen_w_px: f32,
+    pub screen_h_px: f32,
+    pub scale_factor: f32,
+    pub tab_bar_h_px: f32,
+    pub editor_top_y_px: f32,
+    pub gutter_w_px: f32,
+    pub text_origin_x_px: f32,
+    pub editor_bottom_y_px: f32,
+    pub panes_bottom_y_px: f32,
+    pub status_h_px: f32,
+
+    pub sidebar_visible: bool,
+    pub show_line_numbers: bool,
+    pub show_status_bar: bool,
+    pub terminal_visible: bool,
+    pub sidebar_w_px: f32,
+    pub sidebar_rect_px: [f32; 4],
+    pub sidebar_border_rect_px: [f32; 4],
+    pub sidebar_resize_handle_rect_px: [f32; 4],
+    pub tab_bar_rect_px: [f32; 4],
+    pub gutter_rect_px: [f32; 4],
+    pub gutter_border_rect_px: [f32; 4],
+    pub editor_canvas_rect_px: [f32; 4],
+    pub status_bar_rect_px: [f32; 4],
+    pub terminal_rect_px: [f32; 4],
+    pub terminal_border_rect_px: [f32; 4],
+    pub terminal_header_rect_px: [f32; 4],
+    pub terminal_body_rect_px: [f32; 4],
+    pub terminal_resize_handle_rect_px: [f32; 4],
+
+    pub pane_count: usize,
+    pub panes: [PaneRect; 2],
+    pub split_divider: Option<SplitDividerMetrics>,
+    pub active_pane_index: usize,
+    pub sidebar_top_filler_rect_px: [f32; 4],
+}
+
+impl LayoutMetrics {
+    pub fn contains_sidebar(&self, x_px: f32, y_px: f32) -> bool {
+        self.sidebar_visible
+            && self.sidebar_w_px > 0.0
+            && rect_contains(self.sidebar_rect_px, x_px, y_px)
+    }
+
+    pub fn contains_sidebar_resize_handle(&self, x_px: f32, y_px: f32) -> bool {
+        self.sidebar_visible
+            && self.sidebar_w_px > 0.0
+            && rect_contains(self.sidebar_resize_handle_rect_px, x_px, y_px)
+    }
+
+    pub fn contains_editor_area(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        if self.pane_count > 1 {
+            return !self.contains_split_divider(x_px, y_px)
+                && (0..self.pane_count.min(2))
+                    .any(|idx| self.pane_editor_contains(idx, x_px, y_px));
+        }
+        let editor_left_x_px = self.gutter_rect_px[0];
+        x_px >= editor_left_x_px
+            && x_px < self.screen_w_px
+            && y_px >= self.editor_top_y_px
+            && y_px < self.panes[0].editor_bottom_y_px
+    }
+
+    pub fn contains_terminal(&self, x_px: f32, y_px: f32) -> bool {
+        self.terminal_visible && rect_contains(self.terminal_rect_px, x_px, y_px)
+    }
+
+    pub fn contains_terminal_body(&self, x_px: f32, y_px: f32) -> bool {
+        self.terminal_visible && rect_contains(self.terminal_body_rect_px, x_px, y_px)
+    }
+
+    pub fn contains_terminal_resize_handle(&self, x_px: f32, y_px: f32) -> bool {
+        self.terminal_visible && rect_contains(self.terminal_resize_handle_rect_px, x_px, y_px)
+    }
+
+    pub fn terminal_height_from_cursor(&self, y_px: f32) -> Option<f32> {
+        if !y_px.is_finite() || !self.scale_factor.is_finite() || self.scale_factor <= 0.0 {
+            return None;
+        }
+        let screen_h_logical = self.screen_h_px / self.scale_factor;
+        let max_logical =
+            (screen_h_logical * TERMINAL_MAX_HEIGHT_RATIO).max(TERMINAL_MIN_HEIGHT_LOGICAL);
+        let raw_logical = (self.editor_bottom_y_px - y_px) / self.scale_factor;
+        Some(raw_logical.clamp(TERMINAL_MIN_HEIGHT_LOGICAL, max_logical))
+    }
+
+    pub fn contains_split_divider(&self, x_px: f32, y_px: f32) -> bool {
+        self.split_divider
+            .is_some_and(|divider| rect_contains(divider.hit_rect_px, x_px, y_px))
+    }
+
+    pub fn pane_at(&self, x_px: f32, y_px: f32) -> Option<usize> {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return None;
+        }
+        (0..self.pane_count.min(2)).find(|&idx| rect_contains(self.panes[idx].pane_rect_px, x_px, y_px))
+    }
+
+    pub fn pane_editor_contains(&self, pane_idx: usize, x_px: f32, y_px: f32) -> bool {
+        if pane_idx >= self.pane_count.min(2) || !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let pane = &self.panes[pane_idx];
+        rect_contains(pane.pane_rect_px, x_px, y_px)
+            && y_px >= pane.editor_top_y_px
+            && y_px < pane.editor_bottom_y_px
+    }
+
+    pub fn split_ratio_from_cursor(&self, x_px: f32, y_px: f32) -> Option<f32> {
+        let divider = self.split_divider?;
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return None;
+        }
+        let editor_left_x_px = if self.sidebar_visible && self.sidebar_w_px > 0.0 {
+            self.sidebar_w_px + 1.0
+        } else {
+            0.0
+        };
+        let raw = match divider.axis {
+            SplitAxis::Vertical => {
+                let avail_w = self.screen_w_px - editor_left_x_px;
+                if avail_w <= 0.0 {
+                    return None;
+                }
+                (x_px - editor_left_x_px) / avail_w
+            }
+            SplitAxis::Horizontal => {
+                let avail_h = self.panes_bottom_y_px;
+                if avail_h <= 0.0 {
+                    return None;
+                }
+                y_px / avail_h
+            }
+        };
+        Some(raw.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO))
+    }
+}
+
+fn rect_contains(rect: [f32; 4], x_px: f32, y_px: f32) -> bool {
+    if !x_px.is_finite() || !y_px.is_finite() {
+        return false;
+    }
+    let [rx, ry, rw, rh] = rect;
+    rw > 0.0 && rh > 0.0 && x_px >= rx && x_px < rx + rw && y_px >= ry && y_px < ry + rh
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorView {
+    viewport_width_px: u32,
+    viewport_height_px: u32,
+    scale_factor: f64,
+    scroll_y_logical: f32,
+    font_size_logical: f32,
+    line_height_logical: f32,
+    sidebar_visible: bool,
+    sidebar_width_logical: f32,
+    show_line_numbers: bool,
+    show_status_bar: bool,
+    terminal_visible: bool,
+    terminal_height_logical: f32,
+}
+
+impl Default for EditorView {
+    fn default() -> Self {
+        Self::new(1280, 720, 1.0)
+    }
+}
+
+impl EditorView {
+    pub fn new(width_px: u32, height_px: u32, scale_factor: f64) -> Self {
+        Self {
+            viewport_width_px: width_px,
+            viewport_height_px: height_px,
+            scale_factor: sanitize_scale(scale_factor),
+            scroll_y_logical: 0.0,
+            font_size_logical: FONT_SIZE_LOGICAL,
+            line_height_logical: LINE_HEIGHT_LOGICAL,
+            sidebar_visible: false,
+            sidebar_width_logical: SIDEBAR_DEFAULT_WIDTH_LOGICAL,
+            show_line_numbers: true,
+            show_status_bar: true,
+            terminal_visible: false,
+            terminal_height_logical: TERMINAL_DEFAULT_HEIGHT_LOGICAL,
+        }
+    }
+
+    pub fn resize(&mut self, width_px: u32, height_px: u32, scale_factor: f64, total_lines: usize) {
+        self.viewport_width_px = width_px;
+        self.viewport_height_px = height_px;
+        self.scale_factor = sanitize_scale(scale_factor);
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn set_scale_factor(&mut self, scale_factor: f64, total_lines: usize) {
+        self.scale_factor = sanitize_scale(scale_factor);
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn viewport_size_px(&self) -> (u32, u32) {
+        (self.viewport_width_px, self.viewport_height_px)
+    }
+
+    pub fn scale_factor_f32(&self) -> f32 {
+        self.scale_factor as f32
+    }
+
+    pub fn scroll_y_logical(&self) -> f32 {
+        self.scroll_y_logical
+    }
+
+    pub fn font_size_logical(&self) -> f32 {
+        self.font_size_logical
+    }
+
+    pub fn line_height_logical(&self) -> f32 {
+        self.line_height_logical
+    }
+
+    pub fn mono_cell_width_logical(&self) -> f32 {
+        self.font_size_logical * (MONO_CELL_WIDTH_LOGICAL / FONT_SIZE_LOGICAL)
+    }
+
+    pub fn sidebar_visible(&self) -> bool {
+        self.sidebar_visible
+    }
+
+    pub fn sidebar_width_logical(&self) -> f32 {
+        self.sidebar_width_logical
+    }
+
+    pub fn show_line_numbers(&self) -> bool {
+        self.show_line_numbers
+    }
+
+    pub fn show_status_bar(&self) -> bool {
+        self.show_status_bar
+    }
+
+    pub fn set_sidebar(&mut self, visible: bool, width_logical: f32) {
+        self.sidebar_visible = visible;
+        self.sidebar_width_logical = if width_logical.is_finite() {
+            width_logical.clamp(SIDEBAR_MIN_WIDTH_LOGICAL, SIDEBAR_MAX_WIDTH_LOGICAL)
+        } else {
+            SIDEBAR_DEFAULT_WIDTH_LOGICAL
+        };
+    }
+
+    pub fn set_show_line_numbers(&mut self, show: bool) {
+        self.show_line_numbers = show;
+    }
+
+    pub fn set_show_status_bar(&mut self, show: bool, total_lines: usize) {
+        self.show_status_bar = show;
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn terminal_visible(&self) -> bool {
+        self.terminal_visible
+    }
+
+    pub fn terminal_height_logical(&self) -> f32 {
+        self.terminal_height_logical
+    }
+
+    pub fn set_terminal(&mut self, visible: bool, height_logical: f32) {
+        self.terminal_visible = visible;
+        self.terminal_height_logical =
+            if !height_logical.is_finite() || height_logical <= 0.0 {
+                TERMINAL_DEFAULT_HEIGHT_LOGICAL
+            } else {
+                height_logical.clamp(TERMINAL_MIN_HEIGHT_LOGICAL, 800.0)
+            };
+    }
+
+    pub fn set_font_metrics(&mut self, font_size: f32, line_height: f32, total_lines: usize) {
+        self.font_size_logical = if !font_size.is_finite() || font_size <= 0.0 {
+            18.0
+        } else {
+            font_size.clamp(8.0, 48.0)
+        };
+        self.line_height_logical = if !line_height.is_finite() || line_height <= 0.0 {
+            26.0
+        } else {
+            line_height.clamp(10.0, 72.0)
+        };
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn gutter_digits(total_lines: usize) -> usize {
+        let lines = total_lines.max(1);
+        (lines.ilog10() as usize + 1).max(3)
+    }
+
+    pub fn gutter_width_logical(total_lines: usize) -> f32 {
+        Self::gutter_width_logical_for_cell(total_lines, MONO_CELL_WIDTH_LOGICAL)
+    }
+
+    pub fn gutter_width_logical_for_cell(total_lines: usize, cell_w_logical: f32) -> f32 {
+        Self::gutter_digits(total_lines) as f32 * cell_w_logical
+            + GUTTER_PAD_X_LOGICAL * 2.0
+            + GUTTER_DIFF_STRIP_W_LOGICAL
+    }
+
+    pub fn metrics(&self, total_lines: usize) -> LayoutMetrics {
+        self.metrics_for_panes(None, [total_lines, total_lines])
+    }
+
+    pub fn metrics_for_panes(
+        &self,
+        split: Option<(SplitAxis, f32, usize)>,
+        total_lines: [usize; 2],
+    ) -> LayoutMetrics {
+        let scale = self.scale_factor_f32();
+        let screen_w_px = self.viewport_width_px as f32;
+        let screen_h_px = self.viewport_height_px as f32;
+        let tab_bar_h_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
+        let editor_top_y_px = tab_bar_h_px;
+
+        let status_h_px = if self.show_status_bar {
+            (STATUS_BAR_HEIGHT_LOGICAL * scale)
+                .round()
+                .min((screen_h_px - tab_bar_h_px).max(0.0))
+        } else {
+            0.0
+        };
+        let editor_bottom_y_px = (screen_h_px - status_h_px).max(editor_top_y_px);
+        let status_bar_rect_px = [0.0, editor_bottom_y_px, screen_w_px, status_h_px];
+        let editor_h_px = (editor_bottom_y_px - editor_top_y_px).max(0.0);
+
+        let sidebar_w_px = if self.sidebar_visible && screen_w_px > 1.0 {
+            (self
+                .sidebar_width_logical
+                .clamp(SIDEBAR_MIN_WIDTH_LOGICAL, SIDEBAR_MAX_WIDTH_LOGICAL)
+                * scale)
+                .round()
+                .min((screen_w_px - 1.0).max(0.0))
+        } else {
+            0.0
+        };
+        let has_sidebar = self.sidebar_visible && sidebar_w_px > 0.0;
+        let sidebar_rect_px = [0.0, editor_top_y_px, sidebar_w_px, editor_h_px];
+        let sidebar_border_rect_px = if has_sidebar {
+            [sidebar_w_px, editor_top_y_px, 1.0, editor_h_px]
+        } else {
+            [0.0; 4]
+        };
+        let sidebar_resize_handle_rect_px = if has_sidebar {
+            [
+                (sidebar_w_px - 2.0 * scale).max(0.0),
+                editor_top_y_px,
+                4.0 * scale,
+                editor_h_px,
+            ]
+        } else {
+            [0.0; 4]
+        };
+        let editor_left_x_px = if has_sidebar { sidebar_w_px + 1.0 } else { 0.0 };
+        let cell_w = self.mono_cell_width_logical();
+
+        let avail_workspace_px = (editor_bottom_y_px - editor_top_y_px).max(0.0);
+        let screen_h_logical = (screen_h_px / scale).max(0.0);
+        let max_term_logical =
+            (screen_h_logical * TERMINAL_MAX_HEIGHT_RATIO).max(TERMINAL_MIN_HEIGHT_LOGICAL);
+        let desired_term_h_px = (self
+            .terminal_height_logical
+            .clamp(TERMINAL_MIN_HEIGHT_LOGICAL, max_term_logical)
+            * scale)
+            .round();
+        let terminal_h_px = if self.terminal_visible {
+            desired_term_h_px.min(avail_workspace_px)
+        } else {
+            0.0
+        };
+        let panes_bottom_y_px = (editor_bottom_y_px - terminal_h_px).max(editor_top_y_px);
+        let term_avail_w = (screen_w_px - editor_left_x_px).max(0.0);
+        let term_border_h = if terminal_h_px >= 1.0 { 1.0 } else { 0.0 };
+        let term_header_h_px = (TERMINAL_HEADER_HEIGHT_LOGICAL * scale)
+            .round()
+            .min((terminal_h_px - term_border_h).max(0.0));
+        let term_body_h_px = (terminal_h_px - term_border_h - term_header_h_px).max(0.0);
+
+        let terminal_rect_px = [editor_left_x_px, panes_bottom_y_px, term_avail_w, terminal_h_px];
+        let terminal_border_rect_px =
+            [editor_left_x_px, panes_bottom_y_px, term_avail_w, term_border_h];
+        let terminal_header_rect_px = [
+            editor_left_x_px,
+            panes_bottom_y_px + term_border_h,
+            term_avail_w,
+            term_header_h_px,
+        ];
+        let terminal_body_rect_px = [
+            editor_left_x_px,
+            panes_bottom_y_px + term_border_h + term_header_h_px,
+            term_avail_w,
+            term_body_h_px,
+        ];
+        let terminal_resize_handle_rect_px = [
+            editor_left_x_px,
+            (panes_bottom_y_px - 2.0 * scale).max(0.0),
+            term_avail_w,
+            if self.terminal_visible && terminal_h_px > 0.0 {
+                TERMINAL_RESIZE_HANDLE_LOGICAL * scale
+            } else {
+                0.0
+            },
+        ];
+
+        let build_pane = |pane_rect_px: [f32; 4],
+                          pane_total_lines: usize,
+                          tab_bar_override: Option<[f32; 4]>|
+         -> PaneRect {
+            let [px, py, pw, ph] = pane_rect_px;
+            let pw = pw.max(0.0);
+            let ph = ph.max(0.0);
+            let pane_tab_h = tab_bar_h_px.min(ph);
+            let tab_bar = tab_bar_override.unwrap_or([px, py, pw, pane_tab_h]);
+            let border_h = if tab_bar[3] >= 1.0 {
+                1.0
+            } else {
+                tab_bar[3].max(0.0)
+            };
+            let tab_bar_border = [
+                tab_bar[0],
+                tab_bar[1] + (tab_bar[3] - border_h).max(0.0),
+                tab_bar[2],
+                border_h,
+            ];
+            let pane_editor_top = py + pane_tab_h;
+            let pane_editor_bottom = py + ph;
+            let pane_editor_h = (pane_editor_bottom - pane_editor_top).max(0.0);
+            let gutter_w_px = if self.show_line_numbers {
+                (Self::gutter_width_logical_for_cell(pane_total_lines, cell_w) * scale)
+                    .round()
+                    .min(pw)
+            } else {
+                0.0
+            };
+            let gutter = [px, pane_editor_top, gutter_w_px, pane_editor_h];
+            let diff_strip = if self.show_line_numbers && gutter_w_px > 0.0 {
+                let strip_w_px = (GUTTER_DIFF_STRIP_W_LOGICAL * scale)
+                    .round()
+                    .min(gutter_w_px);
+                [
+                    px + gutter_w_px - strip_w_px,
+                    pane_editor_top,
+                    strip_w_px,
+                    pane_editor_h,
+                ]
+            } else {
+                [0.0; 4]
+            };
+            let gutter_border_x = px + gutter_w_px;
+            let gutter_border_w = if self.show_line_numbers && gutter_border_x < px + pw {
+                1.0
+            } else {
+                0.0
+            };
+            let gutter_border = [gutter_border_x, pane_editor_top, gutter_border_w, pane_editor_h];
+            let canvas_x = gutter_border_x + gutter_border_w;
+            let canvas_w = ((px + pw) - canvas_x).max(0.0);
+            let editor = [canvas_x, pane_editor_top, canvas_w, pane_editor_h];
+            let text_origin_x_px = canvas_x + (TEXT_PAD_X_LOGICAL * scale).round();
+            let status_hint = [px, pane_editor_bottom, pw, 0.0];
+
+            PaneRect {
+                pane_rect_px: [px, py, pw, ph],
+                tab_bar,
+                tab_bar_border,
+                gutter,
+                diff_strip,
+                gutter_border,
+                editor,
+                status_hint,
+                text_origin_x_px,
+                editor_top_y_px: pane_editor_top,
+                editor_bottom_y_px: pane_editor_bottom,
+                gutter_w_px,
+            }
+        };
+
+        if let Some((axis, raw_ratio, active_pane)) = split {
+            let ratio = if raw_ratio.is_finite() {
+                raw_ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+            } else {
+                DEFAULT_SPLIT_RATIO
+            };
+            let active_pane_index = active_pane.min(1);
+            let sidebar_top_filler_rect_px = if has_sidebar {
+                [0.0, 0.0, sidebar_w_px, tab_bar_h_px]
+            } else {
+                [0.0; 4]
+            };
+
+            let avail_x = editor_left_x_px;
+            let avail_w = (screen_w_px - editor_left_x_px).max(0.0);
+            let avail_h = panes_bottom_y_px.max(0.0);
+
+            let (pane0_rect, pane1_rect, split_divider) = match axis {
+                SplitAxis::Vertical => {
+                    let divider_w = if avail_w >= 1.0 { 1.0 } else { 0.0 };
+                    let usable_w = (avail_w - divider_w).max(0.0);
+                    let p0_w = (usable_w * ratio).round().min(usable_w);
+                    let divider_x = avail_x + p0_w;
+                    let p1_x = divider_x + divider_w;
+                    let p1_w = (avail_x + avail_w - p1_x).max(0.0);
+
+                    let hit_x = (divider_x - 2.0 * scale).max(avail_x);
+                    let hit_right = (divider_x + 2.0 * scale).min(avail_x + avail_w);
+                    let hit_rect_px = [hit_x, 0.0, (hit_right - hit_x).max(0.0), avail_h];
+                    let divider = SplitDividerMetrics {
+                        axis,
+                        line_rect_px: [divider_x, 0.0, divider_w, avail_h],
+                        hit_rect_px,
+                    };
+                    (
+                        [avail_x, 0.0, p0_w, avail_h],
+                        [p1_x, 0.0, p1_w, avail_h],
+                        Some(divider),
+                    )
+                }
+                SplitAxis::Horizontal => {
+                    let divider_h = if avail_h >= 1.0 { 1.0 } else { 0.0 };
+                    let usable_h = (avail_h - divider_h).max(0.0);
+                    let p0_h = (usable_h * ratio).round().min(usable_h);
+                    let divider_y = p0_h;
+                    let p1_y = divider_y + divider_h;
+                    let p1_h = (avail_h - p1_y).max(0.0);
+
+                    let hit_y = (divider_y - 2.0 * scale).max(0.0);
+                    let hit_bottom = (divider_y + 2.0 * scale).min(avail_h);
+                    let hit_rect_px = [avail_x, hit_y, avail_w, (hit_bottom - hit_y).max(0.0)];
+                    let divider = SplitDividerMetrics {
+                        axis,
+                        line_rect_px: [avail_x, divider_y, avail_w, divider_h],
+                        hit_rect_px,
+                    };
+                    (
+                        [avail_x, 0.0, avail_w, p0_h],
+                        [avail_x, p1_y, avail_w, p1_h],
+                        Some(divider),
+                    )
+                }
+            };
+
+            let p0 = build_pane(pane0_rect, total_lines[0], None);
+            let p1 = build_pane(pane1_rect, total_lines[1], None);
+            let active = if active_pane_index == 0 { p0 } else { p1 };
+
+            LayoutMetrics {
+                screen_w_px,
+                screen_h_px,
+                scale_factor: scale,
+                tab_bar_h_px,
+                editor_top_y_px,
+                gutter_w_px: active.gutter_w_px,
+                text_origin_x_px: active.text_origin_x_px,
+                editor_bottom_y_px,
+                panes_bottom_y_px,
+                status_h_px,
+                sidebar_visible: self.sidebar_visible,
+                show_line_numbers: self.show_line_numbers,
+                show_status_bar: self.show_status_bar,
+                terminal_visible: self.terminal_visible,
+                sidebar_w_px,
+                sidebar_rect_px,
+                sidebar_border_rect_px,
+                sidebar_resize_handle_rect_px,
+                tab_bar_rect_px: active.tab_bar,
+                gutter_rect_px: active.gutter,
+                gutter_border_rect_px: active.gutter_border,
+                editor_canvas_rect_px: active.editor,
+                status_bar_rect_px,
+                terminal_rect_px,
+                terminal_border_rect_px,
+                terminal_header_rect_px,
+                terminal_body_rect_px,
+                terminal_resize_handle_rect_px,
+                pane_count: 2,
+                panes: [p0, p1],
+                split_divider,
+                active_pane_index,
+                sidebar_top_filler_rect_px,
+            }
+        } else {
+            let tab_bar_rect_px = [0.0, 0.0, screen_w_px, tab_bar_h_px];
+            let pane0_rect = [
+                editor_left_x_px,
+                0.0,
+                (screen_w_px - editor_left_x_px).max(0.0),
+                panes_bottom_y_px,
+            ];
+            let p0 = build_pane(pane0_rect, total_lines[0], Some(tab_bar_rect_px));
+
+            LayoutMetrics {
+                screen_w_px,
+                screen_h_px,
+                scale_factor: scale,
+                tab_bar_h_px,
+                editor_top_y_px,
+                gutter_w_px: p0.gutter_w_px,
+                text_origin_x_px: p0.text_origin_x_px,
+                editor_bottom_y_px,
+                panes_bottom_y_px,
+                status_h_px,
+                sidebar_visible: self.sidebar_visible,
+                show_line_numbers: self.show_line_numbers,
+                show_status_bar: self.show_status_bar,
+                terminal_visible: self.terminal_visible,
+                sidebar_w_px,
+                sidebar_rect_px,
+                sidebar_border_rect_px,
+                sidebar_resize_handle_rect_px,
+                tab_bar_rect_px,
+                gutter_rect_px: p0.gutter,
+                gutter_border_rect_px: p0.gutter_border,
+                editor_canvas_rect_px: p0.editor,
+                status_bar_rect_px,
+                terminal_rect_px,
+                terminal_border_rect_px,
+                terminal_header_rect_px,
+                terminal_body_rect_px,
+                terminal_resize_handle_rect_px,
+                pane_count: 1,
+                panes: [p0, PaneRect::zero()],
+                split_divider: None,
+                active_pane_index: 0,
+                sidebar_top_filler_rect_px: [0.0; 4],
+            }
+        }
+    }
+
+    pub fn editor_height_logical_for_pane(&self, pane: &PaneRect) -> f32 {
+        let scale = self.scale_factor_f32();
+        ((pane.editor_bottom_y_px - pane.editor_top_y_px).max(0.0)) / scale
+    }
+
+    pub fn max_scroll_logical_for_height(&self, editor_h_logical: f32, total_lines: usize) -> f32 {
+        let total = total_lines.max(1);
+        let content_height =
+            TOP_PAD_LOGICAL + total as f32 * self.line_height_logical + BOTTOM_PAD_LOGICAL;
+        (content_height - editor_h_logical.max(0.0)).max(0.0)
+    }
+
+    pub fn clamp_scroll_for_pane(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+    ) -> f32 {
+        let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        let max_scroll = self
+            .max_scroll_logical_for_height(self.editor_height_logical_for_pane(pane), total_lines);
+        if !max_scroll.is_finite() {
+            return 0.0;
+        }
+        sy.clamp(0.0, max_scroll.max(0.0))
+    }
+
+    pub fn scroll_wheel_lines_for_pane(
+        &self,
+        scroll_y: f32,
+        lines_delta_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+    ) -> f32 {
+        let base = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        if !lines_delta_y.is_finite() {
+            return self.clamp_scroll_for_pane(base, pane, total_lines);
+        }
+        let next = base - lines_delta_y * 3.0 * self.line_height_logical;
+        self.clamp_scroll_for_pane(next, pane, total_lines)
+    }
+
+    pub fn scroll_wheel_pixels_for_pane(
+        &self,
+        scroll_y: f32,
+        pixel_delta_y: f64,
+        pane: &PaneRect,
+        total_lines: usize,
+    ) -> f32 {
+        let base = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        if !pixel_delta_y.is_finite() {
+            return self.clamp_scroll_for_pane(base, pane, total_lines);
+        }
+        let delta_logical = -(pixel_delta_y as f32) / self.scale_factor_f32();
+        self.clamp_scroll_for_pane(base + delta_logical, pane, total_lines)
+    }
+
+    pub fn visible_line_range_for_pane(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+    ) -> Range<usize> {
+        let total = total_lines.max(1);
+        let editor_h = self.editor_height_logical_for_pane(pane);
+        if editor_h <= 0.0 {
+            return 0..0;
+        }
+        let sy = if scroll_y.is_finite() {
+            scroll_y.max(0.0)
+        } else {
+            0.0
+        };
+        let top_content = sy - TOP_PAD_LOGICAL;
+        let bottom_content = sy + editor_h - TOP_PAD_LOGICAL;
+        if bottom_content <= 0.0 {
+            return 0..0;
+        }
+
+        let first = (top_content / self.line_height_logical)
+            .floor()
+            .max(0.0) as usize;
+        let first = first.min(total);
+        let last = (bottom_content / self.line_height_logical)
+            .ceil()
+            .max(0.0) as usize;
+        let last = last.clamp(first, total);
+        first..last
+    }
+
+    pub fn ensure_cursor_visible_in_pane(
+        &self,
+        scroll_y: f32,
+        cursor_line: usize,
+        pane: &PaneRect,
+        total_lines: usize,
+    ) -> f32 {
+        let mut sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        let visible_h = self.editor_height_logical_for_pane(pane);
+        if visible_h <= 0.0 {
+            return self.clamp_scroll_for_pane(sy, pane, total_lines);
+        }
+        let clamped_line = cursor_line.min(total_lines.saturating_sub(1));
+        let line_top = TOP_PAD_LOGICAL + clamped_line as f32 * self.line_height_logical;
+        let line_bottom = line_top + self.line_height_logical;
+
+        if line_top - TOP_PAD_LOGICAL < sy && clamped_line == 0 {
+            sy = 0.0;
+        } else if line_top < sy {
+            sy = line_top;
+        } else if line_bottom > sy + visible_h {
+            sy = line_bottom - visible_h;
+        }
+        self.clamp_scroll_for_pane(sy, pane, total_lines)
+    }
+
+    pub fn center_on_line_in_pane(
+        &self,
+        pane: &PaneRect,
+        line: usize,
+        total_lines: usize,
+    ) -> f32 {
+        let clamped_line = line.min(total_lines.saturating_sub(1));
+        let visible_h = self.editor_height_logical_for_pane(pane);
+        let sy = TOP_PAD_LOGICAL
+            + (clamped_line as f32 + 0.5) * self.line_height_logical
+            - visible_h * 0.5;
+        self.clamp_scroll_for_pane(sy, pane, total_lines)
+    }
+
+    pub fn text_area_top_px_for_pane(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        first_visible_line: usize,
+    ) -> f32 {
+        let scale = self.scale_factor_f32();
+        let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        pane.editor_top_y_px
+            + (TOP_PAD_LOGICAL + first_visible_line as f32 * self.line_height_logical - sy)
+                * scale
+    }
+
+    pub fn caret_rect_px_in_pane(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        cursor_line: usize,
+        cursor_advance_logical: f32,
+        caret_w_logical: f32,
+    ) -> Option<[f32; 4]> {
+        let pane_right_x = pane.editor[0] + pane.editor[2];
+        if pane.editor_bottom_y_px <= pane.editor_top_y_px
+            || pane_right_x <= pane.text_origin_x_px
+            || !caret_w_logical.is_finite()
+            || caret_w_logical <= 0.0
+        {
+            return None;
+        }
+
+        let scale = self.scale_factor_f32();
+        let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        let y_unclipped = pane.editor_top_y_px
+            + (TOP_PAD_LOGICAL + cursor_line as f32 * self.line_height_logical - sy) * scale;
+        let h_unclipped = self.line_height_logical * scale;
+
+        let y_start = y_unclipped.max(pane.editor_top_y_px);
+        let y_end = (y_unclipped + h_unclipped).min(pane.editor_bottom_y_px);
+        if y_end <= y_start {
+            return None;
+        }
+
+        let caret_w = (caret_w_logical * scale).round().max(1.0);
+        let adv = if cursor_advance_logical.is_finite() {
+            cursor_advance_logical.max(0.0)
+        } else {
+            0.0
+        };
+        let x = pane.text_origin_x_px + adv * scale;
+        if x + caret_w <= pane.text_origin_x_px || x >= pane_right_x {
+            return None;
+        }
+
+        let x_clipped = x.max(pane.text_origin_x_px);
+        let w_clipped = (x + caret_w).min(pane_right_x) - x_clipped;
+        if w_clipped <= 0.0 {
+            return None;
+        }
+
+        Some([x_clipped, y_start, w_clipped, y_end - y_start])
+    }
+
+    pub fn editor_bottom_logical(&self) -> f32 {
+        let scale = self.scale_factor_f32();
+        let screen_h_px = self.viewport_height_px as f32;
+        let status_h_px = if self.show_status_bar {
+            (STATUS_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px)
+        } else {
+            0.0
+        };
+        ((screen_h_px - status_h_px).max(0.0)) / scale
+    }
+
+    pub fn editor_height_logical(&self) -> f32 {
+        let scale = self.scale_factor_f32();
+        let screen_h_px = self.viewport_height_px as f32;
+        let tab_bar_h_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
+        let status_h_px = if self.show_status_bar {
+            (STATUS_BAR_HEIGHT_LOGICAL * scale)
+                .round()
+                .min((screen_h_px - tab_bar_h_px).max(0.0))
+        } else {
+            0.0
+        };
+        let editor_bottom_y_px = (screen_h_px - status_h_px).max(tab_bar_h_px);
+        let avail_workspace_px = (editor_bottom_y_px - tab_bar_h_px).max(0.0);
+        let screen_h_logical = (screen_h_px / scale).max(0.0);
+        let max_term_logical =
+            (screen_h_logical * TERMINAL_MAX_HEIGHT_RATIO).max(TERMINAL_MIN_HEIGHT_LOGICAL);
+        let desired_term_h_px = (self
+            .terminal_height_logical
+            .clamp(TERMINAL_MIN_HEIGHT_LOGICAL, max_term_logical)
+            * scale)
+            .round();
+        let terminal_h_px = if self.terminal_visible {
+            desired_term_h_px.min(avail_workspace_px)
+        } else {
+            0.0
+        };
+        let panes_bottom_y_px = (editor_bottom_y_px - terminal_h_px).max(tab_bar_h_px);
+        ((panes_bottom_y_px - tab_bar_h_px).max(0.0)) / scale
+    }
+
+    pub fn set_scroll_y_logical(&mut self, scroll_y: f32, total_lines: usize) {
+        self.scroll_y_logical = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn max_scroll_logical(&self, total_lines: usize) -> f32 {
+        let total = total_lines.max(1);
+        let content_height =
+            TOP_PAD_LOGICAL + total as f32 * self.line_height_logical + BOTTOM_PAD_LOGICAL;
+        (content_height - self.editor_height_logical()).max(0.0)
+    }
+
+    pub fn clamp_scroll(&mut self, total_lines: usize) {
+        if !self.scroll_y_logical.is_finite() {
+            self.scroll_y_logical = 0.0;
+        }
+        let max_scroll = self.max_scroll_logical(total_lines);
+        if !max_scroll.is_finite() {
+            self.scroll_y_logical = 0.0;
+            return;
+        }
+        self.scroll_y_logical = self.scroll_y_logical.clamp(0.0, max_scroll.max(0.0));
+    }
+
+    pub fn scroll_by_logical(&mut self, delta_logical: f32, total_lines: usize) {
+        if !delta_logical.is_finite() {
+            return;
+        }
+        self.scroll_y_logical += delta_logical;
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn scroll_wheel_lines(&mut self, lines_delta_y: f32, total_lines: usize) {
+        self.scroll_by_logical(
+            -lines_delta_y * 3.0 * self.line_height_logical,
+            total_lines,
+        );
+    }
+
+    pub fn scroll_wheel_pixels(&mut self, pixel_delta_y: f64, total_lines: usize) {
+        let delta_logical = -(pixel_delta_y as f32) / self.scale_factor_f32();
+        self.scroll_by_logical(delta_logical, total_lines);
+    }
+
+    pub fn ensure_cursor_visible(&mut self, cursor_line: usize, total_lines: usize) {
+        let visible_h = self.editor_height_logical();
+        if visible_h <= 0.0 {
+            self.clamp_scroll(total_lines);
+            return;
+        }
+        let clamped_line = cursor_line.min(total_lines.saturating_sub(1));
+        let line_top = TOP_PAD_LOGICAL + clamped_line as f32 * self.line_height_logical;
+        let line_bottom = line_top + self.line_height_logical;
+
+        if line_top - TOP_PAD_LOGICAL < self.scroll_y_logical && clamped_line == 0 {
+            self.scroll_y_logical = 0.0;
+        } else if line_top < self.scroll_y_logical {
+            self.scroll_y_logical = line_top;
+        } else if line_bottom > self.scroll_y_logical + visible_h {
+            self.scroll_y_logical = line_bottom - visible_h;
+        }
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn center_on_line(&mut self, line: usize, total_lines: usize) {
+        let clamped_line = line.min(total_lines.saturating_sub(1));
+        self.scroll_y_logical = TOP_PAD_LOGICAL
+            + (clamped_line as f32 + 0.5) * self.line_height_logical
+            - self.editor_height_logical() * 0.5;
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn visible_line_range(&self, total_lines: usize) -> Range<usize> {
+        let total = total_lines.max(1);
+        let editor_h = self.editor_height_logical();
+        if editor_h <= 0.0 {
+            return 0..0;
+        }
+
+        let top_content = self.scroll_y_logical - TOP_PAD_LOGICAL;
+        let bottom_content = self.scroll_y_logical + editor_h - TOP_PAD_LOGICAL;
+        if bottom_content <= 0.0 {
+            return 0..0;
+        }
+
+        let first = (top_content / self.line_height_logical)
+            .floor()
+            .max(0.0) as usize;
+        let first = first.min(total);
+        let last = (bottom_content / self.line_height_logical)
+            .ceil()
+            .max(0.0) as usize;
+        let last = last.clamp(first, total);
+        first..last
+    }
+
+    pub fn text_area_top_px(&self, first_visible_line: usize) -> f32 {
+        let scale = self.scale_factor_f32();
+        let screen_h_px = self.viewport_height_px as f32;
+        let editor_top_y_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
+        editor_top_y_px
+            + (TOP_PAD_LOGICAL + first_visible_line as f32 * self.line_height_logical
+                - self.scroll_y_logical)
+                * scale
+    }
+
+    pub fn caret_rect_px(
+        &self,
+        cursor_line: usize,
+        cursor_advance_logical: f32,
+        total_lines: usize,
+    ) -> Option<[f32; 4]> {
+        let metrics = self.metrics(total_lines);
+        if metrics.panes_bottom_y_px <= metrics.editor_top_y_px
+            || metrics.screen_w_px <= metrics.text_origin_x_px
+        {
+            return None;
+        }
+
+        let scale = metrics.scale_factor;
+        let y_unclipped = metrics.editor_top_y_px
+            + (TOP_PAD_LOGICAL + cursor_line as f32 * self.line_height_logical
+                - self.scroll_y_logical)
+                * scale;
+        let h_unclipped = self.line_height_logical * scale;
+
+        let y_start = y_unclipped.max(metrics.editor_top_y_px);
+        let y_end = (y_unclipped + h_unclipped).min(metrics.panes_bottom_y_px);
+        if y_end <= y_start {
+            return None;
+        }
+
+        let caret_w = (2.0 * scale).max(2.0).round();
+        let x = metrics.text_origin_x_px + cursor_advance_logical.max(0.0) * scale;
+        if x + caret_w <= metrics.text_origin_x_px || x >= metrics.screen_w_px {
+            return None;
+        }
+
+        let x_clipped = x.max(metrics.text_origin_x_px);
+        let w_clipped = (x + caret_w).min(metrics.screen_w_px) - x_clipped;
+        if w_clipped <= 0.0 {
+            return None;
+        }
+
+        Some([x_clipped, y_start, w_clipped, y_end - y_start])
+    }
+
+    pub fn is_in_editor_canvas(&self, total_lines: usize, y_px: f64) -> bool {
+        let metrics = self.metrics(total_lines);
+        let y = y_px as f32;
+        y >= metrics.editor_top_y_px && y < metrics.panes_bottom_y_px
+    }
+
+    pub fn is_in_editor_area(&self, total_lines: usize, x_px: f64, y_px: f64) -> bool {
+        self.metrics(total_lines)
+            .contains_editor_area(x_px as f32, y_px as f32)
+    }
+
+    pub fn pixel_to_line_col(&self, doc: &Document, x_px: f64, y_px: f64) -> (usize, usize) {
+        let total_lines = doc.len_lines().max(1);
+        let metrics = self.metrics(total_lines);
+        let scale = metrics.scale_factor.max(0.1);
+        let rel_y_logical =
+            (y_px as f32 - metrics.editor_top_y_px) / scale + self.scroll_y_logical - TOP_PAD_LOGICAL;
+        let line = if rel_y_logical <= 0.0 {
+            0
+        } else {
+            (rel_y_logical / self.line_height_logical).floor() as usize
+        }
+        .min(total_lines - 1);
+
+        let rel_x_logical = ((x_px as f32 - metrics.text_origin_x_px) / scale).max(0.0);
+        let line_len = doc.line_len_chars(line);
+        let cell_w = self.mono_cell_width_logical();
+        let col = ((rel_x_logical / cell_w).round() as usize).min(line_len);
+        (line, col)
+    }
+
+    pub fn pixel_to_char_index(&self, doc: &Document, x_px: f64, y_px: f64) -> usize {
+        let (line, col) = self.pixel_to_line_col(doc, x_px, y_px);
+        doc.rope().line_to_char(line) + col
+    }
+
+    pub fn pixel_to_line_col_in_pane(
+        &self,
+        pane: &PaneRect,
+        scroll_y: f32,
+        doc: &Document,
+        x_px: f64,
+        y_px: f64,
+    ) -> (usize, usize) {
+        let total_lines = doc.len_lines().max(1);
+        let scale = self.scale_factor_f32().max(0.1);
+        let sy = if scroll_y.is_finite() {
+            scroll_y.max(0.0)
+        } else {
+            0.0
+        };
+        let rel_y_logical =
+            (y_px as f32 - pane.editor_top_y_px) / scale + sy - TOP_PAD_LOGICAL;
+        let line = if rel_y_logical <= 0.0 {
+            0
+        } else {
+            (rel_y_logical / self.line_height_logical).floor() as usize
+        }
+        .min(total_lines - 1);
+
+        let rel_x_logical = ((x_px as f32 - pane.text_origin_x_px) / scale).max(0.0);
+        let line_len = doc.line_len_chars(line);
+        let cell_w = self.mono_cell_width_logical();
+        let col = ((rel_x_logical / cell_w).round() as usize).min(line_len);
+        (line, col)
+    }
+
+    pub fn pixel_to_char_index_in_pane(
+        &self,
+        pane: &PaneRect,
+        scroll_y: f32,
+        doc: &Document,
+        x_px: f64,
+        y_px: f64,
+    ) -> usize {
+        let (line, col) = self.pixel_to_line_col_in_pane(pane, scroll_y, doc, x_px, y_px);
+        doc.rope().line_to_char(line) + col
+    }
+}
+
+pub fn buffered_line_range(
+    visible: Range<usize>,
+    total_lines: usize,
+    buffer_lines: usize,
+) -> Range<usize> {
+    if visible.is_empty() || total_lines == 0 {
+        return 0..0;
+    }
+    let start = visible.start.min(total_lines).saturating_sub(buffer_lines);
+    let end = visible.end.saturating_add(buffer_lines).min(total_lines);
+    start..end
+}
+
+pub fn slice_visible_strings(doc: &Document, range: Range<usize>) -> (String, String) {
+    if range.is_empty() {
+        return (String::new(), String::new());
+    }
+    let digits = EditorView::gutter_digits(doc.len_lines());
+    let mut gutter = String::with_capacity(range.len() * (digits + 1));
+    let mut body = String::with_capacity(range.len() * 32);
+
+    for (idx, line_idx) in range.enumerate() {
+        if idx > 0 {
+            gutter.push('\n');
+            body.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(gutter, "{:>width$}", line_idx + 1, width = digits);
+        if let Some(line) = doc.line_str(line_idx) {
+            body.push_str(&line);
+        }
+    }
+    (gutter, body)
+}
+
+/// Builds the visible/buffered body string (`\n`-joined) and UTF-8 byte spans
+/// `(Range<usize>, HighlightKind)` aligned with `body`, plus the line-number gutter string.
+pub fn build_visible_rich_spans(
+    doc: &Document,
+    range: Range<usize>,
+    highlighter: &mut SyntaxHighlighter,
+) -> (String, String, Vec<(Range<usize>, HighlightKind)>) {
+    let total_lines = doc.len_lines();
+    let start_line = range.start.min(total_lines);
+    let end_line = range.end.min(total_lines);
+    if start_line >= end_line {
+        return (String::new(), String::new(), Vec::new());
+    }
+
+    let line_count = end_line - start_line;
+    let digits = EditorView::gutter_digits(total_lines);
+    let mut gutter = String::with_capacity(line_count * (digits + 1));
+    let mut body = String::with_capacity(line_count * 32);
+    let mut line_lengths = Vec::with_capacity(line_count);
+
+    for (idx, line_idx) in (start_line..end_line).enumerate() {
+        if idx > 0 {
+            gutter.push('\n');
+            body.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(gutter, "{:>width$}", line_idx + 1, width = digits);
+        if let Some(line) = doc.line_str(line_idx) {
+            line_lengths.push(line.len());
+            body.push_str(&line);
+        } else {
+            line_lengths.push(0);
+        }
+    }
+
+    if body.is_empty() {
+        return (gutter, body, Vec::new());
+    }
+
+    let per_line = highlighter.highlight_line_spans(doc, start_line..end_line);
+    let mut spans = Vec::with_capacity(line_count * 4);
+    let mut offset = 0usize;
+
+    for (idx, &line_len) in line_lengths.iter().enumerate() {
+        if idx > 0 {
+            spans.push((offset..offset + 1, HighlightKind::Variable));
+            offset += 1;
+        }
+        if line_len > 0 {
+            if let Some(line_spans) = per_line.get(idx)
+                && !line_spans.is_empty()
+            {
+                for (r, kind) in line_spans {
+                    spans.push((offset + r.start..offset + r.end, *kind));
+                }
+            } else {
+                spans.push((offset..offset + line_len, HighlightKind::Variable));
+            }
+            offset += line_len;
+        }
+    }
+
+    (gutter, body, spans)
+}
+
+pub fn line_local_byte_offset(line_text: &str, col_chars: usize) -> usize {
+    if col_chars == 0 {
+        return 0;
+    }
+    line_text
+        .char_indices()
+        .nth(col_chars)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(line_text.len())
+}
+
+pub use lumen_lsp::LspStatus;
+
+pub fn format_status_bar(doc: &Document) -> String {
+    let (line, col) = doc.line_col();
+    format!(
+        "LUMEN | {} | {} | Ln {}, Col {} | UTF-8",
+        doc.file_name(),
+        doc.language().display_name(),
+        line + 1,
+        col + 1
+    )
+}
+
+pub fn format_status_bar_with_lsp(
+    doc: &Document,
+    lsp_status: &LspStatus,
+    fallback_diag: Option<&str>,
+) -> String {
+    let base = format!("{} | {}", format_status_bar(doc), lsp_status.label());
+    if let Some(msg) = fallback_diag {
+        let sanitized = sanitize_single_line_message(msg);
+        if !sanitized.is_empty() {
+            return format!("{base} | {sanitized}");
+        }
+    }
+    base
+}
+
+pub fn format_status_bar_full(
+    doc: &Document,
+    git_branch: Option<&str>,
+    lsp_status: &LspStatus,
+    fallback_diag: Option<&str>,
+) -> String {
+    let branch = git_branch
+        .map(sanitize_single_line_message)
+        .filter(|b| !b.is_empty());
+    let Some(branch) = branch else {
+        return format_status_bar_with_lsp(doc, lsp_status, fallback_diag);
+    };
+
+    let (line, col) = doc.line_col();
+    let base = format!(
+        "LUMEN | {} | {} | {} | Ln {}, Col {} | UTF-8 | {}",
+        branch,
+        doc.file_name(),
+        doc.language().display_name(),
+        line + 1,
+        col + 1,
+        lsp_status.label()
+    );
+    if let Some(msg) = fallback_diag {
+        let sanitized = sanitize_single_line_message(msg);
+        if !sanitized.is_empty() {
+            return format!("{base} | {sanitized}");
+        }
+    }
+    base
+}
+
+pub fn format_diff_summary(added: usize, modified: usize, deleted: usize) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if added > 0 {
+        parts.push(format!("+{added}"));
+    }
+    if modified > 0 {
+        parts.push(format!("~{modified}"));
+    }
+    if deleted > 0 {
+        parts.push(format!("-{deleted}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+pub fn format_status_bar_with_git_diff(
+    doc: &Document,
+    git_branch: Option<&str>,
+    diff_counts: Option<(usize, usize, usize)>,
+    lsp_status: &LspStatus,
+    fallback_diag: Option<&str>,
+) -> String {
+    let branch = git_branch
+        .map(sanitize_single_line_message)
+        .filter(|b| !b.is_empty());
+    let Some(branch) = branch else {
+        return format_status_bar_with_lsp(doc, lsp_status, fallback_diag);
+    };
+
+    let git_segment = match diff_counts.and_then(|(a, m, d)| format_diff_summary(a, m, d)) {
+        Some(summary) => format!("{branch} {summary}"),
+        None => branch,
+    };
+
+    let (line, col) = doc.line_col();
+    let base = format!(
+        "LUMEN | {} | {} | {} | Ln {}, Col {} | UTF-8 | {}",
+        git_segment,
+        doc.file_name(),
+        doc.language().display_name(),
+        line + 1,
+        col + 1,
+        lsp_status.label()
+    );
+    if let Some(msg) = fallback_diag {
+        let sanitized = sanitize_single_line_message(msg);
+        if !sanitized.is_empty() {
+            return format!("{base} | {sanitized}");
+        }
+    }
+    base
+}
+
+pub fn sanitize_single_line_message(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_control_ws = false;
+    for ch in msg.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !in_control_ws {
+                out.push(' ');
+                in_control_ws = true;
+            }
+        } else {
+            in_control_ws = false;
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn compute_underline_rect_px(
+    view: &EditorView,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+    total_lines: usize,
+) -> Option<[f32; 4]> {
+    let metrics = view.metrics(total_lines);
+    if metrics.panes_bottom_y_px <= metrics.editor_top_y_px
+        || metrics.screen_w_px <= metrics.text_origin_x_px
+    {
+        return None;
+    }
+    if !start_advance_logical.is_finite() || !end_advance_logical.is_finite() {
+        return None;
+    }
+
+    let scale = metrics.scale_factor;
+    let line_height = view.line_height_logical();
+    let cell_w = view.mono_cell_width_logical();
+    let line_top_px = metrics.editor_top_y_px
+        + (TOP_PAD_LOGICAL + line as f32 * line_height - view.scroll_y_logical()) * scale;
+    let h_px = (2.0 * scale).max(2.0).round();
+    let y_unclipped = line_top_px + line_height * scale - h_px;
+
+    let y_start = y_unclipped.max(metrics.editor_top_y_px);
+    let y_end = (y_unclipped + h_px).min(metrics.panes_bottom_y_px);
+    if y_end <= y_start {
+        return None;
+    }
+
+    let start_adv = start_advance_logical.max(0.0);
+    let end_adv = end_advance_logical.max(start_adv);
+    let span_logical = (end_adv - start_adv).max(cell_w);
+    let x_unclipped = metrics.text_origin_x_px + start_adv * scale;
+    let w_unclipped = span_logical * scale;
+
+    let x_start = x_unclipped.max(metrics.text_origin_x_px);
+    let x_end = (x_unclipped + w_unclipped).min(metrics.screen_w_px);
+    if x_end <= x_start {
+        return None;
+    }
+
+    Some([x_start, y_start, x_end - x_start, y_end - y_start])
+}
+
+pub fn compute_highlight_rect_px(
+    view: &EditorView,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+    total_lines: usize,
+) -> Option<[f32; 4]> {
+    let metrics = view.metrics(total_lines);
+    if metrics.panes_bottom_y_px <= metrics.editor_top_y_px
+        || metrics.screen_w_px <= metrics.text_origin_x_px
+    {
+        return None;
+    }
+    if !start_advance_logical.is_finite() || !end_advance_logical.is_finite() {
+        return None;
+    }
+
+    let scale = metrics.scale_factor;
+    let line_height = view.line_height_logical();
+    let y_unclipped = metrics.editor_top_y_px
+        + (TOP_PAD_LOGICAL + line as f32 * line_height - view.scroll_y_logical()) * scale;
+    let h_unclipped = line_height * scale;
+
+    let y_start = y_unclipped.max(metrics.editor_top_y_px);
+    let y_end = (y_unclipped + h_unclipped).min(metrics.panes_bottom_y_px);
+    if y_end <= y_start {
+        return None;
+    }
+
+    let start_adv = start_advance_logical.max(0.0);
+    let end_adv = end_advance_logical.max(start_adv);
+    if end_adv <= start_adv {
+        return None;
+    }
+    let x_unclipped = metrics.text_origin_x_px + start_adv * scale;
+    let w_unclipped = (end_adv - start_adv) * scale;
+
+    let x_start = x_unclipped.max(metrics.text_origin_x_px);
+    let x_end = (x_unclipped + w_unclipped).min(metrics.screen_w_px);
+    if x_end <= x_start {
+        return None;
+    }
+
+    Some([x_start, y_start, x_end - x_start, y_end - y_start])
+}
+
+pub fn compute_underline_rect_px_in_pane(
+    view: &EditorView,
+    pane: &PaneRect,
+    scroll_y: f32,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+) -> Option<[f32; 4]> {
+    let pane_right_x = pane.editor[0] + pane.editor[2];
+    if pane.editor_bottom_y_px <= pane.editor_top_y_px || pane_right_x <= pane.text_origin_x_px {
+        return None;
+    }
+    if !start_advance_logical.is_finite() || !end_advance_logical.is_finite() {
+        return None;
+    }
+
+    let scale = view.scale_factor_f32();
+    let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let line_height = view.line_height_logical();
+    let cell_w = view.mono_cell_width_logical();
+    let line_top_px = pane.editor_top_y_px
+        + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
+    let h_px = (2.0 * scale).max(2.0).round();
+    let y_unclipped = line_top_px + line_height * scale - h_px;
+
+    let y_start = y_unclipped.max(pane.editor_top_y_px);
+    let y_end = (y_unclipped + h_px).min(pane.editor_bottom_y_px);
+    if y_end <= y_start {
+        return None;
+    }
+
+    let start_adv = start_advance_logical.max(0.0);
+    let end_adv = end_advance_logical.max(start_adv);
+    let span_logical = (end_adv - start_adv).max(cell_w);
+    let x_unclipped = pane.text_origin_x_px + start_adv * scale;
+    let w_unclipped = span_logical * scale;
+
+    let x_start = x_unclipped.max(pane.text_origin_x_px);
+    let x_end = (x_unclipped + w_unclipped).min(pane_right_x);
+    if x_end <= x_start {
+        return None;
+    }
+
+    Some([x_start, y_start, x_end - x_start, y_end - y_start])
+}
+
+pub fn compute_highlight_rect_px_in_pane(
+    view: &EditorView,
+    pane: &PaneRect,
+    scroll_y: f32,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+) -> Option<[f32; 4]> {
+    let pane_right_x = pane.editor[0] + pane.editor[2];
+    if pane.editor_bottom_y_px <= pane.editor_top_y_px || pane_right_x <= pane.text_origin_x_px {
+        return None;
+    }
+    if !start_advance_logical.is_finite() || !end_advance_logical.is_finite() {
+        return None;
+    }
+
+    let scale = view.scale_factor_f32();
+    let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let line_height = view.line_height_logical();
+    let y_unclipped = pane.editor_top_y_px
+        + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
+    let h_unclipped = line_height * scale;
+
+    let y_start = y_unclipped.max(pane.editor_top_y_px);
+    let y_end = (y_unclipped + h_unclipped).min(pane.editor_bottom_y_px);
+    if y_end <= y_start {
+        return None;
+    }
+
+    let start_adv = start_advance_logical.max(0.0);
+    let end_adv = end_advance_logical.max(start_adv);
+    if end_adv <= start_adv {
+        return None;
+    }
+    let x_unclipped = pane.text_origin_x_px + start_adv * scale;
+    let w_unclipped = (end_adv - start_adv) * scale;
+
+    let x_start = x_unclipped.max(pane.text_origin_x_px);
+    let x_end = (x_unclipped + w_unclipped).min(pane_right_x);
+    if x_end <= x_start {
+        return None;
+    }
+
+    Some([x_start, y_start, x_end - x_start, y_end - y_start])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionLineSegment {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub extends_past_eol: bool,
+}
+
+pub fn compute_selection_line_segments(
+    doc: &Document,
+    visible_range: Range<usize>,
+) -> Vec<SelectionLineSegment> {
+    compute_selection_line_segments_for_range(doc, doc.selection_range(), visible_range)
+}
+
+pub fn compute_selection_line_segments_for_range(
+    doc: &Document,
+    selection_range: Option<(usize, usize)>,
+    visible_range: Range<usize>,
+) -> Vec<SelectionLineSegment> {
+    let Some((raw_a, raw_b)) = selection_range else {
+        return Vec::new();
+    };
+    let doc_len = doc.len_chars();
+    let sel_start = raw_a.min(raw_b).min(doc_len);
+    let sel_end = raw_a.max(raw_b).min(doc_len);
+    if sel_start == sel_end || visible_range.is_empty() {
+        return Vec::new();
+    }
+    let start_line = doc.rope().char_to_line(sel_start);
+    let end_line = doc.rope().char_to_line(sel_end);
+    let range_start = visible_range.start.max(start_line);
+    let range_end = visible_range.end.min(end_line + 1);
+    if range_start >= range_end {
+        return Vec::new();
+    }
+
+    let mut segments = Vec::with_capacity(range_end - range_start);
+    for line in range_start..range_end {
+        let line_start_char = doc.rope().line_to_char(line);
+        let line_len = doc.line_len_chars(line);
+        let col_start = if line == start_line {
+            (sel_start - line_start_char).min(line_len)
+        } else {
+            0
+        };
+        let col_end = if line == end_line {
+            (sel_end - line_start_char).min(line_len)
+        } else {
+            line_len
+        };
+        let extends_past_eol = line < end_line;
+        if col_end > col_start || extends_past_eol {
+            segments.push(SelectionLineSegment {
+                line,
+                col_start,
+                col_end,
+                extends_past_eol,
+            });
+        }
+    }
+    segments
+}
+
+pub fn virtual_text_fits_pane(
+    pane: &PaneRect,
+    scale_factor: f32,
+    line_end_logical: f32,
+    virtual_text_width_logical: f32,
+) -> bool {
+    if !line_end_logical.is_finite()
+        || !virtual_text_width_logical.is_finite()
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return false;
+    }
+    let pane_right_x = pane.editor[0] + pane.editor[2];
+    let available_px = pane_right_x - pane.text_origin_x_px;
+    if available_px <= 0.0 {
+        return false;
+    }
+    let needed_px =
+        (line_end_logical.max(0.0) + virtual_text_width_logical.max(0.0) + TEXT_PAD_X_LOGICAL)
+            * scale_factor;
+    needed_px <= available_px
+}
+
+pub fn virtual_text_fits_viewport(
+    metrics: &LayoutMetrics,
+    line_end_logical: f32,
+    virtual_text_width_logical: f32,
+) -> bool {
+    if !line_end_logical.is_finite()
+        || !virtual_text_width_logical.is_finite()
+        || !metrics.scale_factor.is_finite()
+        || metrics.scale_factor <= 0.0
+    {
+        return false;
+    }
+    let available_px = metrics.screen_w_px - metrics.text_origin_x_px;
+    if available_px <= 0.0 {
+        return false;
+    }
+    let needed_px =
+        (line_end_logical.max(0.0) + virtual_text_width_logical.max(0.0) + TEXT_PAD_X_LOGICAL)
+            * metrics.scale_factor;
+    needed_px <= available_px
+}
+
+pub fn resolve_workspace_root(file_path: &Path) -> PathBuf {
+    let abs = if file_path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => clean_lexical_path(&cwd.join(file_path)),
+            Err(_) => clean_lexical_path(file_path),
+        }
+    } else {
+        clean_lexical_path(file_path)
+    };
+
+    let start_dir = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    };
+
+    for ancestor in start_dir.ancestors() {
+        let cargo_toml = ancestor.join("Cargo.toml");
+        if cargo_toml.is_file()
+            && let Ok(contents) = std::fs::read_to_string(&cargo_toml)
+            && contents.contains("[workspace]")
+        {
+            return ancestor.to_path_buf();
+        }
+    }
+
+    for ancestor in start_dir.ancestors() {
+        if ancestor.join("Cargo.toml").is_file() || ancestor.join(".git").exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+
+    if !start_dir.as_os_str().is_empty() {
+        start_dir
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    let mut has_root_or_prefix = false;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                out.push(prefix.as_os_str());
+                has_root_or_prefix = true;
+            }
+            Component::RootDir => {
+                out.push(Component::RootDir.as_os_str());
+                has_root_or_prefix = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root_or_prefix {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                normal_depth += 1;
+            }
+        }
+    }
+
+    out
+}
+
+fn sanitize_scale(scale: f64) -> f64 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return 1.0;
+    }
+    let clamped = scale.clamp(0.1, 16.0);
+    let as_f32 = clamped as f32;
+    if !as_f32.is_finite() || as_f32 <= 0.0 {
+        1.0
+    } else {
+        clamped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gutter_width_scales_with_line_digits() {
+        assert_eq!(EditorView::gutter_digits(1), 3);
+        assert_eq!(EditorView::gutter_digits(999), 3);
+        assert_eq!(EditorView::gutter_digits(1000), 4);
+        assert!(EditorView::gutter_width_logical(1000) > EditorView::gutter_width_logical(999));
+    }
+
+    #[test]
+    fn scroll_clamping_and_visible_line_slicing() {
+        let mut view = EditorView::new(800, 254, 1.0); // 28 tab + 200 editor + 26 status
+        assert_eq!(view.visible_line_range(100), 0..10);
+
+        view.scroll_by_logical(-50.0, 100);
+        assert_eq!(view.scroll_y_logical(), 0.0);
+
+        view.scroll_by_logical(10_000.0, 100);
+        let max_scroll = view.max_scroll_logical(100);
+        assert_eq!(view.scroll_y_logical(), max_scroll);
+        assert_eq!(view.visible_line_range(100).end, 100);
+
+        view.set_scroll_y_logical(f32::NAN, 100);
+        assert_eq!(view.scroll_y_logical(), 0.0);
+        view.set_scroll_y_logical(120.0, 100);
+        assert_eq!(view.scroll_y_logical(), 120.0);
+    }
+
+    #[test]
+    fn ensure_cursor_visible_tracks_above_and_below() {
+        let mut view = EditorView::new(800, 254, 1.0); // 200px editor height
+        view.ensure_cursor_visible(25, 100);
+        assert!(view.scroll_y_logical() > 0.0);
+        let range = view.visible_line_range(100);
+        assert!(range.contains(&25));
+
+        view.ensure_cursor_visible(0, 100);
+        assert_eq!(view.scroll_y_logical(), 0.0);
+    }
+
+    #[test]
+    fn caret_rect_clips_at_editor_bottom_and_respects_hidpi() {
+        let view = EditorView::new(800, 226, 2.0); // scale=2.0 -> tab=56px, status=52px, editor=118px
+        let rect = view.caret_rect_px(0, 10.0, 10).unwrap();
+        assert_eq!(rect[1], 56.0 + TOP_PAD_LOGICAL * 2.0);
+        assert_eq!(rect[2], 4.0); // 2px * 2.0 scale
+        assert_eq!(rect[3], LINE_HEIGHT_LOGICAL * 2.0);
+
+        // Offscreen line below status bar should return None.
+        assert!(view.caret_rect_px(50, 0.0, 60).is_none());
+    }
+
+    #[test]
+    fn status_bar_and_byte_offset_formatting() {
+        let mut doc = Document::from_text("aé🦀\nbc");
+        assert_eq!(
+            format_status_bar(&doc),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8"
+        );
+        doc.move_right();
+        doc.move_right();
+        assert_eq!(
+            format_status_bar(&doc),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 3 | UTF-8"
+        );
+
+        let line = doc.line_str(0).unwrap();
+        assert_eq!(line_local_byte_offset(&line, 0), 0);
+        assert_eq!(line_local_byte_offset(&line, 1), 1); // 'a' = 1 byte
+        assert_eq!(line_local_byte_offset(&line, 2), 3); // 'é' = 2 bytes
+        assert_eq!(line_local_byte_offset(&line, 3), 7); // '🦀' = 4 bytes
+    }
+
+    #[test]
+    fn buffered_range_and_rich_spans_cover_body_including_empty_lines() {
+        assert_eq!(buffered_line_range(0..0, 50, SCROLL_BUFFER_LINES), 0..0);
+        assert_eq!(buffered_line_range(10..20, 50, 8), 2..28);
+        assert_eq!(buffered_line_range(2..10, 12, 8), 0..12);
+
+        let empty_doc = Document::new();
+        let mut hl = SyntaxHighlighter::new();
+        let (_, body, spans) = build_visible_rich_spans(&empty_doc, 0..1, &mut hl);
+        assert!(body.is_empty());
+        assert!(spans.is_empty());
+
+        let doc = Document::from_text_with_language(
+            "fn main() {\r\n\r\n    let x = 1;\r\n}\r\n",
+            lumen_core::Language::Rust,
+        );
+        let (_, body, spans) = build_visible_rich_spans(&doc, 0..5, &mut hl);
+        assert_eq!(body, "fn main() {\n\n    let x = 1;\n}\n");
+        let mut expected_pos = 0usize;
+        for (r, _) in &spans {
+            assert_eq!(r.start, expected_pos);
+            assert!(r.start < r.end);
+            assert!(body.is_char_boundary(r.start));
+            assert!(body.is_char_boundary(r.end));
+            expected_pos = r.end;
+        }
+        assert_eq!(expected_pos, body.len());
+    }
+
+    #[test]
+    fn lsp_status_labels_and_status_bar_formatting() {
+        assert_eq!(LspStatus::Off.label(), "LSP: off");
+        assert_eq!(LspStatus::Starting.label(), "LSP: starting");
+        assert_eq!(LspStatus::Ready { error_count: 0 }.label(), "LSP: ready");
+        assert_eq!(LspStatus::Ready { error_count: 4 }.label(), "LSP: err (4)");
+        assert_eq!(LspStatus::Error.label(), "LSP: err");
+
+        let doc = Document::from_text("fn main() {}");
+        assert_eq!(
+            format_status_bar_with_lsp(&doc, &LspStatus::Off, None),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: off"
+        );
+        assert_eq!(
+            format_status_bar_with_lsp(
+                &doc,
+                &LspStatus::Ready { error_count: 2 },
+                Some("  expected `;`\r\n\tfound `}`  ")
+            ),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: err (2) | expected `;` found `}`"
+        );
+        assert_eq!(
+            format_status_bar_with_lsp(&doc, &LspStatus::Error, Some("  \n\t  ")),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: err"
+        );
+        assert_eq!(
+            format_status_bar_full(&doc, Some("main"), &LspStatus::Ready { error_count: 0 }, None),
+            "LUMEN | main | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: ready"
+        );
+        assert_eq!(
+            format_status_bar_full(&doc, None, &LspStatus::Off, None),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: off"
+        );
+        assert_eq!(
+            format_status_bar_full(&doc, Some("   "), &LspStatus::Off, None),
+            "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: off"
+        );
+    }
+
+    #[test]
+    fn center_on_line_clamps_top_middle_and_bottom() {
+        let mut view = EditorView::new(800, 254, 1.0); // 28 tab + 200 editor + 26 status
+        view.center_on_line(0, 100);
+        assert_eq!(view.scroll_y_logical(), 0.0);
+
+        view.center_on_line(50, 100);
+        let expected_mid = TOP_PAD_LOGICAL + 50.5 * LINE_HEIGHT_LOGICAL - 100.0;
+        assert!((view.scroll_y_logical() - expected_mid).abs() < 1e-4);
+        assert!(view.visible_line_range(100).contains(&50));
+
+        view.center_on_line(99, 100);
+        assert_eq!(view.scroll_y_logical(), view.max_scroll_logical(100));
+        assert!(view.visible_line_range(100).contains(&99));
+    }
+
+    #[test]
+    fn underline_rect_and_virtual_text_viewport_helpers() {
+        let mut view = EditorView::new(800, 226, 2.0); // scale=2.0, tab=56px, status=52px, editor_bottom=174px
+        let metrics = view.metrics(20);
+        assert_eq!(metrics.tab_bar_h_px, 56.0);
+        assert_eq!(metrics.editor_top_y_px, 56.0);
+
+        let rect = compute_underline_rect_px(&view, 0, 10.0, 30.0, 20).unwrap();
+        assert_eq!(rect[0], metrics.text_origin_x_px + 20.0);
+        assert_eq!(rect[2], 40.0);
+        assert_eq!(rect[3], 4.0); // (2.0 * 2.0).round()
+        assert_eq!(
+            rect[1],
+            metrics.editor_top_y_px + TOP_PAD_LOGICAL * 2.0 + LINE_HEIGHT_LOGICAL * 2.0 - 4.0
+        );
+
+        let hl_rect = compute_highlight_rect_px(&view, 0, 10.0, 30.0, 20).unwrap();
+        assert_eq!(hl_rect[0], metrics.text_origin_x_px + 20.0);
+        assert_eq!(hl_rect[1], metrics.editor_top_y_px + TOP_PAD_LOGICAL * 2.0);
+        assert_eq!(hl_rect[2], 40.0);
+        assert_eq!(hl_rect[3], LINE_HEIGHT_LOGICAL * 2.0);
+
+        // Zero-width EOL diagnostic still gets 1-cell minimum width.
+        let min_rect = compute_underline_rect_px(&view, 0, 10.0, 10.0, 20).unwrap();
+        assert!((min_rect[2] - MONO_CELL_WIDTH_LOGICAL * 2.0).abs() < 1e-4);
+
+        // Offscreen horizontally or vertically returns None.
+        assert!(compute_underline_rect_px(&view, 0, 5000.0, 5010.0, 20).is_none());
+        assert!(compute_underline_rect_px(&view, 15, 0.0, 10.0, 20).is_none());
+        assert!(compute_highlight_rect_px(&view, 0, 5000.0, 5010.0, 20).is_none());
+        assert!(compute_highlight_rect_px(&view, 15, 0.0, 10.0, 20).is_none());
+
+        view.scroll_by_logical(100.0, 20);
+        assert!(compute_underline_rect_px(&view, 0, 0.0, 10.0, 20).is_none());
+        assert!(compute_highlight_rect_px(&view, 0, 0.0, 10.0, 20).is_none());
+
+        // Virtual text viewport fit vs overflow.
+        let view_1x = EditorView::new(400, 254, 1.0);
+        let m1 = view_1x.metrics(10);
+        assert!(virtual_text_fits_viewport(&m1, 50.0, 100.0));
+        assert!(!virtual_text_fits_viewport(&m1, 200.0, 200.0));
+    }
+
+    #[test]
+    fn resolve_workspace_root_walks_ancestors_correctly() {
+        let base = std::env::temp_dir().join(format!(
+            "lumen_ui_ws_root_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_root = base.join("ws");
+        let crate_dir = ws_root.join("crates/sub");
+        let src_dir = crate_dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(ws_root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/sub\"]\n")
+            .unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"sub\"\n").unwrap();
+        let file = src_dir.join("lib.rs");
+        std::fs::write(&file, "").unwrap();
+
+        assert_eq!(resolve_workspace_root(&file), ws_root);
+
+        // Without [workspace], falls back to nearest crate Cargo.toml.
+        std::fs::write(ws_root.join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        assert_eq!(resolve_workspace_root(&file), crate_dir);
+
+        // Without Cargo.toml anywhere, falls back to .git, then parent dir.
+        std::fs::remove_file(crate_dir.join("Cargo.toml")).unwrap();
+        std::fs::remove_file(ws_root.join("Cargo.toml")).unwrap();
+        std::fs::create_dir_all(ws_root.join(".git")).unwrap();
+        assert_eq!(resolve_workspace_root(&file), ws_root);
+
+        std::fs::remove_dir_all(ws_root.join(".git")).unwrap();
+        assert_eq!(resolve_workspace_root(&file), src_dir);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
