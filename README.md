@@ -1,5 +1,7 @@
 # Lumen
 
+[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+
 A minimal, ultra-fast, GPU-accelerated code editor written in Rust for Linux and Windows.
 
 ## Build Prerequisites
@@ -29,12 +31,33 @@ cargo run -p lumen-ui -- [path]
 # Launch without restoring or saving workspace sessions
 cargo run -p lumen-ui -- --no-session [path]
 
+# Print version / CLI help
+cargo run -p lumen-ui -- --version
+cargo run -p lumen-ui -- --help
+
+# Measure real cold startup to first presented frame (forces --no-session)
+cargo run --release -p lumen-ui -- --bench-exit-after-frame --bench-log /tmp/lumen-bench.log
+
 # Run the full test suite
 cargo test --workspace
+
+# Run core micro-benchmarks (add -- --smoke for quick CI sanity check)
+cargo run --release -p lumen-core --example bench_core
 
 # Build optimized release binary
 cargo build --release -p lumen-ui
 ```
+
+See [docs/benchmarks.md](docs/benchmarks.md) for measured baseline vs post-optimization benchmarks and reproduction steps.
+
+### CLI Flags
+
+- `-V`, `--version` — Print `lumen <version>` and exit `0`.
+- `-h`, `--help` — Print usage and supported flags and exit `0`.
+- `--no-session` — Skip restoring and saving workspace sessions for this run.
+- `--bench-exit-after-frame` — Initialize window, GPU surface, and `glyphon` renderer, render one frame, write `startup_ms=<N>`, and exit `0` (automatically forces `--no-session`).
+- `--bench-log <PATH>` — Also write benchmark output (e.g. `startup_ms`) to `<PATH>` (useful on Windows where release builds use `windows_subsystem = "windows"`).
+- `--` — End-of-flags separator for file paths starting with `-`.
 
 ## Keybindings
 
@@ -235,6 +258,70 @@ auto_start = false
 diff_markers = true
 ```
 
+### Custom Keybindings (`keybindings.toml`)
+
+Lumen supports overriding or unbinding keyboard shortcuts via an optional `keybindings.toml` stored next to `config.toml`:
+
+- **Linux / Unix:** `$XDG_CONFIG_HOME/lumen/keybindings.toml` (defaults to `~/.config/lumen/keybindings.toml`)
+- **Windows:** `%APPDATA%\lumen\keybindings.toml`
+
+Map an action name to a shortcut string, or set it to `""` / `"None"` to unbind it:
+
+```toml
+[bindings]
+toggle_sidebar = "Ctrl+Shift+B"
+quick_open = "Ctrl+O"
+# Unbind a default shortcut:
+quit = ""
+# Alternatively:
+# quit = "None"
+```
+
+If two actions resolve to the same shortcut, Lumen reports a conflict warning in the status bar while continuing to load safely.
+
+### Color Themes
+
+Lumen ships with 5 built-in themes:
+
+- `lumen-amber` (default)
+- `lumen-slate`
+- `nord-minimal`
+- `gruvbox-dark`
+- `lumen-light`
+
+Run `Theme: Select Color Theme...` from the Command Palette (`Ctrl+Shift+P`) to browse and live-preview themes before confirming. You can also set the base theme and override individual hex color tokens under `[theme]` in `config.toml`:
+
+```toml
+[theme]
+name = "nord-minimal"
+accent = "#88C0D0"
+accent_soft = "#E5E9F0"
+```
+
+## Installation
+
+### Portable Archives
+- **Linux:** Extract `lumen-linux-x64.tar.gz` and run `./linux/lumen` (or copy it onto your `PATH`).
+- **Windows:** Extract `lumen-windows-x64.zip` and run `lumen.exe`.
+
+### Linux (`.deb`)
+```bash
+sudo apt install ./lumen_*.deb
+```
+
+### Linux (`AppImage`)
+```bash
+chmod +x Lumen-*.AppImage
+./Lumen-*.AppImage
+```
+If your environment does not have FUSE installed (for example, inside a container), run with:
+```bash
+./Lumen-*.AppImage --appimage-extract-and-run
+```
+
+### Windows Installer (`.exe`)
+Download and run `lumen-<version>-x64-setup.exe` (built with Inno Setup 6). The installer defaults to a per-user install with no administrator prompt required and provides optional tasks for a Desktop shortcut, adding Lumen to `PATH`, and adding an "Open with Lumen" context menu entry.
+
 ## Packaging Scripts
 
 ### Linux
@@ -242,12 +329,36 @@ diff_markers = true
 # Build release binary and stage dist/linux/
 ./scripts/build-linux.sh
 
+# Build, stage, and create dist/lumen-linux-x64.tar.gz
+./scripts/build-linux.sh --tar
+
 # Build, stage, and install to ~/.local/bin and ~/.local/share/applications
 ./scripts/build-linux.sh --install
+
+# Build Debian package dist/lumen_<version>_<arch>.deb (add --skip-build to reuse dist/linux/lumen)
+./scripts/package-deb.sh
+
+# Build AppImage dist/Lumen-<version>-<arch>.AppImage (add --skip-build to reuse dist/linux/lumen)
+./scripts/package-appimage.sh
 ```
 
 ### Windows (PowerShell)
 ```powershell
 # Build release binary, stage dist/windows/, and create dist/lumen-windows-x64.zip
 .\scripts\build-windows.ps1
+
+# Build Inno Setup installer dist/lumen-<version>-x64-setup.exe (add -SkipBuild to reuse dist/windows/lumen.exe)
+.\scripts\package-windows-installer.ps1
 ```
+
+## Release Checklist
+
+1. Bump `[workspace.package].version` in root `Cargo.toml` to `X.Y.Z`.
+2. Confirm `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass.
+3. Commit the version bump, then tag and push:
+   ```bash
+   git tag vX.Y.Z
+   git push origin main vX.Y.Z
+   ```
+4. The [Release workflow](.github/workflows/release.yml) verifies tag-to-`Cargo.toml` version parity, builds Linux (`ubuntu-22.04`, glibc 2.35) and Windows (`windows-latest`) packages, and publishes `lumen-linux-x64.tar.gz`, `lumen_X.Y.Z_amd64.deb`, `Lumen-X.Y.Z-x86_64.AppImage`, `lumen-windows-x64.zip`, `lumen-X.Y.Z-x64-setup.exe`, and `SHA256SUMS.txt`.
+5. Verify downloaded release artifacts against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt`).
