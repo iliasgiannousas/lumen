@@ -34,10 +34,30 @@ pub const ANSI_16_PALETTE: [[u8; 3]; 16] = [
 
 const XTERM_CUBE_STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-pub fn resolve_vt_color(color: vt100::Color, _default_rgb: [u8; 3]) -> Option<[u8; 3]> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPalette {
+    pub default_fg: [u8; 3],
+    pub default_bg: [u8; 3],
+    pub ansi_16: [[u8; 3]; 16],
+}
+
+impl Default for TerminalPalette {
+    fn default() -> Self {
+        Self {
+            default_fg: DEFAULT_FG,
+            default_bg: DEFAULT_BG,
+            ansi_16: ANSI_16_PALETTE,
+        }
+    }
+}
+
+pub fn resolve_vt_color_with_palette(
+    color: vt100::Color,
+    ansi_16: &[[u8; 3]; 16],
+) -> Option<[u8; 3]> {
     match color {
         vt100::Color::Default => None,
-        vt100::Color::Idx(idx @ 0..=15) => Some(ANSI_16_PALETTE[idx as usize]),
+        vt100::Color::Idx(idx @ 0..=15) => Some(ansi_16[idx as usize]),
         vt100::Color::Idx(idx @ 16..=231) => {
             let n = idx - 16;
             let r = XTERM_CUBE_STEPS[(n / 36) as usize];
@@ -51,6 +71,10 @@ pub fn resolve_vt_color(color: vt100::Color, _default_rgb: [u8; 3]) -> Option<[u
         }
         vt100::Color::Rgb(r, g, b) => Some([r, g, b]),
     }
+}
+
+pub fn resolve_vt_color(color: vt100::Color, _default_rgb: [u8; 3]) -> Option<[u8; 3]> {
+    resolve_vt_color_with_palette(color, &ANSI_16_PALETTE)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +173,7 @@ pub struct TermSnapshot {
     pub lines: Vec<TermRowSnapshot>,
     pub cursor: TermCursor,
     pub scrollback_offset: usize,
+    pub scrollback_len: usize,
     pub alternate_screen: bool,
     pub bracketed_paste_mode: bool,
     pub application_cursor_mode: bool,
@@ -170,6 +195,7 @@ pub struct TerminalScreen {
     parser: vt100::Parser<TermCallbacks>,
     rows: u16,
     cols: u16,
+    palette: TerminalPalette,
 }
 
 impl TerminalScreen {
@@ -187,7 +213,16 @@ impl TerminalScreen {
             ),
             rows,
             cols,
+            palette: TerminalPalette::default(),
         }
+    }
+
+    pub fn set_palette(&mut self, palette: TerminalPalette) {
+        self.palette = palette;
+    }
+
+    pub fn palette(&self) -> TerminalPalette {
+        self.palette
     }
 
     pub fn process_bytes(&mut self, bytes: &[u8]) {
@@ -221,6 +256,15 @@ impl TerminalScreen {
             current.saturating_sub(delta_lines.unsigned_abs())
         };
         screen.set_scrollback(next);
+    }
+
+    pub fn set_scrollback(&mut self, offset: usize) {
+        let screen = self.parser.screen_mut();
+        if screen.alternate_screen() {
+            screen.set_scrollback(0);
+            return;
+        }
+        screen.set_scrollback(offset);
     }
 
     pub fn reset_scrollback(&mut self) {
@@ -267,15 +311,20 @@ impl TerminalScreen {
                     continue;
                 };
 
+                let default_fg = self.palette.default_fg;
+                let default_bg = self.palette.default_bg;
                 let (fg, cell_bg) = if cell.is_wide_continuation() {
-                    (DEFAULT_FG, prev_cell_bg)
+                    (default_fg, prev_cell_bg)
                 } else {
-                    let raw_fg = resolve_vt_color(cell.fgcolor(), DEFAULT_FG).unwrap_or(DEFAULT_FG);
-                    let raw_bg = resolve_vt_color(cell.bgcolor(), DEFAULT_BG);
+                    let raw_fg =
+                        resolve_vt_color_with_palette(cell.fgcolor(), &self.palette.ansi_16)
+                            .unwrap_or(default_fg);
+                    let raw_bg =
+                        resolve_vt_color_with_palette(cell.bgcolor(), &self.palette.ansi_16);
                     if cell.inverse() {
-                        (raw_bg.unwrap_or(DEFAULT_BG), Some(raw_fg))
+                        (raw_bg.unwrap_or(default_bg), Some(raw_fg))
                     } else {
-                        (raw_fg, raw_bg.filter(|&color| color != DEFAULT_BG))
+                        (raw_fg, raw_bg.filter(|&color| color != default_bg))
                     }
                 };
                 prev_cell_bg = cell_bg;
@@ -365,7 +414,7 @@ impl TerminalScreen {
             }
 
             while let Some(last_run) = text_runs.last_mut() {
-                if last_run.style.fg != DEFAULT_FG || last_run.style.underline {
+                if last_run.style.fg != self.palette.default_fg || last_run.style.underline {
                     break;
                 }
                 let trimmed_len = last_run.text.trim_end_matches(' ').len();
@@ -403,6 +452,12 @@ impl TerminalScreen {
 
         let (cursor_row, cursor_col) = screen.cursor_position();
         let scrollback_offset = screen.scrollback();
+        let alternate_screen = screen.alternate_screen();
+        let scrollback_len = if alternate_screen {
+            0
+        } else {
+            screen.scrollback_len()
+        };
         let cursor = TermCursor {
             row: cursor_row,
             col: cursor_col,
@@ -415,7 +470,8 @@ impl TerminalScreen {
             lines,
             cursor,
             scrollback_offset,
-            alternate_screen: screen.alternate_screen(),
+            scrollback_len,
+            alternate_screen,
             bracketed_paste_mode: screen.bracketed_paste(),
             application_cursor_mode: screen.application_cursor(),
             title: self.parser.callbacks().title.clone(),
@@ -476,6 +532,86 @@ pub fn shell_display_name(shell: &str) -> String {
         .to_string()
 }
 
+pub fn is_gui_terminal_emulator(shell: &str) -> bool {
+    let trimmed = shell.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    fn matches_gui_terminal_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let normalized = lower.strip_suffix(".exe").unwrap_or(&lower);
+        matches!(
+            normalized,
+            "alacritty"
+                | "aterm"
+                | "blackbox"
+                | "blackbox-terminal"
+                | "contour"
+                | "cool-retro-term"
+                | "deepin-terminal"
+                | "eterm"
+                | "evilvte"
+                | "foot"
+                | "ghostty"
+                | "gnome-terminal"
+                | "gnome-terminal-wrapper"
+                | "gnome-terminal.real"
+                | "gnome-terminal.wrapper"
+                | "guake"
+                | "hyper"
+                | "iterm"
+                | "iterm2"
+                | "kgx"
+                | "kitty"
+                | "konsole"
+                | "lilyterm"
+                | "lxterminal"
+                | "mate-terminal"
+                | "mintty"
+                | "mlterm"
+                | "mrxvt"
+                | "pangoterm"
+                | "ptyxis"
+                | "qterminal"
+                | "rio"
+                | "roxterm"
+                | "rxvt"
+                | "sakura"
+                | "st"
+                | "tabby"
+                | "terminator"
+                | "terminology"
+                | "tilda"
+                | "tilix"
+                | "urxvt"
+                | "uxterm"
+                | "warp-terminal"
+                | "wezterm"
+                | "wezterm-gui"
+                | "windows-terminal"
+                | "wt"
+                | "x-terminal-emulator"
+                | "xfce4-terminal"
+                | "xterm"
+                | "yakuake"
+        )
+    }
+
+    if matches_gui_terminal_name(&shell_display_name(trimmed)) {
+        return true;
+    }
+
+    if let Ok(resolved) = std::fs::canonicalize(trimmed)
+        && let Some(file_name) = resolved.file_name().and_then(|n| n.to_str())
+        && matches_gui_terminal_name(file_name)
+    {
+        return true;
+    }
+
+    false
+}
+
 type SharedChild = Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>;
 
 pub struct TerminalSession {
@@ -510,6 +646,12 @@ impl TerminalSession {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let resolved_shell = detect_default_shell(shell);
+        if is_gui_terminal_emulator(&resolved_shell) {
+            let name = shell_display_name(&resolved_shell);
+            return Err(format!(
+                "'{name}' is a GUI terminal emulator, not a CLI shell. Choose a shell such as /bin/bash, /bin/zsh, or /usr/bin/fish."
+            ));
+        }
         let shell_label = shell_display_name(&resolved_shell);
 
         let pty_system = native_pty_system();
@@ -674,6 +816,12 @@ impl TerminalSession {
         }
     }
 
+    pub fn set_scrollback(&self, offset: usize) {
+        if let Ok(mut guard) = self.screen.lock() {
+            guard.set_scrollback(offset);
+        }
+    }
+
     pub fn reset_scrollback(&self) {
         if let Ok(mut guard) = self.screen.lock() {
             guard.reset_scrollback();
@@ -683,6 +831,12 @@ impl TerminalSession {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.screen.lock() {
             guard.clear();
+        }
+    }
+
+    pub fn set_palette(&self, palette: TerminalPalette) {
+        if let Ok(mut guard) = self.screen.lock() {
+            guard.set_palette(palette);
         }
     }
 
@@ -856,11 +1010,23 @@ mod tests {
         screen.scroll_by(100);
         let snap = screen.snapshot_visible_rows();
         assert!(snap.scrollback_offset > 0 && snap.scrollback_offset <= 5);
+        assert_eq!(snap.scrollback_len, 5);
         assert!(!snap.cursor.visible);
+
+        screen.set_scrollback(2);
+        let snap = screen.snapshot_visible_rows();
+        assert_eq!(snap.scrollback_offset, 2);
+        assert_eq!(snap.scrollback_len, 5);
+        assert!(!snap.cursor.visible);
+
+        screen.set_scrollback(999);
+        let snap = screen.snapshot_visible_rows();
+        assert_eq!(snap.scrollback_offset, 5);
 
         screen.reset_scrollback();
         let snap = screen.snapshot_visible_rows();
         assert_eq!(snap.scrollback_offset, 0);
+        assert_eq!(snap.scrollback_len, 5);
         assert!(snap.cursor.visible);
 
         screen.process_bytes(b"\x1b[?1049h\x1b[?25l");
@@ -868,6 +1034,7 @@ mod tests {
         let alt_snap = screen.snapshot_visible_rows();
         assert!(alt_snap.alternate_screen);
         assert_eq!(alt_snap.scrollback_offset, 0);
+        assert_eq!(alt_snap.scrollback_len, 0);
         assert!(!alt_snap.cursor.visible);
     }
 
@@ -894,5 +1061,53 @@ mod tests {
             shell_display_name("C:\\Windows\\System32\\cmd.exe"),
             "cmd.exe"
         );
+    }
+
+    #[test]
+    fn gui_terminal_emulator_detection_and_spawn_rejection() {
+        assert!(is_gui_terminal_emulator("/usr/bin/terminator"));
+        assert!(is_gui_terminal_emulator("gnome-terminal"));
+        assert!(is_gui_terminal_emulator("/usr/bin/x-terminal-emulator"));
+        assert!(is_gui_terminal_emulator("wezterm-gui"));
+        assert!(is_gui_terminal_emulator("C:\\Windows\\wt.exe"));
+        assert!(!is_gui_terminal_emulator(""));
+        assert!(!is_gui_terminal_emulator("/bin/bash"));
+        assert!(!is_gui_terminal_emulator("/usr/bin/zsh"));
+        assert!(!is_gui_terminal_emulator("/usr/bin/fish"));
+        assert!(!is_gui_terminal_emulator("/bin/sh"));
+
+        let err = TerminalSession::spawn(
+            "/usr/bin/terminator",
+            Path::new("."),
+            24,
+            80,
+            100,
+            || {},
+            |_| {},
+        )
+        .err()
+        .expect("GUI terminal emulator should be rejected");
+        assert!(err.contains("GUI terminal emulator"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn set_palette_updates_snapshot_colors() {
+        let mut screen = TerminalScreen::new(2, 20, 100);
+        screen.process_bytes(b"hi\x1b[31mR\x1b[0m\x1b[7mI\x1b[0m");
+
+        let mut custom_ansi = ANSI_16_PALETTE;
+        custom_ansi[1] = [0xAA, 0x11, 0x22];
+        let palette = TerminalPalette {
+            default_fg: [0x0F, 0x17, 0x2A],
+            default_bg: [0xF8, 0xFA, 0xFC],
+            ansi_16: custom_ansi,
+        };
+        screen.set_palette(palette);
+
+        let snap = screen.snapshot_visible_rows();
+        assert_eq!(snap.lines[0].text_runs[0].style.fg, [0x0F, 0x17, 0x2A]);
+        assert_eq!(snap.lines[0].text_runs[1].style.fg, [0xAA, 0x11, 0x22]);
+        assert_eq!(snap.lines[0].text_runs[2].style.fg, [0xF8, 0xFA, 0xFC]);
+        assert_eq!(snap.lines[0].bg_runs[0].bg, [0x0F, 0x17, 0x2A]);
     }
 }

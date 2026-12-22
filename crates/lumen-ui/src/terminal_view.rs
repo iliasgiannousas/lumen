@@ -5,6 +5,111 @@ use crate::editor_view::{FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL, MONO_CELL_WIDTH
 
 pub const TERMINAL_PAD_X_LOGICAL: f32 = 8.0;
 pub const TERMINAL_PAD_Y_LOGICAL: f32 = 6.0;
+pub const TERMINAL_SCROLLBAR_WIDTH_LOGICAL: f32 = 6.0;
+pub const TERMINAL_SCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
+pub const TERMINAL_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 20.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalScrollbarLayout {
+    pub track_rect_px: [f32; 4],
+    pub thumb_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+    pub scrollback_len: usize,
+    pub scrollback_offset: usize,
+    pub visible_rows: usize,
+}
+
+impl TerminalScrollbarLayout {
+    pub fn compute(
+        body_rect_px: [f32; 4],
+        scrollback_len: usize,
+        scrollback_offset: usize,
+        visible_rows: usize,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        if scrollback_len == 0 || visible_rows == 0 {
+            return None;
+        }
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let [bx, by, bw, bh] = body_rect_px;
+        if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() {
+            return None;
+        }
+        let margin_px = (TERMINAL_SCROLLBAR_MARGIN_LOGICAL * scale).round();
+        let track_w_px = (TERMINAL_SCROLLBAR_WIDTH_LOGICAL * scale).round().max(4.0);
+        let track_h_px = (bh - 2.0 * margin_px).max(0.0);
+        if bw < track_w_px + 2.0 * margin_px || track_h_px < 4.0 {
+            return None;
+        }
+
+        let track_x_px = bx + bw - track_w_px - margin_px;
+        let track_y_px = by + margin_px;
+        let hit_pad_px = (4.0 * scale).round();
+        let hit_x_px = (track_x_px - hit_pad_px).max(bx);
+        let hit_w_px = (bx + bw - hit_x_px).max(0.0);
+
+        let total_rows = visible_rows.saturating_add(scrollback_len) as f32;
+        let min_thumb_h_px = (TERMINAL_SCROLLBAR_MIN_THUMB_LOGICAL * scale)
+            .round()
+            .min(track_h_px);
+        let raw_thumb_h_px = (visible_rows as f32 / total_rows) * track_h_px;
+        let thumb_h_px = raw_thumb_h_px.clamp(min_thumb_h_px, track_h_px);
+        let max_travel_px = (track_h_px - thumb_h_px).max(0.0);
+
+        let clamped_offset = scrollback_offset.min(scrollback_len);
+        // offset == 0 is bottom (live view), offset == scrollback_len is top (oldest line).
+        let top_ratio = (scrollback_len - clamped_offset) as f32 / scrollback_len as f32;
+        let thumb_y_px = track_y_px + top_ratio * max_travel_px;
+
+        Some(Self {
+            track_rect_px: [track_x_px, track_y_px, track_w_px, track_h_px],
+            thumb_rect_px: [track_x_px, thumb_y_px, track_w_px, thumb_h_px],
+            hit_rect_px: [hit_x_px, by, hit_w_px, bh],
+            scrollback_len,
+            scrollback_offset: clamped_offset,
+            visible_rows,
+        })
+    }
+
+    pub fn hit_test_track(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [hx, hy, hw, hh] = self.hit_rect_px;
+        x_px >= hx && x_px < hx + hw && y_px >= hy && y_px < hy + hh
+    }
+
+    pub fn hit_test_thumb(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [hx, _, hw, _] = self.hit_rect_px;
+        let [_, ty, _, th] = self.thumb_rect_px;
+        x_px >= hx && x_px < hx + hw && y_px >= ty && y_px < ty + th
+    }
+
+    pub fn scrollback_offset_for_thumb_top(&self, thumb_top_y_px: f32) -> usize {
+        if !thumb_top_y_px.is_finite() || self.scrollback_len == 0 {
+            return 0;
+        }
+        let max_travel_px = (self.track_rect_px[3] - self.thumb_rect_px[3]).max(0.0);
+        if max_travel_px <= f32::EPSILON {
+            return 0;
+        }
+        let top_ratio = ((thumb_top_y_px - self.track_rect_px[1]) / max_travel_px).clamp(0.0, 1.0);
+        ((1.0 - top_ratio) * self.scrollback_len as f32)
+            .round()
+            .clamp(0.0, self.scrollback_len as f32) as usize
+    }
+
+    pub fn scrollback_offset_for_click(&self, y_px: f32) -> usize {
+        self.scrollback_offset_for_thumb_top(y_px - self.thumb_rect_px[3] * 0.5)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalGridMetrics {
@@ -174,6 +279,11 @@ impl TerminalSelection {
         self.cursor = Some((row, col));
     }
 
+    pub fn set_range(&mut self, anchor: (u16, u16), cursor: (u16, u16)) {
+        self.anchor = Some(anchor);
+        self.cursor = Some(cursor);
+    }
+
     pub fn update(&mut self, row: u16, col: u16) {
         if self.anchor.is_some() {
             self.cursor = Some((row, col));
@@ -198,11 +308,7 @@ impl TerminalSelection {
         if a == b {
             return None;
         }
-        if a <= b {
-            Some((a, b))
-        } else {
-            Some((b, a))
-        }
+        if a <= b { Some((a, b)) } else { Some((b, a)) }
     }
 
     pub fn selection_quads(&self, grid: &TerminalGridMetrics) -> Vec<[f32; 4]> {
@@ -222,7 +328,11 @@ impl TerminalSelection {
         let mut quads = Vec::with_capacity((r1 - r0 + 1) as usize);
         for r in r0..=r1 {
             let cs = if r == r0 { c0.min(grid.cols) } else { 0 };
-            let ce = if r == r1 { c1.min(grid.cols) } else { grid.cols };
+            let ce = if r == r1 {
+                c1.min(grid.cols)
+            } else {
+                grid.cols
+            };
             if ce > cs {
                 let x = grid.origin_x_px + cs as f32 * grid.cell_w_px;
                 let y = grid.origin_y_px + r as f32 * grid.cell_h_px;
@@ -278,6 +388,227 @@ impl TerminalSelection {
             }
         }
         extracted_lines.join("\n")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalSplitAxis {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerminalPaneRect {
+    pub pane_id: u64,
+    pub pane_rect_px: [f32; 4],
+    pub header_rect_px: [f32; 4],
+    pub body_rect_px: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TerminalSplitNode {
+    Leaf(u64),
+    Split {
+        axis: TerminalSplitAxis,
+        ratio: f32,
+        first: Box<TerminalSplitNode>,
+        second: Box<TerminalSplitNode>,
+    },
+}
+
+impl TerminalSplitNode {
+    pub fn split_leaf(&mut self, target_id: u64, axis: TerminalSplitAxis, new_id: u64) -> bool {
+        match self {
+            Self::Leaf(id) if *id == target_id => {
+                let existing = *id;
+                *self = Self::Split {
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf(existing)),
+                    second: Box::new(Self::Leaf(new_id)),
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split_leaf(target_id, axis, new_id)
+                    || second.split_leaf(target_id, axis, new_id)
+            }
+        }
+    }
+
+    pub fn remove_leaf(&mut self, target_id: u64) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                if matches!(first.as_ref(), Self::Leaf(id) if *id == target_id) {
+                    let promoted = (**second).clone();
+                    *self = promoted;
+                    return true;
+                }
+                if matches!(second.as_ref(), Self::Leaf(id) if *id == target_id) {
+                    let promoted = (**first).clone();
+                    *self = promoted;
+                    return true;
+                }
+                first.remove_leaf(target_id) || second.remove_leaf(target_id)
+            }
+        }
+    }
+
+    pub fn leaf_ids(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf(id) => out.push(*id),
+            Self::Split { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    pub fn layout(
+        &self,
+        rect_px: [f32; 4],
+        header_h_px: f32,
+        out_panes: &mut Vec<TerminalPaneRect>,
+        out_dividers: &mut Vec<[f32; 4]>,
+    ) {
+        let [x, y, w, h] = rect_px;
+        match self {
+            Self::Leaf(pane_id) => {
+                let hdr_h = header_h_px.clamp(0.0, h.max(0.0));
+                let body_h = (h - hdr_h).max(0.0);
+                out_panes.push(TerminalPaneRect {
+                    pane_id: *pane_id,
+                    pane_rect_px: [x, y, w.max(0.0), h.max(0.0)],
+                    header_rect_px: [x, y, w.max(0.0), hdr_h],
+                    body_rect_px: [x, y + hdr_h, w.max(0.0), body_h],
+                });
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let r = if ratio.is_finite() {
+                    ratio.clamp(0.15, 0.85)
+                } else {
+                    0.5
+                };
+                match axis {
+                    TerminalSplitAxis::Right => {
+                        let divider_w = if w >= 3.0 { 1.0 } else { 0.0 };
+                        let usable_w = (w - divider_w).max(0.0);
+                        let first_w = (usable_w * r).round();
+                        let second_w = (usable_w - first_w).max(0.0);
+                        first.layout([x, y, first_w, h], header_h_px, out_panes, out_dividers);
+                        if divider_w > 0.0 {
+                            out_dividers.push([x + first_w, y, divider_w, h.max(0.0)]);
+                        }
+                        second.layout(
+                            [x + first_w + divider_w, y, second_w, h],
+                            header_h_px,
+                            out_panes,
+                            out_dividers,
+                        );
+                    }
+                    TerminalSplitAxis::Down => {
+                        let divider_h = if h >= 3.0 { 1.0 } else { 0.0 };
+                        let usable_h = (h - divider_h).max(0.0);
+                        let first_h = (usable_h * r).round();
+                        let second_h = (usable_h - first_h).max(0.0);
+                        first.layout([x, y, w, first_h], header_h_px, out_panes, out_dividers);
+                        if divider_h > 0.0 {
+                            out_dividers.push([x, y + first_h, w.max(0.0), divider_h]);
+                        }
+                        second.layout(
+                            [x, y + first_h + divider_h, w, second_h],
+                            header_h_px,
+                            out_panes,
+                            out_dividers,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_term_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~')
+}
+
+fn snapshot_char_at(snapshot: &TermSnapshot, row: u16, col: u16) -> char {
+    snapshot
+        .lines
+        .get(row as usize)
+        .map(|line| {
+            let s = line.slice_columns(col, col.saturating_add(1));
+            s.chars().next().unwrap_or(' ')
+        })
+        .unwrap_or(' ')
+}
+
+pub fn find_word_bounds(snapshot: &TermSnapshot, row: u16, col: u16) -> ((u16, u16), (u16, u16)) {
+    if snapshot.rows == 0 || snapshot.cols == 0 || snapshot.lines.is_empty() {
+        return ((row, col), (row, col));
+    }
+    let row = row.min(snapshot.rows - 1);
+    let col = col.min(snapshot.cols - 1);
+    let target = snapshot_char_at(snapshot, row, col);
+    let is_word = is_term_word_char(target);
+    let mut start = col;
+    while start > 0 && is_term_word_char(snapshot_char_at(snapshot, row, start - 1)) == is_word {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < snapshot.cols
+        && is_term_word_char(snapshot_char_at(snapshot, row, end + 1)) == is_word
+    {
+        end += 1;
+    }
+    ((row, start), (row, end.saturating_add(1).min(snapshot.cols)))
+}
+
+/// Walks the terminal grid from `pos` in `dir` (+1 right, -1 left) to the next
+/// word boundary, mirroring Tern's `Ctrl+Shift+Left/Right` word selection.
+pub fn word_edge(snapshot: &TermSnapshot, pos: (u16, u16), dir: isize) -> (u16, u16) {
+    let rows = snapshot.rows as isize;
+    let cols = snapshot.cols as isize;
+    let total = rows * cols;
+    if total <= 0 {
+        return pos;
+    }
+    let char_at = |k: isize| -> char {
+        let r = (k / cols) as u16;
+        let c = (k % cols) as u16;
+        snapshot_char_at(snapshot, r, c)
+    };
+    let mut i = (pos.0 as isize * cols + pos.1 as isize).clamp(0, total - 1);
+    if dir > 0 {
+        while i < total && !is_term_word_char(char_at(i)) {
+            i += 1;
+        }
+        while i < total && is_term_word_char(char_at(i)) {
+            i += 1;
+        }
+        let clamped = i.min(total);
+        if clamped >= total {
+            ((rows - 1) as u16, cols as u16)
+        } else {
+            ((clamped / cols) as u16, (clamped % cols) as u16)
+        }
+    } else {
+        i -= 1;
+        while i >= 0 && !is_term_word_char(char_at(i)) {
+            i -= 1;
+        }
+        while i >= 0 && is_term_word_char(char_at(i)) {
+            i -= 1;
+        }
+        let next = (i + 1).clamp(0, total - 1);
+        ((next / cols) as u16, (next % cols) as u16)
     }
 }
 
@@ -368,4 +699,51 @@ pub fn winit_key_to_term_bytes(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrollbar_hidden_without_scrollback() {
+        assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 0, 0, 10, 1.0).is_none());
+        assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 50, 0, 0, 1.0).is_none());
+        assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 6.0, 200.0], 50, 0, 10, 1.0).is_none());
+    }
+
+    #[test]
+    fn scrollbar_positions_and_hit_testing() {
+        let body = [10.0, 20.0, 400.0, 204.0];
+        let bottom = TerminalScrollbarLayout::compute(body, 100, 0, 20, 1.0).unwrap();
+        let top = TerminalScrollbarLayout::compute(body, 100, 100, 20, 1.0).unwrap();
+        let mid = TerminalScrollbarLayout::compute(body, 100, 50, 20, 1.0).unwrap();
+
+        // Track sits inside right margin.
+        assert_eq!(bottom.track_rect_px[0], 402.0);
+        assert_eq!(bottom.track_rect_px[1], 22.0);
+        assert_eq!(bottom.track_rect_px[2], 6.0);
+        assert_eq!(bottom.track_rect_px[3], 200.0);
+
+        // Thumb at bottom when offset == 0, at top when offset == scrollback_len.
+        let bottom_edge = bottom.thumb_rect_px[1] + bottom.thumb_rect_px[3];
+        let track_bottom = bottom.track_rect_px[1] + bottom.track_rect_px[3];
+        assert!((bottom_edge - track_bottom).abs() < 0.01);
+        assert!((top.thumb_rect_px[1] - top.track_rect_px[1]).abs() < 0.01);
+        assert!(mid.thumb_rect_px[1] > top.thumb_rect_px[1]);
+        assert!(mid.thumb_rect_px[1] < bottom.thumb_rect_px[1]);
+
+        // Hit testing.
+        assert!(bottom.hit_test_track(405.0, 50.0));
+        assert!(!bottom.hit_test_track(200.0, 50.0));
+        assert!(bottom.hit_test_thumb(405.0, bottom.thumb_rect_px[1] + 2.0));
+        assert!(!bottom.hit_test_thumb(405.0, top.thumb_rect_px[1] + 2.0));
+
+        // Round-trip thumb drag / click mapping.
+        assert_eq!(top.scrollback_offset_for_thumb_top(top.thumb_rect_px[1]), 100);
+        assert_eq!(bottom.scrollback_offset_for_thumb_top(bottom.thumb_rect_px[1]), 0);
+        assert_eq!(mid.scrollback_offset_for_thumb_top(mid.thumb_rect_px[1]), 50);
+        assert_eq!(mid.scrollback_offset_for_click(top.track_rect_px[1]), 100);
+        assert_eq!(mid.scrollback_offset_for_click(track_bottom), 0);
+    }
 }

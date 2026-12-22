@@ -8,40 +8,37 @@ use glyphon::{
     cosmic_text::Align,
 };
 use lumen_core::{
-    DiagnosticItem, DiagnosticSeverity, DiffMarkers, Document, FileTree, LineDiffKind,
-    Selection, SyntaxHighlighter, TabInfo, utf16_to_char_col,
+    DiagnosticItem, DiagnosticSeverity, DiffMarkers, Document, FileTree, LineDiffKind, Selection,
+    SyntaxHighlighter, TabInfo, utf16_to_char_col,
 };
+use lumen_term::TermSnapshot;
 use lumen_ui::code_action_popup::CodeActionPopupState;
 use lumen_ui::rename_popup::RenamePopupState;
-use lumen_term::TermSnapshot;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::quad_pipeline::{QuadInstance, QuadPipeline};
+use lumen_ui::completion_popup::CompletionPopupState;
+use lumen_ui::confirm_modal::{ConfirmModalLayout, ConfirmModalState};
+use lumen_ui::drag_overlay::{DragOverlayLayout, DragOverlayState};
 use lumen_ui::editor_view::{
-    self, EditorView, FONT_SIZE_LOGICAL, FocusTarget, GUTTER_DIFF_BAR_W_LOGICAL,
+    self, ChooserLayout, EditorView, FONT_SIZE_LOGICAL, FocusTarget, GUTTER_DIFF_BAR_W_LOGICAL,
     GUTTER_DIFF_DELETE_TICK_H_LOGICAL, GUTTER_DIFF_DELETE_TICK_W_LOGICAL, GUTTER_PAD_X_LOGICAL,
     LINE_HEIGHT_LOGICAL, LayoutMetrics, LspStatus, PaneRect, SCROLL_BUFFER_LINES,
     STATUS_TEXT_PAD_X_LOGICAL, TOP_PAD_LOGICAL,
 };
-use lumen_ui::completion_popup::CompletionPopupState;
 use lumen_ui::hover_tooltip::{HoverInlineStyle, HoverTooltipState};
 use lumen_ui::palette::{PaletteMode, PaletteState};
+use lumen_ui::path_input::{PathInputLayout, PathInputState};
 use lumen_ui::project_search_ui::{
     ProjectSearchLayout, ProjectSearchPanelState, SearchResultRow, SidebarMode,
     SidebarModeSwitcherLayout,
 };
 use lumen_ui::search_overlay::SearchOverlayState;
 use lumen_ui::sidebar::{SidebarLayout, SidebarRowRole};
-use lumen_ui::tabs::TabBarLayout;
-use lumen_ui::terminal_view::{TerminalGridMetrics, TerminalSelection};
-use lumen_ui::theme::{
-    DIAG_ERROR, DIAG_INFO, DIAG_VIRTUAL_ERROR, DIAG_VIRTUAL_WARNING, DIAG_WARNING, DIFF_ADDED,
-    DIFF_DELETED, DIFF_MODIFIED, ResolvedTheme, SEARCH_ACTIVE_MATCH_BG, SEARCH_MATCH_BG,
-    SELECTION_ACTIVE_BG, SELECTION_INACTIVE_BG, TERMINAL_BG, TERMINAL_DEFAULT_FG, ThemeColor,
-};
-
-const PROJECT_SEARCH_MATCH_BG: ThemeColor = ThemeColor::rgba(0xF5, 0x9E, 0x0B, 64);
+use lumen_ui::tabs::{SplitBadgeLayout, TabBarLayout, split_badge_partition};
+use lumen_ui::terminal_view::{TerminalGridMetrics, TerminalScrollbarLayout, TerminalSelection};
+use lumen_ui::theme::{ResolvedTheme, ThemeColor};
 
 #[derive(Debug)]
 pub enum RenderOutcome {
@@ -65,9 +62,16 @@ pub struct PaneRenderInput<'a> {
     pub show_diff_markers: bool,
     pub show_search_highlights: bool,
     pub is_active_pane: bool,
+    pub pane_number: Option<usize>,
+    #[allow(dead_code)]
+    pub buffer_id: u64,
 }
 
 pub struct TerminalRenderInput<'a> {
+    pub pane_number: usize,
+    #[allow(dead_code)]
+    pub pane_rect_px: [f32; 4],
+    pub header_rect_px: [f32; 4],
     pub snapshot: &'a TermSnapshot,
     pub grid: &'a TerminalGridMetrics,
     pub selection: &'a TerminalSelection,
@@ -78,6 +82,13 @@ pub struct TerminalRenderInput<'a> {
     pub line_height: f32,
     pub focused: bool,
     pub resizing: bool,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
+}
+
+struct TerminalPaneRenderBuffers {
+    header_buffer: Buffer,
+    row_buffers: Vec<Buffer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +108,7 @@ struct PaneRenderBuffers {
     gutter_buffer: Buffer,
     editor_buffer: Buffer,
     virtual_text_buffer: Buffer,
+    split_badge_buffer: Buffer,
     tab_buffers: Vec<Buffer>,
 }
 
@@ -105,13 +117,17 @@ impl PaneRenderBuffers {
         let mut gutter_buffer = Buffer::new(font_system, text_metrics);
         let mut editor_buffer = Buffer::new(font_system, text_metrics);
         let mut virtual_text_buffer = Buffer::new(font_system, text_metrics);
+        let mut split_badge_buffer =
+            Buffer::new(font_system, Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL));
         gutter_buffer.set_wrap(Wrap::None);
         editor_buffer.set_wrap(Wrap::None);
         virtual_text_buffer.set_wrap(Wrap::None);
+        split_badge_buffer.set_wrap(Wrap::None);
         Self {
             gutter_buffer,
             editor_buffer,
             virtual_text_buffer,
+            split_badge_buffer,
             tab_buffers: Vec::new(),
         }
     }
@@ -120,6 +136,41 @@ impl PaneRenderBuffers {
         self.editor_buffer.set_metrics(editor_metrics);
         self.gutter_buffer.set_metrics(editor_metrics);
         self.virtual_text_buffer.set_metrics(editor_metrics);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChooserRenderInput {
+    pub pane_rect_px: [f32; 4],
+    pub pane_number: Option<usize>,
+    pub focused: bool,
+    pub selected_index: usize,
+    pub hovered_index: Option<usize>,
+}
+
+struct ChooserRenderBuffers {
+    title_buffer: Buffer,
+    opt0_buffer: Buffer,
+    opt1_buffer: Buffer,
+    hint_buffer: Buffer,
+}
+
+impl ChooserRenderBuffers {
+    fn new(font_system: &mut FontSystem, metrics: Metrics) -> Self {
+        let mut title_buffer = Buffer::new(font_system, metrics);
+        title_buffer.set_wrap(Wrap::None);
+        let mut opt0_buffer = Buffer::new(font_system, metrics);
+        opt0_buffer.set_wrap(Wrap::None);
+        let mut opt1_buffer = Buffer::new(font_system, metrics);
+        opt1_buffer.set_wrap(Wrap::None);
+        let mut hint_buffer = Buffer::new(font_system, metrics);
+        hint_buffer.set_wrap(Wrap::None);
+        Self {
+            title_buffer,
+            opt0_buffer,
+            opt1_buffer,
+            hint_buffer,
+        }
     }
 }
 
@@ -141,7 +192,8 @@ pub struct GpuRenderer {
     text_renderer: TextRenderer,
     modal_text_renderer: TextRenderer,
     viewport: Viewport,
-    pane_buffers: [PaneRenderBuffers; 2],
+    pane_buffers: Vec<PaneRenderBuffers>,
+    chooser_buffers: Vec<ChooserRenderBuffers>,
     status_buffer: Buffer,
     sidebar_switcher_buffers: [Buffer; 3],
     sidebar_row_buffers: Vec<Buffer>,
@@ -161,8 +213,14 @@ pub struct GpuRenderer {
     hover_buffer: Buffer,
     rename_input_buffer: Buffer,
     rename_error_buffer: Buffer,
-    terminal_header_buffer: Buffer,
-    terminal_row_buffers: Vec<Buffer>,
+    drag_label_buffer: Buffer,
+    confirm_title_buffer: Buffer,
+    confirm_list_buffer: Buffer,
+    confirm_hints_buffer: Buffer,
+    path_label_buffer: Buffer,
+    path_input_buffer: Buffer,
+    path_footer_buffer: Buffer,
+    terminal_pane_buffers: Vec<TerminalPaneRenderBuffers>,
     terminal_measure_buffer: Buffer,
     current_editor_font_size: f32,
     current_editor_line_height: f32,
@@ -176,9 +234,9 @@ pub struct GpuRenderer {
 
 impl GpuRenderer {
     pub fn new(window: Arc<Window>, display_handle: OwnedDisplayHandle) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display_handle)),
-        );
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(display_handle),
+        ));
 
         let surface = instance
             .create_surface(window.clone())
@@ -276,7 +334,7 @@ impl GpuRenderer {
         let viewport = Viewport::new(&device, &cache);
 
         let text_metrics = Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL);
-        let pane_buffers = [
+        let pane_buffers = vec![
             PaneRenderBuffers::new(&mut font_system, text_metrics),
             PaneRenderBuffers::new(&mut font_system, text_metrics),
         ];
@@ -300,7 +358,6 @@ impl GpuRenderer {
         let mut hover_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut rename_input_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut rename_error_buffer = Buffer::new(&mut font_system, text_metrics);
-        let mut terminal_header_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut terminal_measure_buffer = Buffer::new(&mut font_system, text_metrics);
 
         status_buffer.set_wrap(Wrap::None);
@@ -323,8 +380,42 @@ impl GpuRenderer {
         hover_buffer.set_wrap(Wrap::None);
         rename_input_buffer.set_wrap(Wrap::None);
         rename_error_buffer.set_wrap(Wrap::None);
-        terminal_header_buffer.set_wrap(Wrap::None);
         terminal_measure_buffer.set_wrap(Wrap::None);
+        let mut drag_label_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
+        );
+        let mut confirm_title_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
+        );
+        let mut confirm_list_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(14.0, 22.0),
+        );
+        let mut confirm_hints_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(13.0, 20.0),
+        );
+        let mut path_label_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(13.0, 18.0),
+        );
+        let mut path_input_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
+        );
+        let mut path_footer_buffer = Buffer::new(
+            &mut font_system,
+            Metrics::new(13.0, 18.0),
+        );
+        drag_label_buffer.set_wrap(Wrap::None);
+        confirm_title_buffer.set_wrap(Wrap::None);
+        confirm_list_buffer.set_wrap(Wrap::None);
+        confirm_hints_buffer.set_wrap(Wrap::None);
+        path_label_buffer.set_wrap(Wrap::None);
+        path_input_buffer.set_wrap(Wrap::None);
+        path_footer_buffer.set_wrap(Wrap::None);
 
         Ok(Self {
             instance,
@@ -343,6 +434,7 @@ impl GpuRenderer {
             modal_text_renderer,
             viewport,
             pane_buffers,
+            chooser_buffers: Vec::new(),
             status_buffer,
             sidebar_switcher_buffers: [sw_files_buffer, sw_search_buffer, sw_refs_buffer],
             sidebar_row_buffers: Vec::new(),
@@ -362,8 +454,14 @@ impl GpuRenderer {
             hover_buffer,
             rename_input_buffer,
             rename_error_buffer,
-            terminal_header_buffer,
-            terminal_row_buffers: Vec::new(),
+            drag_label_buffer,
+            confirm_title_buffer,
+            confirm_list_buffer,
+            confirm_hints_buffer,
+            path_label_buffer,
+            path_input_buffer,
+            path_footer_buffer,
+            terminal_pane_buffers: Vec::new(),
             terminal_measure_buffer,
             current_editor_font_size: FONT_SIZE_LOGICAL,
             current_editor_line_height: LINE_HEIGHT_LOGICAL,
@@ -401,12 +499,8 @@ impl GpuRenderer {
         self.terminal_measure_buffer
             .set_size(Some(10_000.0), Some(lh));
         let attrs = Attrs::new().family(Family::Monospace);
-        self.terminal_measure_buffer.set_text(
-            "MMMMMMMMMM",
-            &attrs,
-            Shaping::Advanced,
-            None,
-        );
+        self.terminal_measure_buffer
+            .set_text("MMMMMMMMMM", &attrs, Shaping::Advanced, None);
         self.terminal_measure_buffer
             .shape_until_scroll(&mut self.font_system, false);
 
@@ -423,7 +517,8 @@ impl GpuRenderer {
                 break;
             }
         }
-        let cell_w = measured.unwrap_or_else(|| TerminalGridMetrics::default_cell_width_logical(fs));
+        let cell_w =
+            measured.unwrap_or_else(|| TerminalGridMetrics::default_cell_width_logical(fs));
         self.cached_terminal_cell_width = Some((fs, lh, cell_w));
         cell_w
     }
@@ -519,7 +614,7 @@ impl GpuRenderer {
         let mut show_virtual_text = false;
         let mut virtual_text_left_px = 0.0f32;
         let mut virtual_text_top_px = 0.0f32;
-        let mut virtual_text_color = DIAG_VIRTUAL_WARNING;
+        let mut virtual_text_color = resolved_theme.diag_virtual_warning;
         let mut fallback_diag: Option<String> = None;
 
         if input.is_active_pane
@@ -528,8 +623,8 @@ impl GpuRenderer {
             let sanitized = editor_view::sanitize_single_line_message(&diag.message);
             if !sanitized.is_empty() {
                 let vt_color = match diag.severity {
-                    DiagnosticSeverity::Error => DIAG_VIRTUAL_ERROR,
-                    _ => DIAG_VIRTUAL_WARNING,
+                    DiagnosticSeverity::Error => resolved_theme.diag_virtual_error,
+                    _ => resolved_theme.diag_virtual_warning,
                 };
                 let vt_text = format!("  {sanitized}");
                 let vt_attrs = Attrs::new()
@@ -543,11 +638,8 @@ impl GpuRenderer {
                 pb.virtual_text_buffer
                     .shape_until_scroll(&mut self.font_system, false);
 
-                let vt_width_logical = measure_buffer_line_width(
-                    &pb.virtual_text_buffer,
-                    &vt_text,
-                    cell_w_logical,
-                );
+                let vt_width_logical =
+                    measure_buffer_line_width(&pb.virtual_text_buffer, &vt_text, cell_w_logical);
 
                 if visible_range.contains(&cursor_line) && shaped_range.contains(&cursor_line) {
                     let visible_line_idx = cursor_line - shaped_range.start;
@@ -571,8 +663,7 @@ impl GpuRenderer {
                         virtual_text_left_px =
                             pane_rect.text_origin_x_px + line_end_logical * scale;
                         virtual_text_top_px = pane_rect.editor_top_y_px
-                            + (TOP_PAD_LOGICAL
-                                + cursor_line as f32 * line_height_logical
+                            + (TOP_PAD_LOGICAL + cursor_line as f32 * line_height_logical
                                 - input.scroll_y)
                                 * scale;
                         virtual_text_color = vt_color;
@@ -629,10 +720,18 @@ impl GpuRenderer {
         lsp_status: &LspStatus,
         git_branch: Option<&str>,
         diff_counts: Option<(usize, usize, usize)>,
-        terminal: Option<TerminalRenderInput<'_>>,
+        terminals: &[TerminalRenderInput<'_>],
+        terminal_dividers: &[[f32; 4]],
+        pane_rects: &[PaneRect],
+        workspace_dividers: &[lumen_core::WorkspaceDividerLayout],
+        choosers: &[ChooserRenderInput],
         resolved_theme: &ResolvedTheme,
+        keymap: &lumen_core::Keymap,
         status_flash: Option<&str>,
         status_flash_is_error: bool,
+        drag_overlay: &DragOverlayState,
+        confirm_modal: Option<&ConfirmModalState>,
+        path_input: Option<&PathInputState>,
     ) -> RenderOutcome {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -689,28 +788,33 @@ impl GpuRenderer {
 
         let font_size_logical = view.font_size_logical();
         let line_height_logical = view.line_height_logical();
+        let pane_count = panes.len().min(pane_rects.len());
+        let editor_metrics = Metrics::new(font_size_logical, line_height_logical);
+        while self.pane_buffers.len() < pane_count {
+            self.pane_buffers
+                .push(PaneRenderBuffers::new(&mut self.font_system, editor_metrics));
+        }
         if (font_size_logical - self.current_editor_font_size).abs() > f32::EPSILON
             || (line_height_logical - self.current_editor_line_height).abs() > f32::EPSILON
         {
-            let editor_metrics = Metrics::new(font_size_logical, line_height_logical);
-            self.pane_buffers[0].set_editor_metrics(editor_metrics);
-            self.pane_buffers[1].set_editor_metrics(editor_metrics);
+            for pb in &mut self.pane_buffers {
+                pb.set_editor_metrics(editor_metrics);
+            }
             self.current_editor_font_size = font_size_logical;
             self.current_editor_line_height = line_height_logical;
         }
 
-        let pane_count = metrics.pane_count.min(panes.len()).min(2);
         let scale = metrics.scale_factor;
         let cell_w_logical = view.mono_cell_width_logical();
 
-        let mut synced_panes: [Option<SyncedPaneLayout>; 2] = [None, None];
+        let mut synced_panes: Vec<Option<SyncedPaneLayout>> = vec![None; pane_count];
         let mut active_fallback_diag: Option<String> = None;
 
         for pane_idx in 0..pane_count {
             let (synced, fallback) = self.sync_pane(
                 pane_idx,
                 &panes[pane_idx],
-                &metrics.panes[pane_idx],
+                &pane_rects[pane_idx],
                 view,
                 highlighter,
                 resolved_theme,
@@ -722,29 +826,50 @@ impl GpuRenderer {
         }
 
         // Status bar text for the active pane.
-        let active_pane_idx = metrics.active_pane_index.min(pane_count.saturating_sub(1));
-        if metrics.show_status_bar && metrics.status_h_px > 0.0 && pane_count > 0 {
-            let active_doc = panes[active_pane_idx].doc;
-            let trailing = status_flash.or(active_fallback_diag.as_deref());
-            let mut status_text = editor_view::format_status_bar_with_git_diff(
-                active_doc,
-                git_branch,
-                diff_counts,
-                lsp_status,
-                trailing,
-            );
-            if code_actions_supported {
-                let cursor_line = active_doc.line_col().0;
-                if panes[active_pane_idx]
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.line == cursor_line)
-                {
-                    status_text.push_str(" | [fix: Ctrl+.]");
+        let active_pane_idx = panes
+            .iter()
+            .take(pane_count)
+            .position(|p| p.is_active_pane)
+            .unwrap_or(0);
+        if metrics.show_status_bar && metrics.status_h_px > 0.0 {
+            let status_text = if pane_count > 0 {
+                let active_doc = panes[active_pane_idx].doc;
+                let trailing = status_flash.or(active_fallback_diag.as_deref());
+                let mut text = editor_view::format_status_bar_with_git_diff(
+                    active_doc,
+                    git_branch,
+                    diff_counts,
+                    lsp_status,
+                    trailing,
+                );
+                if code_actions_supported {
+                    let cursor_line = active_doc.line_col().0;
+                    if panes[active_pane_idx]
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.line == cursor_line)
+                    {
+                        text.push_str(" | [fix: Ctrl+.]");
+                    }
                 }
-            }
+                text
+            } else {
+                let mode_label = match focus_target {
+                    FocusTarget::PaneChooser => "NEW SPLIT",
+                    FocusTarget::WorkspaceTerminal | FocusTarget::Terminal => "TERMINAL",
+                    _ => "LUMEN",
+                };
+                let mut parts = vec![mode_label.to_string()];
+                if let Some(branch) = git_branch {
+                    parts.push(format!("git:{branch}"));
+                }
+                if let Some(flash) = status_flash {
+                    parts.push(flash.to_string());
+                }
+                parts.join(" | ")
+            };
             let status_color = if status_flash_is_error && status_flash.is_some() {
-                DIAG_ERROR
+                resolved_theme.diag_error
             } else {
                 resolved_theme.accent
             };
@@ -761,15 +886,18 @@ impl GpuRenderer {
                 .shape_until_scroll(&mut self.font_system, false);
         }
 
-        let tab_layouts: Vec<TabBarLayout> = (0..pane_count)
-            .map(|idx| {
-                TabBarLayout::compute_in_rect(
-                    panes[idx].tabs,
-                    metrics.panes[idx].tab_bar,
-                    scale,
-                )
-            })
-            .collect();
+        let mut split_badges: Vec<Option<SplitBadgeLayout>> = Vec::with_capacity(pane_count);
+        let mut tab_layouts: Vec<TabBarLayout> = Vec::with_capacity(pane_count);
+        for idx in 0..pane_count {
+            let (badge, tabs_rect) =
+                split_badge_partition(pane_rects[idx].tab_bar, panes[idx].pane_number, scale);
+            split_badges.push(badge);
+            tab_layouts.push(TabBarLayout::compute_in_rect(
+                panes[idx].tabs,
+                tabs_rect,
+                scale,
+            ));
+        }
 
         let switcher_layout = SidebarModeSwitcherLayout::compute(metrics, sidebar_mode);
         let content_top_y_px = switcher_layout
@@ -788,11 +916,9 @@ impl GpuRenderer {
                 content_top_y_px,
                 focus_target,
             ),
-            SidebarMode::Refs => ProjectSearchLayout::compute_refs_below_y(
-                refs,
-                metrics,
-                content_top_y_px,
-            ),
+            SidebarMode::Refs => {
+                ProjectSearchLayout::compute_refs_below_y(refs, metrics, content_top_y_px)
+            }
             SidebarMode::Files => None,
         };
         let sidebar_group_state: Option<&ProjectSearchPanelState> = match sidebar_mode {
@@ -812,21 +938,28 @@ impl GpuRenderer {
         let accent_color = resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb);
         let accent_soft_color = resolved_theme.accent_soft.to_gpu_rgba(self.surface_is_srgb);
         let muted_color = resolved_theme.text_muted.to_gpu_rgba(self.surface_is_srgb);
-        let search_match_color = SEARCH_MATCH_BG.to_gpu_rgba(self.surface_is_srgb);
-        let search_active_color = SEARCH_ACTIVE_MATCH_BG.to_gpu_rgba(self.surface_is_srgb);
-        let ps_match_bg_color = PROJECT_SEARCH_MATCH_BG.to_gpu_rgba(self.surface_is_srgb);
+        let search_match_color = resolved_theme
+            .search_match_bg
+            .to_gpu_rgba(self.surface_is_srgb);
+        let search_active_color = resolved_theme
+            .search_active_match_bg
+            .to_gpu_rgba(self.surface_is_srgb);
+        let ps_match_bg_color = ThemeColor::rgba(
+            resolved_theme.accent.r,
+            resolved_theme.accent.g,
+            resolved_theme.accent.b,
+            64,
+        )
+        .to_gpu_rgba(self.surface_is_srgb);
 
         let chrome_metrics = Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL);
-        let mut quads = Vec::with_capacity(
-            32 + tab_layouts.iter().map(|t| t.items.len() * 2).sum::<usize>(),
-        );
+        let mut quads =
+            Vec::with_capacity(32 + tab_layouts.iter().map(|t| t.items.len() * 2).sum::<usize>());
 
         // 0. Sidebar background, switcher, and active mode chrome.
         if metrics.sidebar_visible && metrics.sidebar_w_px > 0.0 {
             quads.push(QuadInstance::new(metrics.sidebar_rect_px, surface_color));
-            if metrics.sidebar_border_rect_px[2] > 0.0
-                && metrics.sidebar_border_rect_px[3] > 0.0
-            {
+            if metrics.sidebar_border_rect_px[2] > 0.0 && metrics.sidebar_border_rect_px[3] > 0.0 {
                 quads.push(QuadInstance::new(
                     metrics.sidebar_border_rect_px,
                     border_color,
@@ -938,8 +1071,7 @@ impl GpuRenderer {
             let search_w = ((sw.search_tab_rect_px[2] / scale) - 10.0).max(1.0);
             let refs_w = ((sw.refs_tab_rect_px[2] / scale) - 10.0).max(1.0);
 
-            self.sidebar_switcher_buffers[0]
-                .set_size(Some(files_w), Some(LINE_HEIGHT_LOGICAL));
+            self.sidebar_switcher_buffers[0].set_size(Some(files_w), Some(LINE_HEIGHT_LOGICAL));
             self.sidebar_switcher_buffers[0].set_text(
                 "Files",
                 &Attrs::new()
@@ -948,11 +1080,9 @@ impl GpuRenderer {
                 Shaping::Advanced,
                 None,
             );
-            self.sidebar_switcher_buffers[0]
-                .shape_until_scroll(&mut self.font_system, false);
+            self.sidebar_switcher_buffers[0].shape_until_scroll(&mut self.font_system, false);
 
-            self.sidebar_switcher_buffers[1]
-                .set_size(Some(search_w), Some(LINE_HEIGHT_LOGICAL));
+            self.sidebar_switcher_buffers[1].set_size(Some(search_w), Some(LINE_HEIGHT_LOGICAL));
             self.sidebar_switcher_buffers[1].set_text(
                 "Search",
                 &Attrs::new()
@@ -961,11 +1091,9 @@ impl GpuRenderer {
                 Shaping::Advanced,
                 None,
             );
-            self.sidebar_switcher_buffers[1]
-                .shape_until_scroll(&mut self.font_system, false);
+            self.sidebar_switcher_buffers[1].shape_until_scroll(&mut self.font_system, false);
 
-            self.sidebar_switcher_buffers[2]
-                .set_size(Some(refs_w), Some(LINE_HEIGHT_LOGICAL));
+            self.sidebar_switcher_buffers[2].set_size(Some(refs_w), Some(LINE_HEIGHT_LOGICAL));
             self.sidebar_switcher_buffers[2].set_text(
                 "Refs",
                 &Attrs::new()
@@ -974,8 +1102,7 @@ impl GpuRenderer {
                 Shaping::Advanced,
                 None,
             );
-            self.sidebar_switcher_buffers[2]
-                .shape_until_scroll(&mut self.font_system, false);
+            self.sidebar_switcher_buffers[2].shape_until_scroll(&mut self.font_system, false);
         }
 
         if let Some(ref sb) = sidebar_layout {
@@ -1016,9 +1143,9 @@ impl GpuRenderer {
                 .color(resolved_theme.accent_soft.to_glyphon());
 
             if sidebar_mode == SidebarMode::Search {
-                let input_w =
-                    ((ps.input_bounds_px[2] - ps.input_bounds_px[0]).max(1) as f32 / scale)
-                        .max(1.0);
+                let input_w = ((ps.input_bounds_px[2] - ps.input_bounds_px[0]).max(1) as f32
+                    / scale)
+                    .max(1.0);
                 self.project_search_input_buffer
                     .set_size(Some(input_w), Some(LINE_HEIGHT_LOGICAL));
                 if project_search.query().is_empty() {
@@ -1058,8 +1185,8 @@ impl GpuRenderer {
                 self.project_search_case_buffer
                     .shape_until_scroll(&mut self.font_system, false);
 
-                let regex_w = ((ps.regex_toggle_bounds_px[2] - ps.regex_toggle_bounds_px[0])
-                    .max(1) as f32
+                let regex_w = ((ps.regex_toggle_bounds_px[2] - ps.regex_toggle_bounds_px[0]).max(1)
+                    as f32
                     / scale)
                     .max(1.0);
                 self.project_search_regex_buffer
@@ -1078,19 +1205,17 @@ impl GpuRenderer {
                     .shape_until_scroll(&mut self.font_system, false);
             }
 
-            let status_color = if sidebar_mode == SidebarMode::Search
-                && project_search.error().is_some()
-            {
-                DIAG_ERROR
-            } else {
-                resolved_theme.text_muted
-            };
+            let status_color =
+                if sidebar_mode == SidebarMode::Search && project_search.error().is_some() {
+                    resolved_theme.diag_error
+                } else {
+                    resolved_theme.text_muted
+                };
             let status_attrs = Attrs::new()
                 .family(Family::Monospace)
                 .color(status_color.to_glyphon());
-            let status_w = ((ps.status_bounds_px[2] - ps.status_bounds_px[0]).max(1) as f32
-                / scale)
-                .max(1.0);
+            let status_w =
+                ((ps.status_bounds_px[2] - ps.status_bounds_px[0]).max(1) as f32 / scale).max(1.0);
             self.project_search_status_buffer
                 .set_size(Some(status_w), Some(LINE_HEIGHT_LOGICAL));
             self.project_search_status_buffer.set_text(
@@ -1109,9 +1234,8 @@ impl GpuRenderer {
             }
             self.sidebar_row_buffers.truncate(ps.rows.len().max(16));
 
-            let all_ps_rows: &[SearchResultRow] = sidebar_group_state
-                .map(|state| state.rows())
-                .unwrap_or(&[]);
+            let all_ps_rows: &[SearchResultRow] =
+                sidebar_group_state.map(|state| state.rows()).unwrap_or(&[]);
             for (vis_idx, row_view) in ps.rows.iter().enumerate() {
                 let row_logical_w = ((row_view.bounds_px[2] - row_view.bounds_px[0]).max(1) as f32
                     / scale)
@@ -1173,8 +1297,7 @@ impl GpuRenderer {
                         if m_end > m_start {
                             let prefix_and_before_bytes = line_prefix.len() + before.len();
                             let prefix_and_end_bytes = prefix_and_before_bytes + matched.len();
-                            let prefix_chars =
-                                line_prefix.chars().count() + before.chars().count();
+                            let prefix_chars = line_prefix.chars().count() + before.chars().count();
                             let end_chars = prefix_chars + matched.chars().count();
                             let start_adv = measure_cursor_advance(
                                 buf,
@@ -1220,7 +1343,7 @@ impl GpuRenderer {
             let Some(synced) = synced_panes[pane_idx] else {
                 continue;
             };
-            let pane_rect = &metrics.panes[pane_idx];
+            let pane_rect = &pane_rects[pane_idx];
             let input = &panes[pane_idx];
             let pb = &self.pane_buffers[pane_idx];
             let pane_editor_h_px =
@@ -1228,8 +1351,7 @@ impl GpuRenderer {
             let visible_range = synced.visible_range_start..synced.visible_range_end;
             let shaped_range = synced.shaped_range_start..synced.shaped_range_end;
 
-            if metrics.show_line_numbers && pane_rect.gutter_w_px > 0.0 && pane_editor_h_px > 0.0
-            {
+            if metrics.show_line_numbers && pane_rect.gutter_w_px > 0.0 && pane_editor_h_px > 0.0 {
                 quads.push(QuadInstance::new(pane_rect.gutter, surface_color));
             }
             if metrics.show_line_numbers
@@ -1248,9 +1370,13 @@ impl GpuRenderer {
                 let bar_w_px = (GUTTER_DIFF_BAR_W_LOGICAL * scale).round().max(2.0);
                 let tick_w_px = (GUTTER_DIFF_DELETE_TICK_W_LOGICAL * scale).round().max(4.0);
                 let tick_h_px = (GUTTER_DIFF_DELETE_TICK_H_LOGICAL * scale).round().max(2.0);
-                let added_color = DIFF_ADDED.to_gpu_rgba(self.surface_is_srgb);
-                let modified_color = DIFF_MODIFIED.to_gpu_rgba(self.surface_is_srgb);
-                let deleted_color = DIFF_DELETED.to_gpu_rgba(self.surface_is_srgb);
+                let added_color = resolved_theme.diff_added.to_gpu_rgba(self.surface_is_srgb);
+                let modified_color = resolved_theme
+                    .diff_modified
+                    .to_gpu_rgba(self.surface_is_srgb);
+                let deleted_color = resolved_theme
+                    .diff_deleted
+                    .to_gpu_rgba(self.surface_is_srgb);
                 let line_h_px = view.line_height_logical() * scale;
 
                 for line in visible_range.clone() {
@@ -1332,7 +1458,10 @@ impl GpuRenderer {
 
             let doc_len = input.doc.len_chars();
             let fallback_selection = [Selection::new(
-                input.selection_anchor.unwrap_or(input.cursor_char).min(doc_len),
+                input
+                    .selection_anchor
+                    .unwrap_or(input.cursor_char)
+                    .min(doc_len),
                 input.cursor_char.min(doc_len),
             )];
             let selections: &[Selection] = if input.selections.is_empty() {
@@ -1342,9 +1471,9 @@ impl GpuRenderer {
             };
             let primary_index = input.primary_index.min(selections.len().saturating_sub(1));
             let selection_color = if input.is_active_pane && focus_target == FocusTarget::Editor {
-                SELECTION_ACTIVE_BG
+                resolved_theme.selection_active_bg
             } else {
-                SELECTION_INACTIVE_BG
+                resolved_theme.selection_inactive_bg
             }
             .to_gpu_rgba(self.surface_is_srgb);
 
@@ -1496,9 +1625,11 @@ impl GpuRenderer {
                     end_adv,
                 ) {
                     let color = match diag.severity {
-                        DiagnosticSeverity::Error => DIAG_ERROR,
-                        DiagnosticSeverity::Warning => DIAG_WARNING,
-                        DiagnosticSeverity::Info | DiagnosticSeverity::Hint => DIAG_INFO,
+                        DiagnosticSeverity::Error => resolved_theme.diag_error,
+                        DiagnosticSeverity::Warning => resolved_theme.diag_warning,
+                        DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {
+                            resolved_theme.diag_info
+                        }
                     };
                     quads.push(QuadInstance::new(
                         rect,
@@ -1507,8 +1638,7 @@ impl GpuRenderer {
                 }
             }
 
-            let focused_editor =
-                input.is_active_pane && focus_target == FocusTarget::Editor;
+            let focused_editor = input.is_active_pane && focus_target == FocusTarget::Editor;
             for (idx, sel) in selections.iter().enumerate() {
                 let head = sel.head.min(doc_len);
                 let line = input.doc.rope().char_to_line(head);
@@ -1528,7 +1658,11 @@ impl GpuRenderer {
                     col as f32 * cell_w_logical
                 };
                 let caret_color = if idx == primary_index {
-                    if focused_editor { accent_color } else { muted_color }
+                    if focused_editor {
+                        accent_color
+                    } else {
+                        muted_color
+                    }
                 } else if focused_editor {
                     accent_soft_color
                 } else {
@@ -1546,10 +1680,23 @@ impl GpuRenderer {
             }
 
             let tab_layout = &tab_layouts[pane_idx];
-            if tab_layout.bar_rect_px[2] > 0.0 && tab_layout.bar_rect_px[3] > 0.0 {
-                quads.push(QuadInstance::new(tab_layout.bar_rect_px, surface_color));
+            if pane_rect.tab_bar[2] > 0.0 && pane_rect.tab_bar[3] > 0.0 {
+                quads.push(QuadInstance::new(pane_rect.tab_bar, surface_color));
+                if let Some(ref badge) = split_badges[pane_idx] {
+                    quads.push(QuadInstance::new(badge.separator_rect_px, border_color));
+                }
+                let border_h = if pane_rect.tab_bar[3] >= 1.0 {
+                    1.0
+                } else {
+                    pane_rect.tab_bar[3].max(0.0)
+                };
                 quads.push(QuadInstance::new(
-                    tab_layout.bottom_border_rect_px,
+                    [
+                        pane_rect.tab_bar[0],
+                        pane_rect.tab_bar[1] + (pane_rect.tab_bar[3] - border_h).max(0.0),
+                        pane_rect.tab_bar[2],
+                        border_h,
+                    ],
                     border_color,
                 ));
                 for item in &tab_layout.items {
@@ -1568,8 +1715,8 @@ impl GpuRenderer {
             }
         }
 
-        // Split divider (1px #242938, or #F59E0B while actively dragging).
-        if let Some(divider) = metrics.split_divider {
+        // Workspace split dividers (1px #242938, or #F59E0B while actively dragging).
+        for divider in workspace_dividers {
             let divider_color = if split_dragging {
                 accent_color
             } else {
@@ -1578,62 +1725,238 @@ impl GpuRenderer {
             quads.push(QuadInstance::new(divider.line_rect_px, divider_color));
         }
 
-        // Embedded Terminal Pane quads & text buffer shaping.
-        let mut active_terminal_rows: usize = 0;
-        let mut active_terminal_has_header = false;
-        if metrics.terminal_visible
-            && metrics.terminal_rect_px[2] > 0.0
-            && metrics.terminal_rect_px[3] > 0.0
+        // Workspace Chooser Panes (empty split choice: 1. Code, 2. Terminal).
+        let mut active_choosers: Vec<ChooserLayout> = Vec::with_capacity(choosers.len());
+        if !choosers.is_empty() {
+            while self.chooser_buffers.len() < choosers.len() {
+                self.chooser_buffers
+                    .push(ChooserRenderBuffers::new(&mut self.font_system, chrome_metrics));
+            }
+            let bg_color = resolved_theme.canvas_bg.to_gpu_rgba(self.surface_is_srgb);
+            let card_bg_color = resolved_theme.surface.to_gpu_rgba(self.surface_is_srgb);
+            let opt_bg_color = resolved_theme.canvas_bg.to_gpu_rgba(self.surface_is_srgb);
+            let opt_selected_bg = ThemeColor::rgba(
+                resolved_theme.accent.r,
+                resolved_theme.accent.g,
+                resolved_theme.accent.b,
+                38,
+            )
+            .to_gpu_rgba(self.surface_is_srgb);
+            let title_attrs = Attrs::new()
+                .family(Family::Monospace)
+                .weight(Weight::BOLD)
+                .color(resolved_theme.text_primary.to_glyphon());
+            let opt_attrs = Attrs::new()
+                .family(Family::Monospace)
+                .color(resolved_theme.text_primary.to_glyphon());
+            let opt_accent_attrs = Attrs::new()
+                .family(Family::Monospace)
+                .weight(Weight::BOLD)
+                .color(resolved_theme.accent.to_glyphon());
+            let hint_attrs = Attrs::new()
+                .family(Family::Monospace)
+                .color(resolved_theme.text_muted.to_glyphon());
+
+            for (idx, chooser) in choosers.iter().enumerate() {
+                let cl = ChooserLayout::compute(chooser.pane_rect_px, scale);
+                quads.push(QuadInstance::new(cl.pane_rect_px, bg_color));
+                if cl.card_rect_px[2] > 0.0 && cl.card_rect_px[3] > 0.0 {
+                    quads.push(QuadInstance::new(cl.card_rect_px, card_bg_color));
+                    let card_border = if chooser.focused {
+                        accent_color
+                    } else {
+                        border_color
+                    };
+                    let [cx, cy, cw, ch] = cl.card_rect_px;
+                    quads.push(QuadInstance::new([cx, cy, cw, 1.0], card_border));
+                    quads.push(QuadInstance::new([cx, cy + ch - 1.0, cw, 1.0], card_border));
+                    quads.push(QuadInstance::new([cx, cy, 1.0, ch], card_border));
+                    quads.push(QuadInstance::new([cx + cw - 1.0, cy, 1.0, ch], card_border));
+                }
+
+                for (opt_idx, &opt_rect) in cl.options.iter().enumerate() {
+                    if opt_rect[2] > 0.0 && opt_rect[3] > 0.0 {
+                        let is_selected = chooser.selected_index == opt_idx
+                            || chooser.hovered_index == Some(opt_idx);
+                        let fill = if is_selected {
+                            opt_selected_bg
+                        } else {
+                            opt_bg_color
+                        };
+                        quads.push(QuadInstance::new(opt_rect, fill));
+                        let oborder = if is_selected && chooser.focused {
+                            accent_color
+                        } else {
+                            border_color
+                        };
+                        let [ox, oy, ow, oh] = opt_rect;
+                        quads.push(QuadInstance::new([ox, oy, ow, 1.0], oborder));
+                        quads.push(QuadInstance::new([ox, oy + oh - 1.0, ow, 1.0], oborder));
+                        quads.push(QuadInstance::new([ox, oy, 1.0, oh], oborder));
+                        quads.push(QuadInstance::new([ox + ow - 1.0, oy, 1.0, oh], oborder));
+                    }
+                }
+
+                let cb = &mut self.chooser_buffers[idx];
+                let title_w = (cl.title_rect_px[2] / scale).max(1.0);
+                cb.title_buffer
+                    .set_size(Some(title_w), Some(LINE_HEIGHT_LOGICAL));
+                if let Some(pane_num) = chooser.pane_number {
+                    let num_tag = format!("#{pane_num}  ");
+                    let num_attrs = if chooser.focused {
+                        opt_accent_attrs.clone()
+                    } else {
+                        hint_attrs.clone()
+                    };
+                    cb.title_buffer.set_rich_text(
+                        [
+                            (num_tag.as_str(), num_attrs),
+                            ("New Split", title_attrs.clone()),
+                        ],
+                        &title_attrs,
+                        Shaping::Advanced,
+                        None,
+                    );
+                } else {
+                    cb.title_buffer
+                        .set_text("New Split", &title_attrs, Shaping::Advanced, None);
+                }
+                cb.title_buffer.shape_until_scroll(&mut self.font_system, false);
+
+                let opt0_w = ((cl.options[0][2] / scale) - 16.0).max(1.0);
+                cb.opt0_buffer
+                    .set_size(Some(opt0_w), Some(LINE_HEIGHT_LOGICAL));
+                cb.opt0_buffer.set_rich_text(
+                    [
+                        ("1  ", opt_accent_attrs.clone()),
+                        ("Code      ", opt_attrs.clone()),
+                        ("Empty file", hint_attrs.clone()),
+                    ],
+                    &opt_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                cb.opt0_buffer.shape_until_scroll(&mut self.font_system, false);
+
+                let opt1_w = ((cl.options[1][2] / scale) - 16.0).max(1.0);
+                cb.opt1_buffer
+                    .set_size(Some(opt1_w), Some(LINE_HEIGHT_LOGICAL));
+                cb.opt1_buffer.set_rich_text(
+                    [
+                        ("2  ", opt_accent_attrs.clone()),
+                        ("Terminal  ", opt_attrs.clone()),
+                        ("Shell session", hint_attrs.clone()),
+                    ],
+                    &opt_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                cb.opt1_buffer.shape_until_scroll(&mut self.font_system, false);
+
+                let hint_w = (cl.hint_rect_px[2] / scale).max(1.0);
+                cb.hint_buffer
+                    .set_size(Some(hint_w), Some(LINE_HEIGHT_LOGICAL));
+                cb.hint_buffer.set_text(
+                    "1 / 2 or Click  •  Esc to close",
+                    &hint_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                cb.hint_buffer.shape_until_scroll(&mut self.font_system, false);
+
+                active_choosers.push(cl);
+            }
+        }
+
+        // Embedded / Workspace Terminal Pane(s) quads & text buffer shaping.
+        let mut active_terminal_panes: Vec<(bool, usize)> = Vec::new();
+        if !terminals.is_empty()
+            || (metrics.terminal_visible
+                && metrics.terminal_rect_px[2] > 0.0
+                && metrics.terminal_rect_px[3] > 0.0)
         {
-            let term_bg_color = TERMINAL_BG.to_gpu_rgba(self.surface_is_srgb);
-            quads.push(QuadInstance::new(metrics.terminal_rect_px, term_bg_color));
-
-            if metrics.terminal_header_rect_px[2] > 0.0 && metrics.terminal_header_rect_px[3] > 0.0 {
-                quads.push(QuadInstance::new(metrics.terminal_header_rect_px, surface_color));
-            }
-
-            let term_border_color = if terminal
-                .as_ref()
-                .is_some_and(|t| t.focused || t.resizing)
+            let term_bg_color = resolved_theme.terminal_bg.to_gpu_rgba(self.surface_is_srgb);
+            if metrics.terminal_visible
+                && metrics.terminal_rect_px[2] > 0.0
+                && metrics.terminal_rect_px[3] > 0.0
             {
-                accent_color
-            } else {
-                border_color
-            };
-            if metrics.terminal_border_rect_px[2] > 0.0 && metrics.terminal_border_rect_px[3] > 0.0 {
-                quads.push(QuadInstance::new(
-                    metrics.terminal_border_rect_px,
-                    term_border_color,
-                ));
+                quads.push(QuadInstance::new(metrics.terminal_rect_px, term_bg_color));
+
+                let any_focused_or_resizing = terminals.iter().any(|t| t.focused || t.resizing);
+                let term_border_color = if any_focused_or_resizing {
+                    accent_color
+                } else {
+                    border_color
+                };
+                if metrics.terminal_border_rect_px[2] > 0.0 && metrics.terminal_border_rect_px[3] > 0.0
+                {
+                    quads.push(QuadInstance::new(
+                        metrics.terminal_border_rect_px,
+                        term_border_color,
+                    ));
+                }
             }
 
-            if let Some(ref term) = terminal {
-                if metrics.terminal_header_rect_px[2] > 0.0
-                    && metrics.terminal_header_rect_px[3] > 0.0
-                {
-                    let header_logical_w =
-                        ((metrics.terminal_header_rect_px[2] / scale) - 20.0).max(1.0);
+            let term_text_metrics = Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL);
+            while self.terminal_pane_buffers.len() < terminals.len() {
+                let mut header_buffer = Buffer::new(&mut self.font_system, term_text_metrics);
+                header_buffer.set_wrap(Wrap::None);
+                self.terminal_pane_buffers.push(TerminalPaneRenderBuffers {
+                    header_buffer,
+                    row_buffers: Vec::new(),
+                });
+            }
+            self.terminal_pane_buffers
+                .truncate(terminals.len().max(1));
+
+            for (pane_idx, term) in terminals.iter().enumerate() {
+                if term.pane_rect_px[2] > 0.0 && term.pane_rect_px[3] > 0.0 {
+                    quads.push(QuadInstance::new(term.pane_rect_px, term_bg_color));
+                }
+                let hdr = term.header_rect_px;
+                let has_header = hdr[2] > 0.0 && hdr[3] > 0.0;
+                if has_header {
+                    quads.push(QuadInstance::new(hdr, surface_color));
+                    if term.focused {
+                        let indicator_h = (2.0 * scale).round().max(1.0).min(hdr[3]);
+                        quads.push(QuadInstance::new(
+                            [hdr[0], hdr[1] + hdr[3] - indicator_h, hdr[2], indicator_h],
+                            accent_color,
+                        ));
+                    }
+
+                    let header_logical_w = ((hdr[2] / scale) - 20.0).max(1.0);
                     let primary_attrs = Attrs::new()
                         .family(Family::Monospace)
                         .color(resolved_theme.text_primary.to_glyphon());
+                    let accent_attrs = Attrs::new()
+                        .family(Family::Monospace)
+                        .color(resolved_theme.accent.to_glyphon());
                     let muted_attrs = Attrs::new()
                         .family(Family::Monospace)
                         .color(resolved_theme.text_muted.to_glyphon());
                     let exited_attrs = Attrs::new()
                         .family(Family::Monospace)
-                        .color(DIAG_ERROR.to_glyphon());
+                        .color(resolved_theme.diag_error.to_glyphon());
 
                     let exit_badge = match term.exit_code {
                         Some(Some(code)) => Some(format!("exited ({code})")),
                         Some(None) => Some("exited".to_string()),
                         None => None,
                     };
+                    let pane_tag = format!("#{} ", term.pane_number);
+                    let pane_tag_attrs = if term.focused {
+                        accent_attrs
+                    } else {
+                        muted_attrs.clone()
+                    };
 
-                    self.terminal_header_buffer
-                        .set_size(Some(header_logical_w), Some(LINE_HEIGHT_LOGICAL));
+                    let header_buf = &mut self.terminal_pane_buffers[pane_idx].header_buffer;
+                    header_buf.set_size(Some(header_logical_w), Some(LINE_HEIGHT_LOGICAL));
                     if let Some(ref badge) = exit_badge {
-                        self.terminal_header_buffer.set_rich_text(
+                        header_buf.set_rich_text(
                             [
+                                (pane_tag.as_str(), pane_tag_attrs),
                                 ("TERMINAL | ", primary_attrs.clone()),
                                 (term.shell_label, primary_attrs.clone()),
                                 (" | ", muted_attrs.clone()),
@@ -1646,8 +1969,9 @@ impl GpuRenderer {
                             None,
                         );
                     } else {
-                        self.terminal_header_buffer.set_rich_text(
+                        header_buf.set_rich_text(
                             [
+                                (pane_tag.as_str(), pane_tag_attrs),
                                 ("TERMINAL | ", primary_attrs.clone()),
                                 (term.shell_label, primary_attrs.clone()),
                                 (" | ", muted_attrs.clone()),
@@ -1658,14 +1982,11 @@ impl GpuRenderer {
                             None,
                         );
                     }
-                    self.terminal_header_buffer
-                        .shape_until_scroll(&mut self.font_system, false);
-                    active_terminal_has_header = true;
+                    header_buf.shape_until_scroll(&mut self.font_system, false);
                 }
 
-                if metrics.terminal_body_rect_px[2] > 0.0
-                    && metrics.terminal_body_rect_px[3] > 0.0
-                {
+                let mut pane_rows = 0usize;
+                if term.grid.body_rect_px[2] > 0.0 && term.grid.body_rect_px[3] > 0.0 {
                     let grid = term.grid;
                     let [bx, by, bw, bh] = grid.body_rect_px;
 
@@ -1691,17 +2012,61 @@ impl GpuRenderer {
                     }
 
                     // Selection highlight quads.
-                    let sel_color = SELECTION_ACTIVE_BG.to_gpu_rgba(self.surface_is_srgb);
+                    let sel_color = resolved_theme
+                        .selection_active_bg
+                        .to_gpu_rgba(self.surface_is_srgb);
                     for sel_rect in term.selection.selection_quads(grid) {
                         quads.push(QuadInstance::new(sel_rect, sel_color));
                     }
 
+                    // Scrollbar track and thumb (rendered when scrollback history exists).
+                    if let Some(sb) = TerminalScrollbarLayout::compute(
+                        grid.body_rect_px,
+                        term.snapshot.scrollback_len,
+                        term.snapshot.scrollback_offset,
+                        term.snapshot.rows as usize,
+                        scale,
+                    ) {
+                        let track_color = ThemeColor::rgba(
+                            resolved_theme.text_muted.r,
+                            resolved_theme.text_muted.g,
+                            resolved_theme.text_muted.b,
+                            36,
+                        )
+                        .to_gpu_rgba(self.surface_is_srgb);
+                        let thumb_color = if term.scrollbar_dragging {
+                            ThemeColor::rgba(
+                                resolved_theme.accent.r,
+                                resolved_theme.accent.g,
+                                resolved_theme.accent.b,
+                                220,
+                            )
+                        } else if term.scrollbar_hovered {
+                            ThemeColor::rgba(
+                                resolved_theme.text_primary.r,
+                                resolved_theme.text_primary.g,
+                                resolved_theme.text_primary.b,
+                                170,
+                            )
+                        } else {
+                            ThemeColor::rgba(
+                                resolved_theme.text_muted.r,
+                                resolved_theme.text_muted.g,
+                                resolved_theme.text_muted.b,
+                                135,
+                            )
+                        }
+                        .to_gpu_rgba(self.surface_is_srgb);
+                        quads.push(QuadInstance::new(sb.track_rect_px, track_color));
+                        quads.push(QuadInstance::new(sb.thumb_rect_px, thumb_color));
+                    }
+
                     // Non-blinking Warm Amber cursor (solid when focused, hollow when unfocused, hidden on DECTCEM hide).
                     if term.snapshot.cursor.visible {
-                        let cx = grid.origin_x_px
-                            + term.snapshot.cursor.col as f32 * grid.cell_w_px;
-                        let cy = grid.origin_y_px
-                            + term.snapshot.cursor.row as f32 * grid.cell_h_px;
+                        let cx =
+                            grid.origin_x_px + term.snapshot.cursor.col as f32 * grid.cell_w_px;
+                        let cy =
+                            grid.origin_y_px + term.snapshot.cursor.row as f32 * grid.cell_h_px;
                         let x0 = cx.max(bx);
                         let y0 = cy.max(by);
                         let x1 = (cx + grid.cell_w_px).min(bx + bw);
@@ -1728,32 +2093,35 @@ impl GpuRenderer {
                         || (term.line_height - self.current_terminal_line_height).abs()
                             > f32::EPSILON;
                     if metrics_changed {
-                        for buf in &mut self.terminal_row_buffers {
-                            buf.set_metrics(term_metrics);
+                        for pane_bufs in &mut self.terminal_pane_buffers {
+                            for buf in &mut pane_bufs.row_buffers {
+                                buf.set_metrics(term_metrics);
+                            }
                         }
                         self.current_terminal_font_size = term.font_size;
                         self.current_terminal_line_height = term.line_height;
                     }
 
                     let row_count = term.snapshot.lines.len();
-                    while self.terminal_row_buffers.len() < row_count {
+                    let row_bufs = &mut self.terminal_pane_buffers[pane_idx].row_buffers;
+                    while row_bufs.len() < row_count {
                         let mut buf = Buffer::new(&mut self.font_system, term_metrics);
                         buf.set_wrap(Wrap::None);
-                        self.terminal_row_buffers.push(buf);
+                        row_bufs.push(buf);
                     }
-                    self.terminal_row_buffers.truncate(row_count.max(32));
+                    row_bufs.truncate(row_count.max(32));
 
                     let row_logical_w = (bw / scale).max(1.0);
                     let default_term_attrs = Attrs::new()
                         .family(Family::Monospace)
-                        .color(TERMINAL_DEFAULT_FG.to_glyphon());
-                    active_terminal_rows = row_count;
+                        .color(resolved_theme.terminal_fg.to_glyphon());
+                    pane_rows = row_count;
 
                     for (row_idx, row_snap) in term.snapshot.lines.iter().enumerate() {
                         if row_snap.text_runs.is_empty() {
                             continue;
                         }
-                        let buf = &mut self.terminal_row_buffers[row_idx];
+                        let buf = &mut self.terminal_pane_buffers[pane_idx].row_buffers[row_idx];
                         buf.set_size(Some(row_logical_w), Some(term.line_height));
 
                         let mut line_text = String::new();
@@ -1774,8 +2142,11 @@ impl GpuRenderer {
                             line_text.push_str(&run.text);
                             let end = line_text.len();
                             if end > start {
-                                let fg =
-                                    ThemeColor::rgb(run.style.fg[0], run.style.fg[1], run.style.fg[2]);
+                                let fg = ThemeColor::rgb(
+                                    run.style.fg[0],
+                                    run.style.fg[1],
+                                    run.style.fg[2],
+                                );
                                 let mut attrs = Attrs::new()
                                     .family(Family::Monospace)
                                     .color(fg.to_glyphon());
@@ -1790,8 +2161,7 @@ impl GpuRenderer {
                             if run.style.underline {
                                 let ux = grid.origin_x_px + run.col_start as f32 * grid.cell_w_px;
                                 let uw = run.col_len as f32 * grid.cell_w_px;
-                                let uy = grid.origin_y_px
-                                    + (row_idx as f32 + 1.0) * grid.cell_h_px
+                                let uy = grid.origin_y_px + (row_idx as f32 + 1.0) * grid.cell_h_px
                                     - 1.0;
                                 let ux0 = ux.max(bx);
                                 let ux1 = (ux + uw).min(bx + bw);
@@ -1824,6 +2194,12 @@ impl GpuRenderer {
                         buf.shape_until_scroll(&mut self.font_system, false);
                     }
                 }
+                active_terminal_panes.push((has_header, pane_rows));
+            }
+
+            // Terminal split dividers.
+            for &div_rect in terminal_dividers {
+                quads.push(QuadInstance::new(div_rect, border_color));
             }
         }
 
@@ -1858,6 +2234,28 @@ impl GpuRenderer {
             pb.tab_buffers.truncate(tab_layout.items.len().max(8));
 
             let is_active_pane = panes[pane_idx].is_active_pane;
+            if let Some(ref badge) = split_badges[pane_idx] {
+                let badge_color = if is_active_pane {
+                    resolved_theme.accent
+                } else {
+                    resolved_theme.text_muted
+                };
+                let badge_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .weight(if is_active_pane {
+                        Weight::BOLD
+                    } else {
+                        Weight::NORMAL
+                    })
+                    .color(badge_color.to_glyphon());
+                let badge_logical_w = (badge.rect_px[2] / scale).max(1.0);
+                pb.split_badge_buffer
+                    .set_size(Some(badge_logical_w), Some(LINE_HEIGHT_LOGICAL));
+                pb.split_badge_buffer
+                    .set_text(&badge.label, &badge_attrs, Shaping::Advanced, None);
+                pb.split_badge_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+            }
             for (idx, item) in tab_layout.items.iter().enumerate() {
                 let tab_logical_w = (item.rect_px[2] / scale).max(1.0);
                 let label_color = if item.is_active && is_active_pane {
@@ -1881,12 +2279,7 @@ impl GpuRenderer {
                         None,
                     );
                 } else {
-                    buf.set_text(
-                        &item.truncated_name,
-                        &label_attrs,
-                        Shaping::Advanced,
-                        None,
-                    );
+                    buf.set_text(&item.truncated_name, &label_attrs, Shaping::Advanced, None);
                 }
                 buf.shape_until_scroll(&mut self.font_system, false);
             }
@@ -1898,7 +2291,9 @@ impl GpuRenderer {
             .map_or(0, |sb| sb.rows.len())
             .max(project_search_layout.as_ref().map_or(0, |ps| ps.rows.len()));
         let mut text_areas = Vec::with_capacity(
-            12 + pane_count * 3 + total_tab_items + sidebar_row_count + active_terminal_rows + 1,
+            12 + pane_count * 3 + total_tab_items + sidebar_row_count
+                + active_terminal_panes.iter().map(|(_, r)| *r).sum::<usize>()
+                + 1,
         );
 
         if let Some(ref sw) = switcher_layout {
@@ -2056,7 +2451,7 @@ impl GpuRenderer {
             let Some(synced) = synced_panes[pane_idx] else {
                 continue;
             };
-            let pane_rect = &metrics.panes[pane_idx];
+            let pane_rect = &pane_rects[pane_idx];
             let pb = &self.pane_buffers[pane_idx];
             let is_active_pane = panes[pane_idx].is_active_pane;
 
@@ -2117,6 +2512,28 @@ impl GpuRenderer {
                 });
             }
 
+            if let Some(ref badge) = split_badges[pane_idx] {
+                let badge_color = if is_active_pane {
+                    resolved_theme.accent
+                } else {
+                    resolved_theme.text_muted
+                };
+                text_areas.push(TextArea {
+                    buffer: &pb.split_badge_buffer,
+                    left: badge.text_origin_px[0],
+                    top: badge.text_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: badge.bounds_px[0],
+                        top: badge.bounds_px[1],
+                        right: badge.bounds_px[2],
+                        bottom: badge.bounds_px[3],
+                    },
+                    default_color: badge_color.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+
             let tab_layout = &tab_layouts[pane_idx];
             for (idx, item) in tab_layout.items.iter().enumerate() {
                 let label_color = if item.is_active && is_active_pane {
@@ -2141,54 +2558,102 @@ impl GpuRenderer {
             }
         }
 
-        if active_terminal_has_header {
-            let hdr = metrics.terminal_header_rect_px;
-            let hdr_left_px = hdr[0] + 10.0 * scale;
-            let hdr_top_px = hdr[1] + ((hdr[3] - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
-            let hdr_b_left = hdr[0].round() as i32;
-            let hdr_b_top = hdr[1].round() as i32;
-            let hdr_b_right = ((hdr[0] + hdr[2]).round() as i32).max(hdr_b_left);
-            let hdr_b_bottom = ((hdr[1] + hdr[3]).round() as i32).max(hdr_b_top);
-            text_areas.push(TextArea {
-                buffer: &self.terminal_header_buffer,
-                left: hdr_left_px,
-                top: hdr_top_px,
-                scale,
-                bounds: TextBounds {
-                    left: hdr_b_left,
-                    top: hdr_b_top,
-                    right: hdr_b_right,
-                    bottom: hdr_b_bottom,
-                },
-                default_color: resolved_theme.text_primary.to_glyphon(),
-                custom_glyphs: &[],
-            });
-        }
-
-        if active_terminal_rows > 0
-            && let Some(ref term) = terminal
-        {
-            let grid = term.grid;
-            let [b_left, b_top, b_right, b_bottom] = grid.body_bounds_px;
-            let body_bounds = TextBounds {
-                left: b_left,
-                top: b_top,
-                right: b_right,
-                bottom: b_bottom,
+        for (idx, cl) in active_choosers.iter().enumerate() {
+            let cb = &self.chooser_buffers[idx];
+            let bounds = TextBounds {
+                left: cl.card_rect_px[0].round() as i32,
+                top: cl.card_rect_px[1].round() as i32,
+                right: (cl.card_rect_px[0] + cl.card_rect_px[2]).round() as i32,
+                bottom: (cl.card_rect_px[1] + cl.card_rect_px[3]).round() as i32,
             };
-            for (row_idx, row_snap) in term.snapshot.lines.iter().enumerate() {
-                if row_snap.text_runs.is_empty() {
-                    continue;
-                }
+            if cl.title_rect_px[2] > 0.0 && cl.title_rect_px[3] > 0.0 {
                 text_areas.push(TextArea {
-                    buffer: &self.terminal_row_buffers[row_idx],
-                    left: grid.origin_x_px,
-                    top: grid.origin_y_px + row_idx as f32 * grid.cell_h_px,
+                    buffer: &cb.title_buffer,
+                    left: cl.title_rect_px[0],
+                    top: cl.title_rect_px[1],
                     scale,
-                    bounds: body_bounds,
-                    default_color: TERMINAL_DEFAULT_FG.to_glyphon(),
+                    bounds,
+                    default_color: resolved_theme.text_primary.to_glyphon(),
                     custom_glyphs: &[],
                 });
+            }
+            for (opt_idx, opt_buf) in [&cb.opt0_buffer, &cb.opt1_buffer].iter().enumerate() {
+                let r = cl.options[opt_idx];
+                if r[2] > 0.0 && r[3] > 0.0 {
+                    let top = r[1] + ((r[3] - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
+                    text_areas.push(TextArea {
+                        buffer: opt_buf,
+                        left: r[0] + 10.0 * scale,
+                        top,
+                        scale,
+                        bounds,
+                        default_color: resolved_theme.text_primary.to_glyphon(),
+                        custom_glyphs: &[],
+                    });
+                }
+            }
+            if cl.hint_rect_px[2] > 0.0 && cl.hint_rect_px[3] > 0.0 {
+                text_areas.push(TextArea {
+                    buffer: &cb.hint_buffer,
+                    left: cl.hint_rect_px[0],
+                    top: cl.hint_rect_px[1],
+                    scale,
+                    bounds,
+                    default_color: resolved_theme.text_muted.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+        }
+
+        for (pane_idx, &(has_header, pane_rows)) in active_terminal_panes.iter().enumerate() {
+            let term = &terminals[pane_idx];
+            if has_header {
+                let hdr = term.header_rect_px;
+                let hdr_left_px = hdr[0] + 10.0 * scale;
+                let hdr_top_px = hdr[1] + ((hdr[3] - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
+                let hdr_b_left = hdr[0].round() as i32;
+                let hdr_b_top = hdr[1].round() as i32;
+                let hdr_b_right = ((hdr[0] + hdr[2]).round() as i32).max(hdr_b_left);
+                let hdr_b_bottom = ((hdr[1] + hdr[3]).round() as i32).max(hdr_b_top);
+                text_areas.push(TextArea {
+                    buffer: &self.terminal_pane_buffers[pane_idx].header_buffer,
+                    left: hdr_left_px,
+                    top: hdr_top_px,
+                    scale,
+                    bounds: TextBounds {
+                        left: hdr_b_left,
+                        top: hdr_b_top,
+                        right: hdr_b_right,
+                        bottom: hdr_b_bottom,
+                    },
+                    default_color: resolved_theme.text_primary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+
+            if pane_rows > 0 {
+                let grid = term.grid;
+                let [b_left, b_top, b_right, b_bottom] = grid.body_bounds_px;
+                let body_bounds = TextBounds {
+                    left: b_left,
+                    top: b_top,
+                    right: b_right,
+                    bottom: b_bottom,
+                };
+                for (row_idx, row_snap) in term.snapshot.lines.iter().enumerate() {
+                    if row_snap.text_runs.is_empty() {
+                        continue;
+                    }
+                    text_areas.push(TextArea {
+                        buffer: &self.terminal_pane_buffers[pane_idx].row_buffers[row_idx],
+                        left: grid.origin_x_px,
+                        top: grid.origin_y_px + row_idx as f32 * grid.cell_h_px,
+                        scale,
+                        bounds: body_bounds,
+                        default_color: resolved_theme.terminal_fg.to_glyphon(),
+                        custom_glyphs: &[],
+                    });
+                }
             }
         }
 
@@ -2237,7 +2702,10 @@ impl GpuRenderer {
             || completion_popup.visible
             || hover_tooltip.visible
             || rename_popup.visible
-            || code_action_popup.visible;
+            || code_action_popup.visible
+            || drag_overlay.is_active()
+            || confirm_modal.is_some()
+            || path_input.is_some();
 
         if has_modals {
             let mut modal_quads: Vec<QuadInstance> = Vec::with_capacity(32);
@@ -2260,11 +2728,11 @@ impl GpuRenderer {
                 modal_quads.push(QuadInstance::new(search_panel.border_rect_px, border_color));
                 modal_quads.push(QuadInstance::new(search_panel.panel_rect_px, surface_color));
 
-                let search_input_w =
-                    ((search_panel.input_bounds_px[2] - search_panel.input_bounds_px[0]).max(1)
-                        as f32
-                        / scale)
-                        .max(1.0);
+                let search_input_w = ((search_panel.input_bounds_px[2]
+                    - search_panel.input_bounds_px[0])
+                    .max(1) as f32
+                    / scale)
+                    .max(1.0);
                 self.search_input_buffer
                     .set_size(Some(search_input_w), Some(LINE_HEIGHT_LOGICAL));
                 if search_overlay.query().is_empty() {
@@ -2286,18 +2754,17 @@ impl GpuRenderer {
                     .shape_until_scroll(&mut self.font_system, false);
 
                 let counter_text = search_overlay.counter_label();
-                let counter_w =
-                    ((search_panel.counter_bounds_px[2] - search_panel.counter_bounds_px[0]).max(1)
-                        as f32
-                        / scale)
-                        .max(1.0);
-                let counter_color = if search_overlay.matches().is_empty()
-                    && !search_overlay.query().is_empty()
-                {
-                    DIAG_ERROR
-                } else {
-                    resolved_theme.text_muted
-                };
+                let counter_w = ((search_panel.counter_bounds_px[2]
+                    - search_panel.counter_bounds_px[0])
+                    .max(1) as f32
+                    / scale)
+                    .max(1.0);
+                let counter_color =
+                    if search_overlay.matches().is_empty() && !search_overlay.query().is_empty() {
+                        resolved_theme.diag_error
+                    } else {
+                        resolved_theme.text_muted
+                    };
                 let counter_attrs = Attrs::new()
                     .family(Family::Monospace)
                     .color(counter_color.to_glyphon());
@@ -2367,17 +2834,24 @@ impl GpuRenderer {
                     PaletteMode::Commands => ("> ", "Type a command..."),
                     PaletteMode::GoToLine => (": ", "Go to line..."),
                     PaletteMode::Symbols => ("@ ", "Search symbols..."),
+                    PaletteMode::Themes => ("> ", "Select color theme..."),
                 };
                 if palette.query().is_empty() {
                     self.palette_input_buffer.set_rich_text(
-                        [(input_prefix, accent_attrs.clone()), (placeholder, muted_attrs.clone())],
+                        [
+                            (input_prefix, accent_attrs.clone()),
+                            (placeholder, muted_attrs.clone()),
+                        ],
                         &default_attrs,
                         Shaping::Advanced,
                         None,
                     );
                 } else {
                     self.palette_input_buffer.set_rich_text(
-                        [(input_prefix, accent_attrs.clone()), (palette.query(), default_attrs.clone())],
+                        [
+                            (input_prefix, accent_attrs.clone()),
+                            (palette.query(), default_attrs.clone()),
+                        ],
                         &default_attrs,
                         Shaping::Advanced,
                         None,
@@ -2461,8 +2935,7 @@ impl GpuRenderer {
                             .shape_until_scroll(&mut self.font_system, false);
                     }
                     PaletteMode::Commands => {
-                        let (window_start, visible_cmds) =
-                            palette.visible_command_window(max_rows);
+                        let (window_start, visible_cmds) = palette.visible_command_window(max_rows);
                         let list_rows = visible_cmds.len().max(1);
                         let list_logical_h =
                             list_rows as f32 * LINE_HEIGHT_LOGICAL + LINE_HEIGHT_LOGICAL;
@@ -2485,8 +2958,8 @@ impl GpuRenderer {
                                 if row_idx > 0 {
                                     hints_text.push('\n');
                                 }
-                                if let Some(hint) = item.entry.shortcut_hint {
-                                    hints_text.push_str(hint);
+                                if let Some(hint) = keymap.shortcut_hint_for(item.entry.id) {
+                                    hints_text.push_str(&hint);
                                     any_hint = true;
                                 }
                             }
@@ -2570,7 +3043,7 @@ impl GpuRenderer {
                             &if invalid {
                                 Attrs::new()
                                     .family(Family::Monospace)
-                                    .color(DIAG_ERROR.to_glyphon())
+                                    .color(resolved_theme.diag_error.to_glyphon())
                             } else {
                                 muted_attrs.clone()
                             },
@@ -2581,7 +3054,12 @@ impl GpuRenderer {
                             .shape_until_scroll(&mut self.font_system, false);
                         self.palette_list_buffer
                             .set_size(Some(input_logical_w), Some(LINE_HEIGHT_LOGICAL));
-                        self.palette_list_buffer.set_text("", &muted_attrs, Shaping::Advanced, None);
+                        self.palette_list_buffer.set_text(
+                            "",
+                            &muted_attrs,
+                            Shaping::Advanced,
+                            None,
+                        );
                         self.palette_list_buffer
                             .shape_until_scroll(&mut self.font_system, false);
                     }
@@ -2634,8 +3112,7 @@ impl GpuRenderer {
                                     list_text.push('\n');
                                     hints_text.push('\n');
                                 }
-                                let is_selected =
-                                    window_start + row_idx == palette.selected();
+                                let is_selected = window_start + row_idx == palette.selected();
                                 let tag = sym.kind_tag.chars().take(2).collect::<String>();
                                 let tag_color = match sym.kind_tag.as_str() {
                                     "fn" | "mt" => ThemeColor::rgb(0x38, 0xBD, 0xF8),
@@ -2705,9 +3182,98 @@ impl GpuRenderer {
                             self.palette_list_buffer
                                 .set_size(Some(label_logical_w), Some(list_logical_h));
                             self.palette_list_buffer.set_rich_text(
-                                list_spans
-                                    .iter()
-                                    .map(|(range, attrs)| (&list_text[range.clone()], attrs.clone())),
+                                list_spans.iter().map(|(range, attrs)| {
+                                    (&list_text[range.clone()], attrs.clone())
+                                }),
+                                &default_attrs,
+                                Shaping::Advanced,
+                                None,
+                            );
+                            self.palette_list_buffer
+                                .shape_until_scroll(&mut self.font_system, false);
+                        }
+                    }
+                    PaletteMode::Themes => {
+                        let (window_start, visible_themes) = palette.visible_theme_window(max_rows);
+                        let list_rows = visible_themes.len().max(1);
+                        let list_logical_h =
+                            list_rows as f32 * LINE_HEIGHT_LOGICAL + LINE_HEIGHT_LOGICAL;
+                        self.palette_list_buffer
+                            .set_size(Some(input_logical_w), Some(list_logical_h));
+                        if visible_themes.is_empty() {
+                            self.palette_list_buffer.set_text(
+                                "No matching themes",
+                                &muted_attrs,
+                                Shaping::Advanced,
+                                None,
+                            );
+                            self.palette_list_buffer
+                                .shape_until_scroll(&mut self.font_system, false);
+                        } else {
+                            let swatch_size_px = (12.0 * scale).round().max(6.0);
+                            let swatch_x_px =
+                                palette_layout.list_origin_px[0] + (4.0 * scale).round();
+                            let mut hints_text = String::new();
+                            let mut list_text = String::new();
+                            let mut list_spans: Vec<(Range<usize>, bool)> =
+                                Vec::with_capacity(visible_themes.len() * 2);
+
+                            for (row_idx, preset) in visible_themes.iter().enumerate() {
+                                if row_idx > 0 {
+                                    let nl_start = list_text.len();
+                                    list_text.push('\n');
+                                    list_spans.push((nl_start..nl_start + 1, false));
+                                    hints_text.push('\n');
+                                }
+                                let row_y_px = palette_layout.list_origin_px[1]
+                                    + row_idx as f32 * palette_layout.list_row_height_px;
+                                let swatch_y_px = row_y_px
+                                    + ((palette_layout.list_row_height_px - swatch_size_px) * 0.5)
+                                        .max(0.0);
+                                let swatch_color = ThemeColor::from_core_rgb(preset.accent)
+                                    .to_gpu_rgba(self.surface_is_srgb);
+                                modal_quads.push(QuadInstance::new(
+                                    [swatch_x_px, swatch_y_px, swatch_size_px, swatch_size_px],
+                                    swatch_color,
+                                ));
+
+                                let start = list_text.len();
+                                list_text.push_str("   ");
+                                list_text.push_str(preset.display_name);
+                                let end = list_text.len();
+                                let is_selected = window_start + row_idx == palette.selected();
+                                list_spans.push((start..end, is_selected));
+
+                                hints_text.push_str(if preset.is_light {
+                                    "[light]"
+                                } else {
+                                    "[dark]"
+                                });
+                            }
+
+                            self.palette_hint_buffer
+                                .set_size(Some(input_logical_w), Some(list_logical_h));
+                            self.palette_hint_buffer.set_text(
+                                &hints_text,
+                                &muted_attrs,
+                                Shaping::Advanced,
+                                Some(Align::Right),
+                            );
+                            self.palette_hint_buffer
+                                .shape_until_scroll(&mut self.font_system, false);
+                            show_command_hints = true;
+
+                            self.palette_list_buffer.set_rich_text(
+                                list_spans.iter().map(|(range, is_selected)| {
+                                    (
+                                        &list_text[range.clone()],
+                                        if *is_selected {
+                                            selected_attrs.clone()
+                                        } else {
+                                            default_attrs.clone()
+                                        },
+                                    )
+                                }),
                                 &default_attrs,
                                 Shaping::Advanced,
                                 None,
@@ -2752,7 +3318,7 @@ impl GpuRenderer {
                         scale,
                         bounds: modal_bounds,
                         default_color: if goto_hint_invalid {
-                            DIAG_ERROR.to_glyphon()
+                            resolved_theme.diag_error.to_glyphon()
                         } else {
                             resolved_theme.text_muted.to_glyphon()
                         },
@@ -2769,8 +3335,7 @@ impl GpuRenderer {
                     .target_line
                     .min(active_doc.len_lines().saturating_sub(1));
                 let line_str = active_doc.line_str(line).unwrap_or_default();
-                let col_chars =
-                    utf16_to_char_col(&line_str, rename_popup.target_utf16_col);
+                let col_chars = utf16_to_char_col(&line_str, rename_popup.target_utf16_col);
                 let pane = &metrics.panes[active_idx];
                 let cell_w_logical = view.mono_cell_width_logical();
                 let anchor = view
@@ -2800,16 +3365,19 @@ impl GpuRenderer {
                     ));
                 }
                 let text_logical_w =
-                    ((layout.text_bounds_px[2] - layout.text_bounds_px[0]).max(1) as f32
-                        / scale)
+                    ((layout.text_bounds_px[2] - layout.text_bounds_px[0]).max(1) as f32 / scale)
                         .max(1.0);
                 let input_attrs = Attrs::new()
                     .family(Family::Monospace)
                     .color(resolved_theme.text_primary.to_glyphon());
                 self.rename_input_buffer
                     .set_size(Some(text_logical_w), Some(LINE_HEIGHT_LOGICAL));
-                self.rename_input_buffer
-                    .set_text(&rename_popup.input, &input_attrs, Shaping::Advanced, None);
+                self.rename_input_buffer.set_text(
+                    &rename_popup.input,
+                    &input_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
                 self.rename_input_buffer
                     .shape_until_scroll(&mut self.font_system, false);
                 modal_areas.push(TextArea {
@@ -2827,13 +3395,13 @@ impl GpuRenderer {
                     custom_glyphs: &[],
                 });
                 if let Some(err) = &rename_popup.error {
-                    let err_w = ((layout.error_bounds_px[2] - layout.error_bounds_px[0])
-                        .max(1) as f32
+                    let err_w = ((layout.error_bounds_px[2] - layout.error_bounds_px[0]).max(1)
+                        as f32
                         / scale)
                         .max(1.0);
                     let err_attrs = Attrs::new()
                         .family(Family::Monospace)
-                        .color(DIAG_ERROR.to_glyphon());
+                        .color(resolved_theme.diag_error.to_glyphon());
                     self.rename_error_buffer
                         .set_size(Some(err_w), Some(LINE_HEIGHT_LOGICAL));
                     self.rename_error_buffer
@@ -2851,7 +3419,7 @@ impl GpuRenderer {
                             right: layout.error_bounds_px[2],
                             bottom: layout.error_bounds_px[3],
                         },
-                        default_color: DIAG_ERROR.to_glyphon(),
+                        default_color: resolved_theme.diag_error.to_glyphon(),
                         custom_glyphs: &[],
                     });
                 }
@@ -2907,9 +3475,7 @@ impl GpuRenderer {
                     .family(Family::Monospace)
                     .color(resolved_theme.text_muted.to_glyphon());
                 let list_logical_w = (layout.row_width_px / scale).max(1.0);
-                let list_logical_h = (layout.visible_rows as f32
-                    * layout.row_height_px
-                    / scale)
+                let list_logical_h = (layout.visible_rows as f32 * layout.row_height_px / scale)
                     + LINE_HEIGHT_LOGICAL;
                 self.code_action_buffer
                     .set_size(Some(list_logical_w), Some(list_logical_h));
@@ -3074,15 +3640,13 @@ impl GpuRenderer {
                 let muted_attrs = Attrs::new()
                     .family(Family::Monospace)
                     .color(resolved_theme.text_muted.to_glyphon());
-                let detail_max_chars = ((layout.detail_max_w_px / (cell_w_logical * scale))
-                    .floor() as usize)
-                    .max(4);
-                let label_area_chars = ((layout.row_width_px / (cell_w_logical * scale))
-                    .floor() as usize)
+                let detail_max_chars =
+                    ((layout.detail_max_w_px / (cell_w_logical * scale)).floor() as usize).max(4);
+                let label_area_chars = ((layout.row_width_px / (cell_w_logical * scale)).floor()
+                    as usize)
                     .saturating_sub(detail_max_chars + 2)
                     .max(8);
-                let label_logical_w =
-                    (layout.row_width_px / scale).max(1.0);
+                let label_logical_w = (layout.row_width_px / scale).max(1.0);
                 let visible_rows = layout.visible_rows;
                 let list_logical_h =
                     (visible_rows as f32 * layout.row_height_px / scale) + LINE_HEIGHT_LOGICAL;
@@ -3124,10 +3688,7 @@ impl GpuRenderer {
                         }
                         let label_end = list_text.len();
                         if label_end > label_start {
-                            list_spans.push((
-                                label_start..label_end,
-                                default_attrs.clone(),
-                            ));
+                            list_spans.push((label_start..label_end, default_attrs.clone()));
                         }
                         let detail_chars: Vec<char> = item.detail.chars().collect();
                         if detail_chars.len() > detail_max_chars && detail_max_chars > 1 {
@@ -3297,9 +3858,7 @@ impl GpuRenderer {
                                         spans.push((
                                             s..e,
                                             Attrs::new().family(Family::Monospace).color(
-                                                resolved_theme
-                                                    .highlight_color(*kind)
-                                                    .to_glyphon(),
+                                                resolved_theme.highlight_color(*kind).to_glyphon(),
                                             ),
                                         ));
                                     }
@@ -3387,6 +3946,264 @@ impl GpuRenderer {
                 });
             }
 
+            // Unsaved-changes confirm modal (flat surface card, 1px border, 2px top accent bar).
+            if let Some(modal) = confirm_modal {
+                let lines = modal.display_lines();
+                let layout = ConfirmModalLayout::compute(
+                    metrics.screen_w_px,
+                    metrics.screen_h_px,
+                    scale,
+                    lines.len(),
+                );
+                let backdrop_color = ThemeColor::rgba(
+                    resolved_theme.canvas_bg.r,
+                    resolved_theme.canvas_bg.g,
+                    resolved_theme.canvas_bg.b,
+                    153,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                let modal_accent_color = resolved_theme
+                    .diag_warning
+                    .to_gpu_rgba(self.surface_is_srgb);
+                modal_quads.push(QuadInstance::new(layout.backdrop_rect_px, backdrop_color));
+                modal_quads.push(QuadInstance::new(layout.border_rect_px, border_color));
+                modal_quads.push(QuadInstance::new(layout.panel_rect_px, surface_color));
+                modal_quads.push(QuadInstance::new(
+                    layout.top_accent_rect_px,
+                    modal_accent_color,
+                ));
+
+                let max_logical_w = (layout.max_text_w_px / scale).max(60.0);
+                self.confirm_title_buffer
+                    .set_size(Some(max_logical_w), Some(28.0));
+                self.confirm_title_buffer.set_text(
+                    &modal.title,
+                    &default_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                self.confirm_title_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.confirm_title_buffer,
+                    left: layout.title_origin_px[0],
+                    top: layout.title_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: resolved_theme.text_primary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+
+                let list_text = lines.join("\n");
+                let list_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.text_secondary.to_glyphon());
+                let list_logical_h = (lines.len().max(1) as f32) * 22.0 + 4.0;
+                self.confirm_list_buffer
+                    .set_size(Some(max_logical_w), Some(list_logical_h));
+                self.confirm_list_buffer
+                    .set_text(&list_text, &list_attrs, Shaping::Advanced, None);
+                self.confirm_list_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.confirm_list_buffer,
+                    left: layout.list_origin_px[0],
+                    top: layout.list_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: resolved_theme.text_secondary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+
+                let hints_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.accent_soft.to_glyphon());
+                self.confirm_hints_buffer
+                    .set_size(Some(max_logical_w), Some(22.0));
+                self.confirm_hints_buffer.set_text(
+                    modal.hints_text(),
+                    &hints_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                self.confirm_hints_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.confirm_hints_buffer,
+                    left: layout.hints_origin_px[0],
+                    top: layout.hints_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: resolved_theme.accent_soft.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+
+            // Inline path input (Save As / Open Folder) matching PaletteState flat styling.
+            if let Some(input) = path_input {
+                let layout =
+                    PathInputLayout::compute(metrics.screen_w_px, metrics.screen_h_px, scale);
+                let accent_gpu = resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb);
+                modal_quads.push(QuadInstance::new(layout.border_rect_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.panel_rect_px, surface_color));
+                modal_quads.push(QuadInstance::new(layout.divider_rect_px, border_color));
+
+                let max_logical_w = (layout.max_text_w_px / scale).max(60.0);
+                let label_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.text_muted.to_glyphon());
+                self.path_label_buffer
+                    .set_size(Some(max_logical_w), Some(18.0));
+                self.path_label_buffer.set_text(
+                    input.prompt_label(),
+                    &label_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                self.path_label_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.path_label_buffer,
+                    left: layout.label_origin_px[0],
+                    top: layout.label_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: resolved_theme.text_muted.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+
+                let display_val = format!("{}|", input.value);
+                self.path_input_buffer
+                    .set_size(Some(max_logical_w), Some(LINE_HEIGHT_LOGICAL));
+                self.path_input_buffer.set_text(
+                    &display_val,
+                    &default_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                self.path_input_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.path_input_buffer,
+                    left: layout.input_origin_px[0],
+                    top: layout.input_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: resolved_theme.text_primary.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+
+                let (footer_text, footer_color) = if let Some(ref err) = input.error {
+                    (err.as_str(), resolved_theme.diag_error)
+                } else {
+                    (input.hints_text(), resolved_theme.text_muted)
+                };
+                let footer_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .color(footer_color.to_glyphon());
+                self.path_footer_buffer
+                    .set_size(Some(max_logical_w), Some(18.0));
+                self.path_footer_buffer.set_text(
+                    footer_text,
+                    &footer_attrs,
+                    Shaping::Advanced,
+                    None,
+                );
+                self.path_footer_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.path_footer_buffer,
+                    left: layout.footer_origin_px[0],
+                    top: layout.footer_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.panel_bounds_px[0],
+                        top: layout.panel_bounds_px[1],
+                        right: layout.panel_bounds_px[2],
+                        bottom: layout.panel_bounds_px[3],
+                    },
+                    default_color: footer_color.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+
+            // Native Drag-and-Drop overlay (canvas_bg at ~72% alpha + 2px accent inset border).
+            if drag_overlay.is_active() {
+                let layout =
+                    DragOverlayLayout::compute(metrics.screen_w_px, metrics.screen_h_px, scale);
+                let veil_color = ThemeColor::rgba(
+                    resolved_theme.canvas_bg.r,
+                    resolved_theme.canvas_bg.g,
+                    resolved_theme.canvas_bg.b,
+                    184,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                let accent_gpu = resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb);
+                modal_quads.push(QuadInstance::new(layout.veil_rect_px, veil_color));
+                modal_quads.push(QuadInstance::new(layout.border_top_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.border_bottom_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.border_left_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.border_right_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.pill_border_px, accent_gpu));
+                modal_quads.push(QuadInstance::new(layout.pill_rect_px, surface_color));
+
+                let label = drag_overlay.label();
+                let label_color = if resolved_theme.is_light {
+                    resolved_theme.text_primary
+                } else {
+                    resolved_theme.accent_soft
+                };
+                let label_attrs = Attrs::new()
+                    .family(Family::Monospace)
+                    .color(label_color.to_glyphon());
+                let max_logical_w = (layout.label_max_w_px / scale).max(60.0);
+                self.drag_label_buffer
+                    .set_size(Some(max_logical_w), Some(LINE_HEIGHT_LOGICAL));
+                self.drag_label_buffer
+                    .set_text(&label, &label_attrs, Shaping::Advanced, Some(Align::Center));
+                self.drag_label_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                modal_areas.push(TextArea {
+                    buffer: &self.drag_label_buffer,
+                    left: layout.label_origin_px[0],
+                    top: layout.label_origin_px[1],
+                    scale,
+                    bounds: TextBounds {
+                        left: layout.pill_rect_px[0].floor() as i32,
+                        top: layout.pill_rect_px[1].floor() as i32,
+                        right: (layout.pill_rect_px[0] + layout.pill_rect_px[2]).ceil() as i32,
+                        bottom: (layout.pill_rect_px[1] + layout.pill_rect_px[3]).ceil() as i32,
+                    },
+                    default_color: label_color.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+
             self.modal_quad_pipeline.prepare(
                 &self.device,
                 &self.queue,
@@ -3446,9 +4263,9 @@ impl GpuRenderer {
 
             if has_modals {
                 self.modal_quad_pipeline.render(&mut pass);
-                if let Err(err) = self
-                    .modal_text_renderer
-                    .render(&self.atlas, &self.viewport, &mut pass)
+                if let Err(err) =
+                    self.modal_text_renderer
+                        .render(&self.atlas, &self.viewport, &mut pass)
                 {
                     return RenderOutcome::Fatal(format!("glyphon modal render error: {err:?}"));
                 }
