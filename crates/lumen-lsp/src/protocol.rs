@@ -117,7 +117,7 @@ pub fn uri_to_path(uri: &lsp_types::Uri) -> Option<PathBuf> {
         } else {
             &decoded
         };
-        Some(PathBuf::from(trimmed.replace('/', "\\")))
+        Some(normalize_path(Path::new(&trimmed.replace('/', "\\"))))
     }
 
     #[cfg(not(windows))]
