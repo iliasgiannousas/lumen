@@ -358,6 +358,11 @@ impl Keymap {
                 CommandId::ViewFocusFileTree,
             ),
             (
+                KeyChord::new(false, false, true, false, KeyToken::Char('z')),
+                KeyContext::Editor,
+                CommandId::ViewToggleWordWrap,
+            ),
+            (
                 KeyChord::new(true, false, false, false, KeyToken::Char('=')),
                 KeyContext::Global,
                 CommandId::ViewZoomIn,

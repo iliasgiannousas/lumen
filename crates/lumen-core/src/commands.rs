@@ -23,6 +23,7 @@ pub enum CommandId {
     ViewFocusFileTree,
     ViewRefreshFileTree,
     ViewToggleLineNumbers,
+    ViewToggleWordWrap,
     ViewToggleStatusBar,
     ViewToggleFullscreen,
     ViewZoomIn,
@@ -99,6 +100,7 @@ impl CommandId {
         Self::ViewFocusFileTree,
         Self::ViewRefreshFileTree,
         Self::ViewToggleLineNumbers,
+        Self::ViewToggleWordWrap,
         Self::ViewToggleStatusBar,
         Self::ViewToggleFullscreen,
         Self::ViewZoomIn,
@@ -179,6 +181,7 @@ impl CommandId {
             Self::ViewFocusFileTree => "view.focus_sidebar",
             Self::ViewRefreshFileTree => "view.refresh_sidebar",
             Self::ViewToggleLineNumbers => "view.toggle_line_numbers",
+            Self::ViewToggleWordWrap => "view.toggle_word_wrap",
             Self::ViewToggleStatusBar => "view.toggle_status_bar",
             Self::ViewToggleFullscreen => "view.toggle_fullscreen",
             Self::ViewZoomIn => "view.zoom_in",
@@ -257,6 +260,7 @@ impl CommandId {
             "view.focus_sidebar" => Some(Self::ViewFocusFileTree),
             "view.refresh_sidebar" => Some(Self::ViewRefreshFileTree),
             "view.toggle_line_numbers" => Some(Self::ViewToggleLineNumbers),
+            "view.toggle_word_wrap" => Some(Self::ViewToggleWordWrap),
             "view.toggle_status_bar" => Some(Self::ViewToggleStatusBar),
             "view.toggle_fullscreen" => Some(Self::ViewToggleFullscreen),
             "view.zoom_in" => Some(Self::ViewZoomIn),
@@ -325,7 +329,7 @@ pub struct CommandMatch {
     pub score: u32,
 }
 
-const BUILTIN_COMMANDS: [CommandEntry; 72] = [
+const BUILTIN_COMMANDS: [CommandEntry; 73] = [
     CommandEntry {
         id: CommandId::FileSave,
         label: "File: Save",
@@ -415,6 +419,11 @@ const BUILTIN_COMMANDS: [CommandEntry; 72] = [
         id: CommandId::ViewToggleLineNumbers,
         label: "View: Toggle Line Numbers",
         shortcut_hint: None,
+    },
+    CommandEntry {
+        id: CommandId::ViewToggleWordWrap,
+        label: "View: Toggle Word Wrap",
+        shortcut_hint: Some("Alt+Z"),
     },
     CommandEntry {
         id: CommandId::ViewToggleStatusBar,

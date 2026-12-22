@@ -500,7 +500,7 @@ case_sensitive = true
 
     // New 6 commands are present and searchable
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 72);
+    assert_eq!(cmds.len(), 73);
     let ids: Vec<CommandId> = cmds.iter().map(|c| c.id).collect();
     for expected in [
         CommandId::SearchFindInProject,

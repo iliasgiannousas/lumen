@@ -324,6 +324,7 @@ pub struct EditorView {
     sidebar_visible: bool,
     sidebar_width_logical: f32,
     show_line_numbers: bool,
+    word_wrap: bool,
     show_status_bar: bool,
     terminal_visible: bool,
     terminal_height_logical: f32,
@@ -347,6 +348,7 @@ impl EditorView {
             sidebar_visible: false,
             sidebar_width_logical: SIDEBAR_DEFAULT_WIDTH_LOGICAL,
             show_line_numbers: true,
+            word_wrap: false,
             show_status_bar: true,
             terminal_visible: false,
             terminal_height_logical: TERMINAL_DEFAULT_HEIGHT_LOGICAL,
@@ -401,6 +403,10 @@ impl EditorView {
         self.show_line_numbers
     }
 
+    pub fn word_wrap(&self) -> bool {
+        self.word_wrap
+    }
+
     pub fn show_status_bar(&self) -> bool {
         self.show_status_bar
     }
@@ -416,6 +422,10 @@ impl EditorView {
 
     pub fn set_show_line_numbers(&mut self, show: bool) {
         self.show_line_numbers = show;
+    }
+
+    pub fn set_word_wrap(&mut self, wrap: bool) {
+        self.word_wrap = wrap;
     }
 
     pub fn set_show_status_bar(&mut self, show: bool, total_lines: usize) {
@@ -1462,6 +1472,232 @@ pub fn build_visible_rich_spans_capped(
     (gutter, body, spans)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapLineEntry {
+    pub first_visual_row: usize,
+    /// Char-column ranges within this logical line, one per visual row.
+    pub rows: Vec<Range<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrapLayout {
+    pub entries: Vec<WrapLineEntry>,
+    pub total_visual_rows: usize,
+}
+
+impl WrapLayout {
+    /// Maps `(line_offset, col_chars)` (where `line_offset = line - shaped_range.start`)
+    /// to `(visual_row, local_col_chars)`.
+    pub fn map_col(&self, line_offset: usize, col_chars: usize) -> (usize, usize) {
+        let Some(entry) = self.entries.get(line_offset) else {
+            return (line_offset, col_chars);
+        };
+        for (i, r) in entry.rows.iter().enumerate() {
+            let is_last = i + 1 == entry.rows.len();
+            if col_chars < r.end || is_last {
+                let local = col_chars.saturating_sub(r.start).min(r.end - r.start);
+                return (entry.first_visual_row + i, local);
+            }
+        }
+        (entry.first_visual_row, 0)
+    }
+
+    /// Maps a char-column span `(col_start..col_end)` within a logical line to one or more
+    /// visual row segments `(visual_row, local_col_start, local_col_end)`.
+    pub fn map_span(
+        &self,
+        line_offset: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> Vec<(usize, usize, usize)> {
+        let Some(entry) = self.entries.get(line_offset) else {
+            return vec![(line_offset, col_start, col_end)];
+        };
+        if col_end <= col_start {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, r) in entry.rows.iter().enumerate() {
+            let seg_start = col_start.max(r.start);
+            let seg_end = col_end.min(r.end);
+            if seg_end > seg_start {
+                out.push((
+                    entry.first_visual_row + i,
+                    seg_start - r.start,
+                    seg_end - r.start,
+                ));
+            }
+        }
+        out
+    }
+
+    /// Returns the visual row index of the first row for a logical line offset.
+    pub fn first_visual_row(&self, line_offset: usize) -> usize {
+        self.entries
+            .get(line_offset)
+            .map_or(line_offset, |e| e.first_visual_row)
+    }
+
+    /// Returns the byte offset within a visual row's slice of `line_text`.
+    pub fn row_byte_slice<'a>(
+        &self,
+        line_text: &'a str,
+        line_offset: usize,
+        visual_row: usize,
+    ) -> &'a str {
+        let Some(entry) = self.entries.get(line_offset) else {
+            return line_text;
+        };
+        let sub_idx = visual_row.saturating_sub(entry.first_visual_row);
+        let Some(r) = entry.rows.get(sub_idx) else {
+            return "";
+        };
+        let start_b = line_local_byte_offset(line_text, r.start);
+        let end_b = line_local_byte_offset(line_text, r.end);
+        &line_text[start_b..end_b]
+    }
+}
+
+/// Computes the maximum number of monospace character columns that fit inside `pane`.
+pub fn wrap_cols_for_pane(pane: &PaneRect, scale: f32, cell_w_logical: f32) -> usize {
+    let pane_right_x = pane.editor[0] + pane.editor[2];
+    let editor_logical_w = ((pane_right_x - pane.text_origin_x_px).max(1.0)) / scale.max(0.1);
+    (editor_logical_w / cell_w_logical.max(1.0)).floor().max(1.0) as usize
+}
+
+/// Splits a single line (without trailing newline) into deterministic char-column ranges
+/// of at most `max_cols` characters each, preferring whitespace word boundaries and falling
+/// back to hard glyph breaks when a single word exceeds `max_cols`.
+pub fn wrap_line_char_ranges(line: &str, max_cols: usize) -> Vec<Range<usize>> {
+    let limit = max_cols.max(1);
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return vec![0..0];
+    }
+    if chars.len() <= limit {
+        return vec![0..chars.len()];
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let remaining = chars.len() - start;
+        if remaining <= limit {
+            ranges.push(start..chars.len());
+            break;
+        }
+        let hard_end = start + limit;
+        // Prefer breaking right after the last whitespace inside [start + 1 ..= hard_end].
+        let mut break_at = None;
+        for i in (start + 1..=hard_end).rev() {
+            if chars[i - 1].is_whitespace() {
+                break_at = Some(i);
+                break;
+            }
+        }
+        let end = break_at.unwrap_or(hard_end);
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+/// Like [`build_visible_rich_spans`], but wraps each logical line at `max_wrap_cols`
+/// so gutter lines, body text, syntax spans, selections, and carets share identical visual rows.
+pub fn build_visible_rich_spans_wrapped(
+    doc: &Document,
+    range: Range<usize>,
+    highlighter: &mut SyntaxHighlighter,
+    max_wrap_cols: usize,
+) -> (String, String, Vec<(Range<usize>, HighlightKind)>, WrapLayout) {
+    let total_lines = doc.len_lines();
+    let start_line = range.start.min(total_lines);
+    let end_line = range.end.min(total_lines);
+    if start_line >= end_line {
+        return (
+            String::new(),
+            String::new(),
+            Vec::new(),
+            WrapLayout {
+                entries: Vec::new(),
+                total_visual_rows: 0,
+            },
+        );
+    }
+
+    let line_count = end_line - start_line;
+    let digits = EditorView::gutter_digits(total_lines);
+    let per_line_spans = highlighter.highlight_line_spans_capped(doc, start_line..end_line, usize::MAX);
+
+    let mut gutter = String::with_capacity(line_count * (digits + 2));
+    let mut body = String::with_capacity(line_count * 40);
+    let mut spans: Vec<(Range<usize>, HighlightKind)> = Vec::with_capacity(line_count * 6);
+    let mut entries = Vec::with_capacity(line_count);
+    let mut visual_row = 0usize;
+
+    for (idx, line_idx) in (start_line..end_line).enumerate() {
+        let line_text = doc.line_str(line_idx).unwrap_or_default();
+        let row_ranges = wrap_line_char_ranges(&line_text, max_wrap_cols);
+        let first_visual_row = visual_row;
+        let line_spans = per_line_spans.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+
+        for (sub_idx, r) in row_ranges.iter().enumerate() {
+            if visual_row > 0 {
+                gutter.push('\n');
+                body.push('\n');
+                let nl_pos = body.len() - 1;
+                spans.push((nl_pos..body.len(), HighlightKind::Variable));
+            }
+            use std::fmt::Write as _;
+            if sub_idx == 0 {
+                let _ = write!(gutter, "{:>width$}", line_idx + 1, width = digits);
+            } else {
+                let _ = write!(gutter, "{:>width$}", "", width = digits);
+            }
+
+            let byte_start = line_local_byte_offset(&line_text, r.start);
+            let byte_end = line_local_byte_offset(&line_text, r.end);
+            let slice = &line_text[byte_start..byte_end];
+            let out_offset = body.len();
+            body.push_str(slice);
+
+            if !slice.is_empty() {
+                let mut pushed_any = false;
+                for (sr, kind) in line_spans {
+                    let cs = sr.start.max(byte_start);
+                    let ce = sr.end.min(byte_end);
+                    if ce > cs {
+                        spans.push((
+                            out_offset + (cs - byte_start)..out_offset + (ce - byte_start),
+                            *kind,
+                        ));
+                        pushed_any = true;
+                    }
+                }
+                if !pushed_any {
+                    spans.push((out_offset..out_offset + slice.len(), HighlightKind::Variable));
+                }
+            }
+            visual_row += 1;
+        }
+
+        entries.push(WrapLineEntry {
+            first_visual_row,
+            rows: row_ranges,
+        });
+    }
+
+    (
+        gutter,
+        body,
+        spans,
+        WrapLayout {
+            entries,
+            total_visual_rows: visual_row,
+        },
+    )
+}
+
 pub fn line_local_byte_offset(line_text: &str, col_chars: usize) -> usize {
     if col_chars == 0 {
         return 0;
@@ -2231,5 +2467,36 @@ mod tests {
         assert_eq!(resolve_workspace_root(&file), src_dir);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn word_wrap_line_ranges_and_layout_mapping() {
+        assert_eq!(wrap_line_char_ranges("", 10), vec![0..0]);
+        assert_eq!(wrap_line_char_ranges("hello", 10), vec![0..5]);
+        // Breaks at whitespace boundary.
+        assert_eq!(wrap_line_char_ranges("hello world foo", 11), vec![0..6, 6..15]);
+        // Hard-breaks single long word exceeding limit.
+        assert_eq!(wrap_line_char_ranges("abcdefghij", 4), vec![0..4, 4..8, 8..10]);
+        // UTF-8 safe char-column wrapping.
+        assert_eq!(wrap_line_char_ranges("αβγδεζη", 3), vec![0..3, 3..6, 6..7]);
+
+        let layout = WrapLayout {
+            entries: vec![
+                WrapLineEntry {
+                    first_visual_row: 0,
+                    rows: vec![0..6, 6..12],
+                },
+                WrapLineEntry {
+                    first_visual_row: 2,
+                    rows: vec![0..5],
+                },
+            ],
+            total_visual_rows: 3,
+        };
+        assert_eq!(layout.map_col(0, 3), (0, 3));
+        assert_eq!(layout.map_col(0, 6), (1, 0));
+        assert_eq!(layout.map_col(0, 11), (1, 5));
+        assert_eq!(layout.map_col(1, 2), (2, 2));
+        assert_eq!(layout.map_span(0, 4, 9), vec![(0, 4, 6), (1, 0, 3)]);
     }
 }

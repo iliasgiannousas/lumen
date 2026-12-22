@@ -84,6 +84,7 @@ pub struct EditorConfig {
     pub tab_size: usize,
     pub insert_spaces: bool,
     pub show_line_numbers: bool,
+    pub word_wrap: bool,
     pub format_on_save: bool,
     pub format_timeout_ms: u64,
 }
@@ -96,6 +97,7 @@ impl Default for EditorConfig {
             tab_size: 4,
             insert_spaces: true,
             show_line_numbers: true,
+            word_wrap: false,
             format_on_save: false,
             format_timeout_ms: 1500,
         }
@@ -623,6 +625,7 @@ line_height = 26.0
 tab_size = 4
 insert_spaces = true
 show_line_numbers = true
+word_wrap = false
 # Format document via LSP on save (Shift+Alt+F formats manually)
 format_on_save = false
 format_timeout_ms = 1500

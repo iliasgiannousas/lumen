@@ -2497,6 +2497,7 @@ impl App {
         );
         self.editor_view
             .set_show_line_numbers(self.config.editor.show_line_numbers);
+        self.editor_view.set_word_wrap(self.config.editor.word_wrap);
         self.editor_view
             .set_sidebar(self.config.ui.sidebar_visible, self.config.ui.sidebar_width);
         self.editor_view
@@ -6877,6 +6878,16 @@ impl App {
             CommandId::ViewToggleLineNumbers => {
                 self.editor_view
                     .set_show_line_numbers(!self.editor_view.show_line_numbers());
+            }
+            CommandId::ViewToggleWordWrap => {
+                let next = !self.editor_view.word_wrap();
+                self.editor_view.set_word_wrap(next);
+                let msg = if next {
+                    "Word wrap: On"
+                } else {
+                    "Word wrap: Off"
+                };
+                self.set_status_flash(msg, Duration::from_secs(2));
             }
             CommandId::ViewToggleStatusBar => {
                 let saved_scroll = self.get_active_scroll_y();

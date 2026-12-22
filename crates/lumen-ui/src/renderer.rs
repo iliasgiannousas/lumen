@@ -92,7 +92,7 @@ struct TerminalPaneRenderBuffers {
     row_buffers: Vec<Buffer>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SyncedPaneLayout {
     text_top_px: f32,
     visible_range_start: usize,
@@ -103,6 +103,7 @@ struct SyncedPaneLayout {
     virtual_text_left_px: f32,
     virtual_text_top_px: f32,
     virtual_text_color: ThemeColor,
+    wrap_layout: Option<editor_view::WrapLayout>,
 }
 
 struct PaneRenderBuffers {
@@ -572,14 +573,28 @@ impl GpuRenderer {
             total_lines,
             SCROLL_BUFFER_LINES,
         );
-        let (gutter_text, body_text, spans) =
-            editor_view::build_visible_rich_spans(input.doc, shaped_range.clone(), highlighter);
-
         let gutter_logical_w = (pane_rect.gutter_w_px / scale).max(1.0);
         let pane_right_x = pane_rect.editor[0] + pane_rect.editor[2];
         let editor_logical_w = ((pane_right_x - pane_rect.text_origin_x_px).max(1.0)) / scale;
+        let (gutter_text, body_text, spans, wrap_layout) = if view.word_wrap() {
+            let wrap_cols = editor_view::wrap_cols_for_pane(pane_rect, scale, cell_w_logical);
+            let (g, b, s, wl) = editor_view::build_visible_rich_spans_wrapped(
+                input.doc,
+                shaped_range.clone(),
+                highlighter,
+                wrap_cols,
+            );
+            (g, b, s, Some(wl))
+        } else {
+            let (g, b, s) =
+                editor_view::build_visible_rich_spans(input.doc, shaped_range.clone(), highlighter);
+            (g, b, s, None)
+        };
+        let visual_row_count = wrap_layout
+            .as_ref()
+            .map_or_else(|| shaped_range.len(), |wl| wl.total_visual_rows);
         let editor_logical_h =
-            (shaped_range.len().max(1) as f32) * line_height_logical + line_height_logical;
+            (visual_row_count.max(1) as f32) * line_height_logical + line_height_logical;
 
         let gutter_attrs = Attrs::new()
             .family(Family::Monospace)
@@ -625,6 +640,7 @@ impl GpuRenderer {
         let mut fallback_diag: Option<String> = None;
 
         if input.is_active_pane
+            && !view.word_wrap()
             && let Some(diag) = input.diagnostics.iter().find(|d| d.line == cursor_line)
         {
             let sanitized = editor_view::sanitize_single_line_message(&diag.message);
@@ -697,6 +713,7 @@ impl GpuRenderer {
                 virtual_text_left_px,
                 virtual_text_top_px,
                 virtual_text_color,
+                wrap_layout,
             },
             fallback_diag,
         )
@@ -1445,7 +1462,7 @@ impl GpuRenderer {
 
         // 1..6. Per-pane gutters, selections, search highlights, underlines, carets, and tab bars.
         for pane_idx in 0..pane_count {
-            let Some(synced) = synced_panes[pane_idx] else {
+            let Some(ref synced) = synced_panes[pane_idx] else {
                 continue;
             };
             let pane_rect = &pane_rects[pane_idx];
@@ -1601,7 +1618,45 @@ impl GpuRenderer {
                     continue;
                 }
                 let line_str = input.doc.line_str(seg.line).unwrap_or_default();
-                let visible_line_idx = seg.line - shaped_range.start;
+                let line_offset = seg.line - shaped_range.start;
+                if let Some(ref wl) = synced.wrap_layout {
+                    let mapped = wl.map_span(line_offset, seg.col_start, seg.col_end);
+                    let last_idx = mapped.len().saturating_sub(1);
+                    for (idx, (vrow, lstart, lend)) in mapped.into_iter().enumerate() {
+                        let slice = wl.row_byte_slice(&line_str, line_offset, vrow);
+                        let start_byte = editor_view::line_local_byte_offset(slice, lstart);
+                        let end_byte = editor_view::line_local_byte_offset(slice, lend);
+                        let start_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            vrow,
+                            start_byte,
+                            lstart,
+                            cell_w_logical,
+                        );
+                        let mut end_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            vrow,
+                            end_byte,
+                            lend,
+                            cell_w_logical,
+                        );
+                        if seg.extends_past_eol && idx == last_idx {
+                            end_adv += cell_w_logical * 0.5;
+                        }
+                        if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
+                            view,
+                            pane_rect,
+                            input.scroll_y,
+                            shaped_range.start + vrow,
+                            start_adv,
+                            end_adv,
+                        ) {
+                            quads.push(QuadInstance::new(rect, selection_color));
+                        }
+                    }
+                    continue;
+                }
+                let visible_line_idx = line_offset;
                 let start_byte = editor_view::line_local_byte_offset(&line_str, seg.col_start);
                 let end_byte = editor_view::line_local_byte_offset(&line_str, seg.col_end);
                 let start_adv = measure_cursor_advance(
@@ -1658,7 +1713,48 @@ impl GpuRenderer {
                     if clamped_end <= clamped_start {
                         continue;
                     }
-                    let visible_line_idx = m.line - shaped_range.start;
+                    let line_offset = m.line - shaped_range.start;
+                    let match_idx = start_idx + offset;
+                    let color = if active_match_idx == Some(match_idx) {
+                        search_active_color
+                    } else {
+                        search_match_color
+                    };
+                    if let Some(ref wl) = synced.wrap_layout {
+                        for (vrow, lstart, lend) in
+                            wl.map_span(line_offset, clamped_start, clamped_end)
+                        {
+                            let slice = wl.row_byte_slice(&cached_line_str, line_offset, vrow);
+                            let start_byte = editor_view::line_local_byte_offset(slice, lstart);
+                            let end_byte = editor_view::line_local_byte_offset(slice, lend);
+                            let start_adv = measure_cursor_advance(
+                                &pb.editor_buffer,
+                                vrow,
+                                start_byte,
+                                lstart,
+                                cell_w_logical,
+                            );
+                            let end_adv = measure_cursor_advance(
+                                &pb.editor_buffer,
+                                vrow,
+                                end_byte,
+                                lend,
+                                cell_w_logical,
+                            );
+                            if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
+                                view,
+                                pane_rect,
+                                input.scroll_y,
+                                shaped_range.start + vrow,
+                                start_adv,
+                                end_adv,
+                            ) {
+                                quads.push(QuadInstance::new(rect, color));
+                            }
+                        }
+                        continue;
+                    }
+                    let visible_line_idx = line_offset;
                     let start_byte =
                         editor_view::line_local_byte_offset(&cached_line_str, clamped_start);
                     let end_byte =
@@ -1685,12 +1781,6 @@ impl GpuRenderer {
                         start_adv,
                         end_adv,
                     ) {
-                        let match_idx = start_idx + offset;
-                        let color = if active_match_idx == Some(match_idx) {
-                            search_active_color
-                        } else {
-                            search_match_color
-                        };
                         quads.push(QuadInstance::new(rect, color));
                     }
                 }
@@ -1704,7 +1794,49 @@ impl GpuRenderer {
                 let line_char_len = line_str.chars().count();
                 let clamped_start = diag.col_start.min(line_char_len);
                 let clamped_end = diag.col_end.min(line_char_len).max(clamped_start);
-                let visible_line_idx = diag.line - shaped_range.start;
+                let line_offset = diag.line - shaped_range.start;
+                let color = match diag.severity {
+                    DiagnosticSeverity::Error => resolved_theme.diag_error,
+                    DiagnosticSeverity::Warning => resolved_theme.diag_warning,
+                    DiagnosticSeverity::Info | DiagnosticSeverity::Hint => resolved_theme.diag_info,
+                };
+                if let Some(ref wl) = synced.wrap_layout {
+                    for (vrow, lstart, lend) in wl.map_span(line_offset, clamped_start, clamped_end)
+                    {
+                        let slice = wl.row_byte_slice(&line_str, line_offset, vrow);
+                        let start_byte = editor_view::line_local_byte_offset(slice, lstart);
+                        let end_byte = editor_view::line_local_byte_offset(slice, lend);
+                        let start_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            vrow,
+                            start_byte,
+                            lstart,
+                            cell_w_logical,
+                        );
+                        let end_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            vrow,
+                            end_byte,
+                            lend,
+                            cell_w_logical,
+                        );
+                        if let Some(rect) = editor_view::compute_underline_rect_px_in_pane(
+                            view,
+                            pane_rect,
+                            input.scroll_y,
+                            shaped_range.start + vrow,
+                            start_adv,
+                            end_adv,
+                        ) {
+                            quads.push(QuadInstance::new(
+                                rect,
+                                color.to_gpu_rgba(self.surface_is_srgb),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                let visible_line_idx = line_offset;
                 let start_byte = editor_view::line_local_byte_offset(&line_str, clamped_start);
                 let end_byte = editor_view::line_local_byte_offset(&line_str, clamped_end);
                 let start_adv = measure_cursor_advance(
@@ -1729,13 +1861,6 @@ impl GpuRenderer {
                     start_adv,
                     end_adv,
                 ) {
-                    let color = match diag.severity {
-                        DiagnosticSeverity::Error => resolved_theme.diag_error,
-                        DiagnosticSeverity::Warning => resolved_theme.diag_warning,
-                        DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {
-                            resolved_theme.diag_info
-                        }
-                    };
                     quads.push(QuadInstance::new(
                         rect,
                         color.to_gpu_rgba(self.surface_is_srgb),
@@ -1748,19 +1873,34 @@ impl GpuRenderer {
                 let head = sel.head.min(doc_len);
                 let line = input.doc.rope().char_to_line(head);
                 let col = head - input.doc.rope().line_to_char(line);
-                let advance_logical = if shaped_range.contains(&line) {
-                    let visible_line_idx = line - shaped_range.start;
+                let (caret_line, advance_logical) = if shaped_range.contains(&line) {
+                    let line_offset = line - shaped_range.start;
                     let line_str = input.doc.line_str(line).unwrap_or_default();
-                    let byte_offset = editor_view::line_local_byte_offset(&line_str, col);
-                    measure_cursor_advance(
-                        &pb.editor_buffer,
-                        visible_line_idx,
-                        byte_offset,
-                        col,
-                        cell_w_logical,
-                    )
+                    if let Some(ref wl) = synced.wrap_layout {
+                        let (vrow, local_col) = wl.map_col(line_offset, col);
+                        let slice = wl.row_byte_slice(&line_str, line_offset, vrow);
+                        let byte_offset = editor_view::line_local_byte_offset(slice, local_col);
+                        let adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            vrow,
+                            byte_offset,
+                            local_col,
+                            cell_w_logical,
+                        );
+                        (shaped_range.start + vrow, adv)
+                    } else {
+                        let byte_offset = editor_view::line_local_byte_offset(&line_str, col);
+                        let adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            line_offset,
+                            byte_offset,
+                            col,
+                            cell_w_logical,
+                        );
+                        (line, adv)
+                    }
                 } else {
-                    col as f32 * cell_w_logical
+                    (line, col as f32 * cell_w_logical)
                 };
                 let caret_color = if idx == primary_index {
                     if focused_editor {
@@ -1776,7 +1916,7 @@ impl GpuRenderer {
                 if let Some(caret_rect) = view.caret_rect_px_in_pane(
                     input.scroll_y,
                     pane_rect,
-                    line,
+                    caret_line,
                     advance_logical,
                     2.0,
                 ) {
@@ -2628,7 +2768,7 @@ impl GpuRenderer {
         }
 
         for pane_idx in 0..pane_count {
-            let Some(synced) = synced_panes[pane_idx] else {
+            let Some(ref synced) = synced_panes[pane_idx] else {
                 continue;
             };
             let pane_rect = &pane_rects[pane_idx];

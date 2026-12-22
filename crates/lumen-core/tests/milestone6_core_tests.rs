@@ -482,7 +482,7 @@ fn file_tree_reveal_works_across_symlink_and_unexpanded_unreadable_dir() {
 #[test]
 fn commands_catalog_and_fuzzy_matcher() {
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 72);
+    assert_eq!(cmds.len(), 73);
 
     let mut ids = std::collections::HashSet::new();
     for entry in cmds {
@@ -493,10 +493,10 @@ fn commands_catalog_and_fuzzy_matcher() {
 
     let mut matcher = CommandMatcher::new();
     let all = matcher.search("   ");
-    assert_eq!(all.len(), 72);
+    assert_eq!(all.len(), 73);
     assert!(all.iter().all(|m| m.score == 0));
     assert_eq!(all[0].entry.id, CommandId::FileSave);
-    assert_eq!(all[71].entry.id, CommandId::AppQuit);
+    assert_eq!(all[72].entry.id, CommandId::AppQuit);
 
     let save_matches = matcher.search("save");
     assert!(!save_matches.is_empty());

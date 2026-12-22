@@ -398,7 +398,7 @@ fn milestone8_commands_registered_and_searchable() {
     ];
 
     let all = builtin_commands();
-    assert_eq!(all.len(), 72);
+    assert_eq!(all.len(), 73);
 
     let mut matcher = CommandMatcher::new();
     for (id, label, shortcut) in expected {
