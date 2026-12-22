@@ -8,7 +8,7 @@
    Compiling grep-searcher v0.1.18
    Compiling serde_derive v1.0.230
    Compiling serde v1.0.230
-   Compiling lumen-core v0.1.0 (/home/tac/Documents/lumen/crates/lumen-core)
+   Compiling lumen-core v0.1.0 (crates/lumen-core)
     Finished `release` profile [optimized] target(s) in 40.33s
      Running `target/release/examples/bench_core`
 ### Lumen Core Micro-Benchmarks (release, completed in 1.00s)
