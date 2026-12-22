@@ -10,18 +10,17 @@ use lumen_core::{
     Document, FileSearchGroup, FileTree, GitHeadStatus, LumenConfig, MatchSpan, NavLocation,
     NavigationHistory, OutlineSymbol, PaneState, PaneViewState, ProjectStore, SavedLayout,
     SavedPane, SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState,
-    SavedWorkspaceNode, SavedWorkspacePane, SearchOptions, Selection, SessionState,
-    SplitAxis, SyntaxHighlighter, TrustStore, Utf16TextEdit, WorkspaceDividerLayout,
-    WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str,
-    char_col_to_utf16, compute_line_diff_guarded, delete_session, detect_git_branch, load_session,
-    normalize_path, parse_hover_markdown, run_project_search_with_progress,
-    save_last_workspace, save_session, strip_lsp_snippet, utf16_to_char_col,
+    SavedWorkspaceNode, SavedWorkspacePane, SearchOptions, Selection, SessionState, SplitAxis,
+    SyntaxHighlighter, TrustStore, Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex,
+    WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str, char_col_to_utf16,
+    compute_line_diff_guarded, delete_session, detect_git_branch, load_session, normalize_path,
+    parse_hover_markdown, run_project_search_with_progress, save_last_workspace, save_session,
+    strip_lsp_snippet, utf16_to_char_col,
 };
 use lumen_lsp::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, LspEvent, LspManager,
-    LspServerKind, OpenDocument, RangeDto, language_id_for_language,
-    language_id_for_path, lsp_types, resolve_lsp_server_config, server_kind_for_language,
-    server_kind_for_path,
+    LspServerKind, OpenDocument, RangeDto, language_id_for_language, language_id_for_path,
+    lsp_types, resolve_lsp_server_config, server_kind_for_language, server_kind_for_path,
 };
 use lumen_term::TerminalSession;
 use lumen_ui::code_action_popup::CodeActionPopupState;
@@ -14718,10 +14717,8 @@ command = "does.not.exist"
 
     #[test]
     fn apply_session_state_chooser_only_keeps_fallback_buffer() {
-        let base = std::env::temp_dir().join(format!(
-            "lumen_session_chooser_only_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lumen_session_chooser_only_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
 
         let mut app = App::new_for_test(Document::new(), base.clone());
@@ -14732,7 +14729,9 @@ command = "does.not.exist"
         restored.apply_session_state(saved);
 
         assert!(matches!(
-            restored.workspace_panes.get(&restored.workspace_focused_pane_id),
+            restored
+                .workspace_panes
+                .get(&restored.workspace_focused_pane_id),
             Some(WorkspacePaneKind::Chooser { .. })
         ));
         assert_eq!(restored.focus_target, FocusTarget::PaneChooser);

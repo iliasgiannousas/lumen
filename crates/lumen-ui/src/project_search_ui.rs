@@ -87,12 +87,7 @@ impl SidebarModeSwitcherLayout {
 
         let files_tab_rect_px = [bar_x, bar_y, tab_ws[0], header_h_px];
         let search_tab_rect_px = [bar_x + tab_ws[0], bar_y, tab_ws[1], header_h_px];
-        let projects_tab_rect_px = [
-            bar_x + tab_ws[0] + tab_ws[1],
-            bar_y,
-            tab_ws[2],
-            header_h_px,
-        ];
+        let projects_tab_rect_px = [bar_x + tab_ws[0] + tab_ws[1], bar_y, tab_ws[2], header_h_px];
 
         let underline_h = (2.0 * scale).round().max(2.0).min(header_h_px);
         let active_tab_rect = match mode {

@@ -1562,7 +1562,9 @@ impl WrapLayout {
 pub fn wrap_cols_for_pane(pane: &PaneRect, scale: f32, cell_w_logical: f32) -> usize {
     let pane_right_x = pane.editor[0] + pane.editor[2];
     let editor_logical_w = ((pane_right_x - pane.text_origin_x_px).max(1.0)) / scale.max(0.1);
-    (editor_logical_w / cell_w_logical.max(1.0)).floor().max(1.0) as usize
+    (editor_logical_w / cell_w_logical.max(1.0))
+        .floor()
+        .max(1.0) as usize
 }
 
 /// Splits a single line (without trailing newline) into deterministic char-column ranges
@@ -1572,10 +1574,10 @@ pub fn wrap_line_char_ranges(line: &str, max_cols: usize) -> Vec<Range<usize>> {
     let limit = max_cols.max(1);
     let chars: Vec<char> = line.chars().collect();
     if chars.is_empty() {
-        return vec![0..0];
+        return std::iter::once(0..0).collect();
     }
     if chars.len() <= limit {
-        return vec![0..chars.len()];
+        return std::iter::once(0..chars.len()).collect();
     }
 
     let mut ranges = Vec::new();
@@ -1609,7 +1611,12 @@ pub fn build_visible_rich_spans_wrapped(
     range: Range<usize>,
     highlighter: &mut SyntaxHighlighter,
     max_wrap_cols: usize,
-) -> (String, String, Vec<(Range<usize>, HighlightKind)>, WrapLayout) {
+) -> (
+    String,
+    String,
+    Vec<(Range<usize>, HighlightKind)>,
+    WrapLayout,
+) {
     let total_lines = doc.len_lines();
     let start_line = range.start.min(total_lines);
     let end_line = range.end.min(total_lines);
@@ -1627,7 +1634,8 @@ pub fn build_visible_rich_spans_wrapped(
 
     let line_count = end_line - start_line;
     let digits = EditorView::gutter_digits(total_lines);
-    let per_line_spans = highlighter.highlight_line_spans_capped(doc, start_line..end_line, usize::MAX);
+    let per_line_spans =
+        highlighter.highlight_line_spans_capped(doc, start_line..end_line, usize::MAX);
 
     let mut gutter = String::with_capacity(line_count * (digits + 2));
     let mut body = String::with_capacity(line_count * 40);
@@ -1675,7 +1683,10 @@ pub fn build_visible_rich_spans_wrapped(
                     }
                 }
                 if !pushed_any {
-                    spans.push((out_offset..out_offset + slice.len(), HighlightKind::Variable));
+                    spans.push((
+                        out_offset..out_offset + slice.len(),
+                        HighlightKind::Variable,
+                    ));
                 }
             }
             visual_row += 1;
@@ -2474,9 +2485,15 @@ mod tests {
         assert_eq!(wrap_line_char_ranges("", 10), vec![0..0]);
         assert_eq!(wrap_line_char_ranges("hello", 10), vec![0..5]);
         // Breaks at whitespace boundary.
-        assert_eq!(wrap_line_char_ranges("hello world foo", 11), vec![0..6, 6..15]);
+        assert_eq!(
+            wrap_line_char_ranges("hello world foo", 11),
+            vec![0..6, 6..15]
+        );
         // Hard-breaks single long word exceeding limit.
-        assert_eq!(wrap_line_char_ranges("abcdefghij", 4), vec![0..4, 4..8, 8..10]);
+        assert_eq!(
+            wrap_line_char_ranges("abcdefghij", 4),
+            vec![0..4, 4..8, 8..10]
+        );
         // UTF-8 safe char-column wrapping.
         assert_eq!(wrap_line_char_ranges("αβγδεζη", 3), vec![0..3, 3..6, 6..7]);
 
@@ -2488,7 +2505,7 @@ mod tests {
                 },
                 WrapLineEntry {
                     first_visual_row: 2,
-                    rows: vec![0..5],
+                    rows: std::iter::once(0..5).collect(),
                 },
             ],
             total_visual_rows: 3,

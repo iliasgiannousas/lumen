@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use lsp_types::{
     CodeActionOrCommand, CompletionItem, CompletionItemKind, CompletionResponse,
     CompletionTextEdit, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
-    DocumentSymbolResponse, Documentation, Hover, HoverContents, MarkedString,
-    MarkupContent, OneOf, PrepareRenameResponse, Range, ResourceOp, SymbolInformation, SymbolKind,
+    DocumentSymbolResponse, Documentation, Hover, HoverContents, MarkedString, MarkupContent,
+    OneOf, PrepareRenameResponse, Range, ResourceOp, SymbolInformation, SymbolKind,
     TextDocumentEdit, TextEdit, WorkspaceEdit,
 };
 

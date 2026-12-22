@@ -5,10 +5,10 @@ pub mod transport;
 
 pub use features::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, ParsedCompletion,
-    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto,
-    cancel_request_notification, code_action_kind_tag, completion_kind_tag,
-    hover_contents_to_markdown, parse_code_action_item_value, parse_code_actions_response_value,
-    parse_completion_response, parse_completion_response_value, parse_document_symbols_response,
+    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto, cancel_request_notification,
+    code_action_kind_tag, completion_kind_tag, hover_contents_to_markdown,
+    parse_code_action_item_value, parse_code_actions_response_value, parse_completion_response,
+    parse_completion_response_value, parse_document_symbols_response,
     parse_document_symbols_response_value, parse_formatting_response_value, parse_hover_response,
     parse_hover_response_value, parse_prepare_rename_response, parse_prepare_rename_response_value,
     parse_workspace_edit, parse_workspace_edit_value, symbol_kind_tag,

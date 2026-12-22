@@ -437,11 +437,7 @@ impl GpuRenderer {
             pane_buffers,
             chooser_buffers: Vec::new(),
             status_buffer,
-            sidebar_switcher_buffers: [
-                sw_files_buffer,
-                sw_search_buffer,
-                sw_projects_buffer,
-            ],
+            sidebar_switcher_buffers: [sw_files_buffer, sw_search_buffer, sw_projects_buffer],
             sidebar_row_buffers: Vec::new(),
             projects_save_btn_buffer,
             projects_status_buffer,
