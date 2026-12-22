@@ -6293,6 +6293,7 @@ impl App {
                 };
                 if let Some(fallback_id) = initial_id
                     && !self.is_buffer_open_anywhere(fallback_id)
+                    && self.buffers.buffer_ids().len() > 1
                 {
                     self.remove_git_diff_state(fallback_id);
                     self.on_buffer_closed(fallback_id);
@@ -6354,6 +6355,7 @@ impl App {
                 self.show_initial_chooser();
             } else if let Some(fallback_id) = initial_id
                 && !self.is_buffer_open_anywhere(fallback_id)
+                && self.buffers.buffer_ids().len() > 1
             {
                 self.remove_git_diff_state(fallback_id);
                 self.on_buffer_closed(fallback_id);
@@ -15042,6 +15044,36 @@ command = "does.not.exist"
         ));
         assert_eq!(restored.workspace_focused_pane_id, leaf_ids[2]);
         assert_eq!(restored.focus_target, FocusTarget::PaneChooser);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_session_state_chooser_only_keeps_fallback_buffer() {
+        let base = std::env::temp_dir().join(format!(
+            "lumen_session_chooser_only_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+
+        let mut app = App::new_for_test(Document::new(), base.clone());
+        app.show_initial_chooser();
+        let saved = app.build_session_state(&base);
+
+        let mut restored = App::new_for_test(Document::new(), base.clone());
+        restored.apply_session_state(saved);
+
+        assert!(matches!(
+            restored.workspace_panes.get(&restored.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Chooser { .. })
+        ));
+        assert_eq!(restored.focus_target, FocusTarget::PaneChooser);
+        assert!(
+            !restored.buffers.buffer_ids().is_empty(),
+            "fallback buffer must remain when restored workspace has no code pane"
+        );
+        // Must not panic when querying active_buffer_id().
+        let _ = restored.active_buffer_id();
 
         let _ = std::fs::remove_dir_all(&base);
     }
