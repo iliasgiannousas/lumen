@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lumen_core::{
     BufferManager, Document, Language, SearchOptions, SplitAxis, WorkspaceLayoutState,
@@ -500,7 +500,7 @@ fn headless_search_and_split_workload_rss_and_idle_cpu_smoke() {
             let _ = res_tx.send(end_ns.saturating_sub(start_ns));
         });
         ready_rx.recv().unwrap();
-        let wall_start = Instant::now();
+        let wall_start = std::time::Instant::now();
         thread::sleep(Duration::from_millis(250));
         let _ = tx.send(());
         let wall_ns = wall_start.elapsed().as_nanos() as f64;
