@@ -80,11 +80,11 @@ pub use search::{MatchSpan, SearchState};
 pub use selection::Selection;
 pub use session::{
     LAST_WORKSPACE_FILENAME, SESSION_SCHEMA_VERSION, SavedLayout, SavedPane, SavedTerminalNode,
-    SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SessionState, delete_session,
-    last_workspace_path, load_last_workspace, load_last_workspace_from_path, load_session,
-    load_session_from_path, resolve_session_dir_with_env, save_last_workspace,
-    save_last_workspace_to_path, save_session, save_session_to_path, session_file_path,
-    session_state_dir,
+    SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SavedWorkspaceNode,
+    SavedWorkspacePane, SessionState, delete_session, last_workspace_path, load_last_workspace,
+    load_last_workspace_from_path, load_session, load_session_from_path,
+    resolve_session_dir_with_env, save_last_workspace, save_last_workspace_to_path, save_session,
+    save_session_to_path, session_file_path, session_state_dir,
 };
 pub use syntax::{HighlightKind, Language, SyntaxHighlighter};
 pub use text_pos::{

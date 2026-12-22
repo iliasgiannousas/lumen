@@ -10,12 +10,12 @@ use lumen_core::{
     Document, FileSearchGroup, FileTree, GitHeadStatus, LumenConfig, MatchSpan, NavLocation,
     NavigationHistory, OutlineSymbol, PaneState, PaneViewState, ProjectStore, SavedLayout,
     SavedPane, SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState,
-    SearchHit, SearchOptions, Selection, SessionState, SplitAxis, SyntaxHighlighter, TrustStore,
-    Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode,
-    apply_utf16_edits_to_str, char_col_to_utf16, compute_line_diff_guarded, delete_session,
-    detect_git_branch, load_session, make_line_preview, normalize_path, parse_hover_markdown,
-    run_project_search_with_progress, save_last_workspace, save_session, strip_lsp_snippet,
-    utf16_to_char_col,
+    SavedWorkspaceNode, SavedWorkspacePane, SearchHit, SearchOptions, Selection, SessionState,
+    SplitAxis, SyntaxHighlighter, TrustStore, Utf16TextEdit, WorkspaceDividerLayout,
+    WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str,
+    char_col_to_utf16, compute_line_diff_guarded, delete_session, detect_git_branch, load_session,
+    make_line_preview, normalize_path, parse_hover_markdown, run_project_search_with_progress,
+    save_last_workspace, save_session, strip_lsp_snippet, utf16_to_char_col,
 };
 use lumen_lsp::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, LspEvent, LspManager,
@@ -2803,15 +2803,14 @@ impl App {
         if !self.session_disabled && self.config.session.restore_on_startup {
             self.restore_session();
         }
-        if self.is_default_empty_untitled_pane()
-            || matches!(
-                self.workspace_panes.get(&self.workspace_focused_pane_id),
-                Some(WorkspacePaneKind::Chooser { .. })
-            )
-        {
+        if self.is_default_empty_untitled_pane() {
             self.show_initial_chooser();
         } else {
-            self.focus_target = FocusTarget::Editor;
+            self.focus_target = match self.workspace_panes.get(&self.workspace_focused_pane_id) {
+                Some(WorkspacePaneKind::Chooser { .. }) => FocusTarget::PaneChooser,
+                Some(WorkspacePaneKind::Terminal(_)) => FocusTarget::WorkspaceTerminal,
+                _ => FocusTarget::Editor,
+            };
         }
         self.update_window_title();
         let folder_name = new_root
@@ -6235,6 +6234,8 @@ impl App {
             sidebar_visible,
             sidebar_width,
             terminal: saved_terminal,
+            workspace_tree: saved_workspace_tree,
+            focused_pane_id: saved_focused_pane_id,
             ..
         } = state;
         for extra in extra_roots {
@@ -6242,55 +6243,122 @@ impl App {
         }
         let mut skipped = 0usize;
         let mut restored_any = false;
-        match saved_layout {
-            SavedLayout::Single(pane) => {
-                let restored = self.restore_saved_pane(pane, 1, &mut skipped, &mut restored_any);
-                self.workspace_tree = WorkspaceSplitNode::Leaf(1);
-                self.workspace_panes.clear();
-                self.workspace_panes
-                    .insert(1, WorkspacePaneKind::Code(restored));
-                self.workspace_focused_pane_id = 1;
-                self.workspace_next_pane_id = 2;
-                self.last_active_code_pane_id = Some(1);
-            }
-            SavedLayout::Split {
-                axis,
-                ratio,
-                panes,
-                active_pane,
-            } => {
-                let p0 =
-                    self.restore_saved_pane(panes[0].clone(), 1, &mut skipped, &mut restored_any);
-                let p1 =
-                    self.restore_saved_pane(panes[1].clone(), 2, &mut skipped, &mut restored_any);
-                let clamped_ratio = if ratio.is_finite() {
-                    ratio.clamp(lumen_core::MIN_SPLIT_RATIO, lumen_core::MAX_SPLIT_RATIO)
-                } else {
-                    lumen_core::DEFAULT_SPLIT_RATIO
+        let mut restored_terminal_pane = false;
+        if let Some(saved_tree) = saved_workspace_tree {
+            let mut next_id = 1u64;
+            let mut new_panes = HashMap::new();
+            let mut focused_id = None;
+            let mut first_code_id = None;
+            let tree = self.restore_workspace_node(
+                saved_tree,
+                saved_focused_pane_id,
+                &mut next_id,
+                &mut new_panes,
+                &mut focused_id,
+                &mut first_code_id,
+                &mut skipped,
+                &mut restored_any,
+                &mut restored_terminal_pane,
+            );
+            let mut leaf_ids = Vec::new();
+            tree.leaf_ids(&mut leaf_ids);
+            let active_id = focused_id
+                .or_else(|| leaf_ids.first().copied())
+                .unwrap_or(1);
+            self.workspace_tree = tree;
+            self.workspace_panes = new_panes;
+            self.workspace_focused_pane_id = active_id;
+            self.workspace_next_pane_id = next_id.max(2);
+            self.last_active_code_pane_id = if matches!(
+                self.workspace_panes.get(&active_id),
+                Some(WorkspacePaneKind::Code(_))
+            ) {
+                Some(active_id)
+            } else {
+                first_code_id
+            };
+            let is_single_empty_code = !self.workspace_tree.is_split()
+                && !restored_any
+                && matches!(
+                    self.workspace_panes.get(&active_id),
+                    Some(WorkspacePaneKind::Code(_))
+                );
+            if is_single_empty_code {
+                self.show_initial_chooser();
+            } else {
+                self.focus_target = match self.workspace_panes.get(&active_id) {
+                    Some(WorkspacePaneKind::Chooser { .. }) => FocusTarget::PaneChooser,
+                    Some(WorkspacePaneKind::Terminal(_)) => FocusTarget::WorkspaceTerminal,
+                    _ => FocusTarget::Editor,
                 };
-                self.workspace_tree = WorkspaceSplitNode::Split {
+                if let Some(fallback_id) = initial_id
+                    && !self.is_buffer_open_anywhere(fallback_id)
+                {
+                    self.remove_git_diff_state(fallback_id);
+                    self.on_buffer_closed(fallback_id);
+                    self.buffers.close_buffer(fallback_id);
+                }
+            }
+        } else {
+            match saved_layout {
+                SavedLayout::Single(pane) => {
+                    let restored =
+                        self.restore_saved_pane(pane, 1, &mut skipped, &mut restored_any);
+                    self.workspace_tree = WorkspaceSplitNode::Leaf(1);
+                    self.workspace_panes.clear();
+                    self.workspace_panes
+                        .insert(1, WorkspacePaneKind::Code(restored));
+                    self.workspace_focused_pane_id = 1;
+                    self.workspace_next_pane_id = 2;
+                    self.last_active_code_pane_id = Some(1);
+                }
+                SavedLayout::Split {
                     axis,
-                    ratio: clamped_ratio,
-                    first: Box::new(WorkspaceSplitNode::Leaf(1)),
-                    second: Box::new(WorkspaceSplitNode::Leaf(2)),
-                };
-                self.workspace_panes.clear();
-                self.workspace_panes.insert(1, WorkspacePaneKind::Code(p0));
-                self.workspace_panes.insert(2, WorkspacePaneKind::Code(p1));
-                let active_id = if active_pane.min(1) == 1 { 2 } else { 1 };
-                self.workspace_focused_pane_id = active_id;
-                self.workspace_next_pane_id = 3;
-                self.last_active_code_pane_id = Some(active_id);
+                    ratio,
+                    panes,
+                    active_pane,
+                } => {
+                    let p0 = self.restore_saved_pane(
+                        panes[0].clone(),
+                        1,
+                        &mut skipped,
+                        &mut restored_any,
+                    );
+                    let p1 = self.restore_saved_pane(
+                        panes[1].clone(),
+                        2,
+                        &mut skipped,
+                        &mut restored_any,
+                    );
+                    let clamped_ratio = if ratio.is_finite() {
+                        ratio.clamp(lumen_core::MIN_SPLIT_RATIO, lumen_core::MAX_SPLIT_RATIO)
+                    } else {
+                        lumen_core::DEFAULT_SPLIT_RATIO
+                    };
+                    self.workspace_tree = WorkspaceSplitNode::Split {
+                        axis,
+                        ratio: clamped_ratio,
+                        first: Box::new(WorkspaceSplitNode::Leaf(1)),
+                        second: Box::new(WorkspaceSplitNode::Leaf(2)),
+                    };
+                    self.workspace_panes.clear();
+                    self.workspace_panes.insert(1, WorkspacePaneKind::Code(p0));
+                    self.workspace_panes.insert(2, WorkspacePaneKind::Code(p1));
+                    let active_id = if active_pane.min(1) == 1 { 2 } else { 1 };
+                    self.workspace_focused_pane_id = active_id;
+                    self.workspace_next_pane_id = 3;
+                    self.last_active_code_pane_id = Some(active_id);
+                }
             }
-        }
-        if !restored_any {
-            self.show_initial_chooser();
-        } else if let Some(fallback_id) = initial_id
-            && !self.is_buffer_open_anywhere(fallback_id)
-        {
-            self.remove_git_diff_state(fallback_id);
-            self.on_buffer_closed(fallback_id);
-            self.buffers.close_buffer(fallback_id);
+            if !restored_any {
+                self.show_initial_chooser();
+            } else if let Some(fallback_id) = initial_id
+                && !self.is_buffer_open_anywhere(fallback_id)
+            {
+                self.remove_git_diff_state(fallback_id);
+                self.on_buffer_closed(fallback_id);
+                self.buffers.close_buffer(fallback_id);
+            }
         }
         self.config.ui.sidebar_visible = sidebar_visible;
         if let Some(width) = sidebar_width
@@ -6299,6 +6367,10 @@ impl App {
             self.config.ui.sidebar_width = width;
         }
         self.apply_config_to_view();
+        if restored_terminal_pane {
+            self.sync_workspace_terminal_pty_sizes();
+            self.terminal_wakeup_pending.store(false, Ordering::Release);
+        }
         if let Some(term_state) = saved_terminal {
             self.restore_terminal_session_state(term_state);
         }
@@ -6434,8 +6506,145 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn restore_workspace_node(
+        &mut self,
+        node: SavedWorkspaceNode,
+        saved_focused: Option<usize>,
+        next_id: &mut u64,
+        panes: &mut HashMap<u64, WorkspacePaneKind>,
+        focused_id: &mut Option<u64>,
+        first_code_id: &mut Option<u64>,
+        skipped: &mut usize,
+        restored_any: &mut bool,
+        restored_terminal_pane: &mut bool,
+    ) -> WorkspaceSplitNode {
+        match node {
+            SavedWorkspaceNode::Leaf { id, pane } => {
+                let assigned_id = *next_id;
+                *next_id += 1;
+                if saved_focused == Some(id) && focused_id.is_none() {
+                    *focused_id = Some(assigned_id);
+                }
+                let kind = match pane {
+                    SavedWorkspacePane::Code(saved_pane) => {
+                        let restored = self.restore_saved_pane(
+                            saved_pane,
+                            assigned_id as usize,
+                            skipped,
+                            restored_any,
+                        );
+                        if first_code_id.is_none() {
+                            *first_code_id = Some(assigned_id);
+                        }
+                        WorkspacePaneKind::Code(restored)
+                    }
+                    SavedWorkspacePane::Terminal => match self.spawn_terminal_session(24, 80) {
+                        Ok(session) => {
+                            *restored_terminal_pane = true;
+                            WorkspacePaneKind::Terminal(TerminalPaneState::new(
+                                assigned_id,
+                                session,
+                            ))
+                        }
+                        Err(_) => WorkspacePaneKind::Chooser {
+                            selected_index: 1,
+                            hovered_index: None,
+                        },
+                    },
+                    SavedWorkspacePane::Chooser { selected } => WorkspacePaneKind::Chooser {
+                        selected_index: selected.min(1),
+                        hovered_index: None,
+                    },
+                };
+                panes.insert(assigned_id, kind);
+                WorkspaceSplitNode::Leaf(assigned_id)
+            }
+            SavedWorkspaceNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let clamped_ratio = if ratio.is_finite() {
+                    ratio.clamp(lumen_core::MIN_SPLIT_RATIO, lumen_core::MAX_SPLIT_RATIO)
+                } else {
+                    lumen_core::DEFAULT_SPLIT_RATIO
+                };
+                let first_node = self.restore_workspace_node(
+                    *first,
+                    saved_focused,
+                    next_id,
+                    panes,
+                    focused_id,
+                    first_code_id,
+                    skipped,
+                    restored_any,
+                    restored_terminal_pane,
+                );
+                let second_node = self.restore_workspace_node(
+                    *second,
+                    saved_focused,
+                    next_id,
+                    panes,
+                    focused_id,
+                    first_code_id,
+                    skipped,
+                    restored_any,
+                    restored_terminal_pane,
+                );
+                WorkspaceSplitNode::Split {
+                    axis,
+                    ratio: clamped_ratio,
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }
+            }
+        }
+    }
+
+    fn build_saved_workspace_node(
+        &self,
+        node: &WorkspaceSplitNode,
+        active_code_id: Option<u64>,
+    ) -> SavedWorkspaceNode {
+        match node {
+            WorkspaceSplitNode::Leaf(id) => {
+                let pane = match self.workspace_panes.get(id) {
+                    Some(WorkspacePaneKind::Code(p)) => SavedWorkspacePane::Code(
+                        self.saved_pane_for(active_code_id == Some(*id), p),
+                    ),
+                    Some(WorkspacePaneKind::Terminal(_)) => SavedWorkspacePane::Terminal,
+                    Some(WorkspacePaneKind::Chooser { selected_index, .. }) => {
+                        SavedWorkspacePane::Chooser {
+                            selected: (*selected_index).min(1),
+                        }
+                    }
+                    None => SavedWorkspacePane::Chooser { selected: 0 },
+                };
+                SavedWorkspaceNode::Leaf {
+                    id: *id as usize,
+                    pane,
+                }
+            }
+            WorkspaceSplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => SavedWorkspaceNode::Split {
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(self.build_saved_workspace_node(first, active_code_id)),
+                second: Box::new(self.build_saved_workspace_node(second, active_code_id)),
+            },
+        }
+    }
+
     fn build_session_state(&self, workspace_root: &Path) -> SessionState {
         let active_code_id = self.active_code_pane_id();
+        let saved_workspace_tree =
+            self.build_saved_workspace_node(&self.workspace_tree, active_code_id);
         let layout = match &self.workspace_tree {
             WorkspaceSplitNode::Split {
                 axis,
@@ -6489,6 +6698,10 @@ impl App {
         )
         .with_extra_roots(self.file_tree.extra_roots().to_vec())
         .with_terminal(terminal)
+        .with_workspace_tree(
+            Some(saved_workspace_tree),
+            Some(self.workspace_focused_pane_id as usize),
+        )
     }
 
     fn build_saved_terminal_session(&self) -> Option<SavedTerminalSession> {
@@ -14741,6 +14954,94 @@ command = "does.not.exist"
             app.active_doc().path().and_then(|p| p.file_name()),
             file_a.file_name()
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_preserves_recursive_split_tree_and_pane_types() {
+        let base =
+            std::env::temp_dir().join(format!("lumen_ui_recursive_session_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_a = base.join("a.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+
+        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        app.editor_view.resize(1280, 720, 1.0, 1);
+
+        // Create a 3-pane recursive split: Vertical(Code[1], Horizontal(Chooser[2], Chooser[3])).
+        app.split_pane(SplitAxis::Vertical);
+        let pane_2 = app.workspace_focused_pane_id;
+        app.workspace_panes.insert(
+            pane_2,
+            WorkspacePaneKind::Chooser {
+                selected_index: 1,
+                hovered_index: None,
+            },
+        );
+        app.split_pane(SplitAxis::Horizontal);
+        let pane_3 = app.workspace_focused_pane_id;
+        app.workspace_panes.insert(
+            pane_3,
+            WorkspacePaneKind::Chooser {
+                selected_index: 0,
+                hovered_index: None,
+            },
+        );
+        app.workspace_tree.set_ratio_at_path(&[], 0.4);
+        app.focus_target = FocusTarget::PaneChooser;
+
+        let saved = app.build_session_state(&base);
+        assert!(saved.workspace_tree.is_some());
+        assert_eq!(saved.focused_pane_id, Some(pane_3 as usize));
+
+        // Restore into a fresh app instance (simulating switching away and back).
+        let mut restored = App::new_for_test(Document::new(), base.clone());
+        restored.apply_session_state(saved);
+
+        let mut leaf_ids = Vec::new();
+        restored.workspace_tree.leaf_ids(&mut leaf_ids);
+        assert_eq!(leaf_ids.len(), 3);
+        match &restored.workspace_tree {
+            WorkspaceSplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                first,
+                second,
+            } => {
+                assert!((ratio - 0.4).abs() < 0.001);
+                assert!(matches!(first.as_ref(), WorkspaceSplitNode::Leaf(_)));
+                assert!(matches!(
+                    second.as_ref(),
+                    WorkspaceSplitNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected recursive Split tree, got {other:?}"),
+        }
+        assert!(matches!(
+            restored.workspace_panes.get(&leaf_ids[0]),
+            Some(WorkspacePaneKind::Code(_))
+        ));
+        assert!(matches!(
+            restored.workspace_panes.get(&leaf_ids[1]),
+            Some(WorkspacePaneKind::Chooser {
+                selected_index: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            restored.workspace_panes.get(&leaf_ids[2]),
+            Some(WorkspacePaneKind::Chooser {
+                selected_index: 0,
+                ..
+            })
+        ));
+        assert_eq!(restored.workspace_focused_pane_id, leaf_ids[2]);
+        assert_eq!(restored.focus_target, FocusTarget::PaneChooser);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -47,6 +47,30 @@ pub struct SavedTerminalSession {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedWorkspacePane {
+    Code(SavedPane),
+    Terminal,
+    Chooser {
+        #[serde(default)]
+        selected: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedWorkspaceNode {
+    Leaf {
+        id: usize,
+        pane: SavedWorkspacePane,
+    },
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<SavedWorkspaceNode>,
+        second: Box<SavedWorkspaceNode>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
     pub schema_version: u32,
     pub workspace_root: PathBuf,
@@ -57,6 +81,10 @@ pub struct SessionState {
     pub sidebar_width: Option<f32>,
     #[serde(default)]
     pub terminal: Option<SavedTerminalSession>,
+    #[serde(default)]
+    pub workspace_tree: Option<SavedWorkspaceNode>,
+    #[serde(default)]
+    pub focused_pane_id: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,6 +155,8 @@ impl SessionState {
             sidebar_visible,
             sidebar_width,
             terminal: None,
+            workspace_tree: None,
+            focused_pane_id: None,
         }
     }
 
@@ -137,6 +167,16 @@ impl SessionState {
 
     pub fn with_terminal(mut self, terminal: Option<SavedTerminalSession>) -> Self {
         self.terminal = terminal;
+        self
+    }
+
+    pub fn with_workspace_tree(
+        mut self,
+        workspace_tree: Option<SavedWorkspaceNode>,
+        focused_pane_id: Option<usize>,
+    ) -> Self {
+        self.workspace_tree = workspace_tree;
+        self.focused_pane_id = focused_pane_id;
         self
     }
 }
@@ -521,6 +561,57 @@ mod tests {
         save_last_workspace_to_path(&ws, &file).unwrap();
         fs::remove_dir_all(&ws).unwrap();
         assert_eq!(load_last_workspace_from_path(&file), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_tree_round_trip_and_legacy_fallback() {
+        let base = std::env::temp_dir().join(format!("lumen_ws_tree_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("session.json");
+
+        let tree = SavedWorkspaceNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.35,
+            first: Box::new(SavedWorkspaceNode::Leaf {
+                id: 1,
+                pane: SavedWorkspacePane::Code(SavedPane {
+                    tabs: vec![PathBuf::from("/tmp/a.rs")],
+                    active_tab: 0,
+                    views: Vec::new(),
+                }),
+            }),
+            second: Box::new(SavedWorkspaceNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.6,
+                first: Box::new(SavedWorkspaceNode::Leaf {
+                    id: 2,
+                    pane: SavedWorkspacePane::Terminal,
+                }),
+                second: Box::new(SavedWorkspaceNode::Leaf {
+                    id: 3,
+                    pane: SavedWorkspacePane::Chooser { selected: 1 },
+                }),
+            }),
+        };
+
+        let state = sample_state(&base).with_workspace_tree(Some(tree.clone()), Some(3));
+        save_session_to_path(&state, &path).unwrap();
+        let loaded = load_session_from_path(&path).unwrap().unwrap();
+        assert_eq!(loaded.workspace_tree, Some(tree));
+        assert_eq!(loaded.focused_pane_id, Some(3));
+
+        // Legacy session JSON without workspace_tree / focused_pane_id deserializes cleanly.
+        let mut legacy_val = serde_json::to_value(&state).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("workspace_tree");
+        obj.remove("focused_pane_id");
+        fs::write(&path, serde_json::to_string(&legacy_val).unwrap()).unwrap();
+        let legacy = load_session_from_path(&path).unwrap().unwrap();
+        assert_eq!(legacy.workspace_tree, None);
+        assert_eq!(legacy.focused_pane_id, None);
 
         let _ = fs::remove_dir_all(&base);
     }
