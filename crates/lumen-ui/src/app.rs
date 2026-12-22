@@ -11,11 +11,11 @@ use lumen_core::{
     NavigationHistory, OutlineSymbol, PaneState, PaneViewState, SavedLayout, SavedPane,
     SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SearchHit,
     SearchOptions, Selection, SessionState, SplitAxis, SyntaxHighlighter, TrustStore,
-    Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex, WorkspaceLeafLayout,
-    WorkspaceSplitNode, apply_utf16_edits_to_str, char_col_to_utf16, compute_line_diff_guarded,
-    delete_session, detect_git_branch, load_session, make_line_preview, normalize_path,
-    parse_hover_markdown, run_project_search_with_progress, save_last_workspace, save_session,
-    strip_lsp_snippet, utf16_to_char_col,
+    Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode,
+    apply_utf16_edits_to_str, char_col_to_utf16, compute_line_diff_guarded, delete_session,
+    detect_git_branch, load_session, make_line_preview, normalize_path, parse_hover_markdown,
+    run_project_search_with_progress, save_last_workspace, save_session, strip_lsp_snippet,
+    utf16_to_char_col,
 };
 use lumen_lsp::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, LspEvent, LspManager,
@@ -1647,7 +1647,8 @@ impl App {
             Ok(session) => {
                 let id = self.terminal_next_pane_id;
                 self.terminal_next_pane_id += 1;
-                self.terminal_panes.push(TerminalPaneState::new(id, session));
+                self.terminal_panes
+                    .push(TerminalPaneState::new(id, session));
                 self.terminal_split_tree = Some(TerminalSplitNode::Leaf(id));
                 self.terminal_focused_pane_id = Some(id);
                 self.terminal_pane_fullscreen = false;
@@ -2047,21 +2048,21 @@ impl App {
             return;
         };
         for kind in self.workspace_panes.values_mut() {
-            if let WorkspacePaneKind::Code(pane) = kind {
-                if let Some(view) = pane.view_states.get_mut(&buffer_id) {
-                    let len = doc.len_chars();
-                    view.cursor = view.cursor.min(len);
-                    view.selection_anchor = view.selection_anchor.map(|a| a.min(len));
-                    for sel in &mut view.selections {
-                        sel.anchor = sel.anchor.min(len);
-                        sel.head = sel.head.min(len);
-                    }
-                    if !view.selections.is_empty() {
-                        view.primary_index = view.primary_index.min(view.selections.len() - 1);
-                    }
-                    if !view.scroll_y.is_finite() || view.scroll_y < 0.0 {
-                        view.scroll_y = 0.0;
-                    }
+            if let WorkspacePaneKind::Code(pane) = kind
+                && let Some(view) = pane.view_states.get_mut(&buffer_id)
+            {
+                let len = doc.len_chars();
+                view.cursor = view.cursor.min(len);
+                view.selection_anchor = view.selection_anchor.map(|a| a.min(len));
+                for sel in &mut view.selections {
+                    sel.anchor = sel.anchor.min(len);
+                    sel.head = sel.head.min(len);
+                }
+                if !view.selections.is_empty() {
+                    view.primary_index = view.primary_index.min(view.selections.len() - 1);
+                }
+                if !view.scroll_y.is_finite() || view.scroll_y < 0.0 {
+                    view.scroll_y = 0.0;
                 }
             }
         }
@@ -2098,7 +2099,10 @@ impl App {
     }
 
     fn focused_workspace_terminal_mut(&mut self) -> Option<&mut TerminalPaneState> {
-        match self.workspace_panes.get_mut(&self.workspace_focused_pane_id) {
+        match self
+            .workspace_panes
+            .get_mut(&self.workspace_focused_pane_id)
+        {
             Some(WorkspacePaneKind::Terminal(pane)) => Some(pane),
             _ => None,
         }
@@ -2123,33 +2127,31 @@ impl App {
             first,
             second,
         } = &self.workspace_tree
-        {
-            if let (WorkspaceSplitNode::Leaf(id0), WorkspaceSplitNode::Leaf(id1)) =
+            && let (WorkspaceSplitNode::Leaf(id0), WorkspaceSplitNode::Leaf(id1)) =
                 (first.as_ref(), second.as_ref())
-            {
-                let l0 = match self.workspace_panes.get(id0) {
-                    Some(WorkspacePaneKind::Code(p)) => self
-                        .buffers
-                        .get(p.active_buffer_id())
-                        .map_or(1, Document::len_lines),
-                    _ => 1,
-                };
-                let l1 = match self.workspace_panes.get(id1) {
-                    Some(WorkspacePaneKind::Code(p)) => self
-                        .buffers
-                        .get(p.active_buffer_id())
-                        .map_or(1, Document::len_lines),
-                    _ => 1,
-                };
-                let active_idx = if self.workspace_focused_pane_id == *id1 {
-                    1
-                } else {
-                    0
-                };
-                return self
-                    .editor_view
-                    .metrics_for_panes(Some((*axis, *ratio, active_idx)), [l0, l1]);
-            }
+        {
+            let l0 = match self.workspace_panes.get(id0) {
+                Some(WorkspacePaneKind::Code(p)) => self
+                    .buffers
+                    .get(p.active_buffer_id())
+                    .map_or(1, Document::len_lines),
+                _ => 1,
+            };
+            let l1 = match self.workspace_panes.get(id1) {
+                Some(WorkspacePaneKind::Code(p)) => self
+                    .buffers
+                    .get(p.active_buffer_id())
+                    .map_or(1, Document::len_lines),
+                _ => 1,
+            };
+            let active_idx = if self.workspace_focused_pane_id == *id1 {
+                1
+            } else {
+                0
+            };
+            return self
+                .editor_view
+                .metrics_for_panes(Some((*axis, *ratio, active_idx)), [l0, l1]);
         }
         self.editor_view.metrics_for_panes(None, [lines, lines])
     }
@@ -2577,9 +2579,7 @@ impl App {
         } else if !self.restricted_workspace_keys.is_empty() {
             let count = self.restricted_workspace_keys.len();
             self.set_status_flash(
-                format!(
-                    "Config reloaded (untrusted: ignored {count} restricted workspace key(s))"
-                ),
+                format!("Config reloaded (untrusted: ignored {count} restricted workspace key(s))"),
                 Duration::from_secs(6),
             );
         } else {
@@ -2626,11 +2626,7 @@ impl App {
 
     fn dirty_buffer_labels(&self, ids: &[BufferId]) -> Vec<String> {
         ids.iter()
-            .filter_map(|id| {
-                self.buffers
-                    .get(*id)
-                    .map(|doc| doc.file_name().to_string())
-            })
+            .filter_map(|id| self.buffers.get(*id).map(|doc| doc.file_name().to_string()))
             .collect()
     }
 
@@ -2656,10 +2652,7 @@ impl App {
             return;
         };
         let active_id = self.active_buffer_id();
-        let is_dirty = self
-            .buffers
-            .get(active_id)
-            .is_some_and(Document::is_dirty);
+        let is_dirty = self.buffers.get(active_id).is_some_and(Document::is_dirty);
         let open_in_other_pane = self.workspace_panes.iter().any(|(&pid, kind)| {
             pid != active_id_pane
                 && matches!(kind, WorkspacePaneKind::Code(p) if p.tabs.contains(&active_id))
@@ -2825,11 +2818,11 @@ impl App {
             .unwrap_or_else(|| self.workspace_index.root().join("untitled.txt"));
         if let Some(sink) = self.event_sink.clone() {
             std::thread::spawn(move || {
-                let (path, unavailable) = match pick_save_file_dialog(&initial_path, "Save As", true)
-                {
-                    Ok(path) => (path, false),
-                    Err(()) => (None, true),
-                };
+                let (path, unavailable) =
+                    match pick_save_file_dialog(&initial_path, "Save As", true) {
+                        Ok(path) => (path, false),
+                        Err(()) => (None, true),
+                    };
                 sink.send(LumenEvent::PathPickerResult {
                     mode,
                     path,
@@ -3028,11 +3021,7 @@ impl App {
         self.confirm_modal = None;
         match action {
             PendingConfirmAction::CloseTab(buf_id) => {
-                let has_path = self
-                    .buffers
-                    .get(buf_id)
-                    .and_then(Document::path)
-                    .is_some();
+                let has_path = self.buffers.get(buf_id).and_then(Document::path).is_some();
                 if !has_path {
                     self.open_save_as_input(buf_id, true, false, None);
                     return;
@@ -3279,8 +3268,7 @@ impl App {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty());
-            let is_empty_untitled =
-                doc.path().is_none() && !doc.is_dirty() && doc.len_chars() == 0;
+            let is_empty_untitled = doc.path().is_none() && !doc.is_dirty() && doc.len_chars() == 0;
             let dirty_marker = if doc.is_dirty() { " *" } else { "" };
             let title = match (is_empty_untitled, ws_name) {
                 (true, Some(ws)) => format!("Lumen — {ws}"),
@@ -3405,7 +3393,8 @@ impl App {
         self.workspace_next_pane_id += 1;
 
         if !self.workspace_tree.split_leaf(target_id, axis, new_id) {
-            let existing = std::mem::replace(&mut self.workspace_tree, WorkspaceSplitNode::Leaf(new_id));
+            let existing =
+                std::mem::replace(&mut self.workspace_tree, WorkspaceSplitNode::Leaf(new_id));
             self.workspace_tree = WorkspaceSplitNode::Split {
                 axis,
                 ratio: lumen_core::DEFAULT_SPLIT_RATIO,
@@ -3815,8 +3804,7 @@ impl App {
             let Some(path) = doc.path() else {
                 continue;
             };
-            if server_kind_for_language(doc.language())
-                .or_else(|| server_kind_for_path(path))
+            if server_kind_for_language(doc.language()).or_else(|| server_kind_for_path(path))
                 != Some(kind)
             {
                 continue;
@@ -4036,8 +4024,8 @@ impl App {
         let buf_id = self.active_buffer_id();
         let doc = self.buffers.get(buf_id)?;
         let path = doc.path()?.to_path_buf();
-        let kind = server_kind_for_language(doc.language())
-            .or_else(|| server_kind_for_path(&path))?;
+        let kind =
+            server_kind_for_language(doc.language()).or_else(|| server_kind_for_path(&path))?;
         Some((
             buf_id,
             self.active_code_pane_id().unwrap_or(1) as usize,
@@ -6158,7 +6146,8 @@ impl App {
                 let restored = self.restore_saved_pane(pane, 1, &mut skipped, &mut restored_any);
                 self.workspace_tree = WorkspaceSplitNode::Leaf(1);
                 self.workspace_panes.clear();
-                self.workspace_panes.insert(1, WorkspacePaneKind::Code(restored));
+                self.workspace_panes
+                    .insert(1, WorkspacePaneKind::Code(restored));
                 self.workspace_focused_pane_id = 1;
                 self.workspace_next_pane_id = 2;
                 self.last_active_code_pane_id = Some(1);
@@ -6355,10 +6344,8 @@ impl App {
             } => {
                 if let (WorkspaceSplitNode::Leaf(id0), WorkspaceSplitNode::Leaf(id1)) =
                     (first.as_ref(), second.as_ref())
-                    && let (
-                        Some(WorkspacePaneKind::Code(p0)),
-                        Some(WorkspacePaneKind::Code(p1)),
-                    ) = (self.workspace_panes.get(id0), self.workspace_panes.get(id1))
+                    && let (Some(WorkspacePaneKind::Code(p0)), Some(WorkspacePaneKind::Code(p1))) =
+                        (self.workspace_panes.get(id0), self.workspace_panes.get(id1))
                 {
                     let active_pane = if active_code_id == Some(*id1) { 1 } else { 0 };
                     SavedLayout::Split {
@@ -6470,7 +6457,8 @@ impl App {
                 Ok(session) => {
                     let id = self.terminal_next_pane_id;
                     self.terminal_next_pane_id += 1;
-                    self.terminal_panes.push(TerminalPaneState::new(id, session));
+                    self.terminal_panes
+                        .push(TerminalPaneState::new(id, session));
                     spawned_ids.push(id);
                 }
                 Err(_) => break,
@@ -7384,31 +7372,35 @@ impl App {
                 }
                 match logical_key {
                     Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => {
-                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) =
-                            self.workspace_panes.get_mut(&self.workspace_focused_pane_id)
+                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) = self
+                            .workspace_panes
+                            .get_mut(&self.workspace_focused_pane_id)
                         {
                             *selected_index = 0;
                         }
                         return true;
                     }
                     Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
-                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) =
-                            self.workspace_panes.get_mut(&self.workspace_focused_pane_id)
+                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) = self
+                            .workspace_panes
+                            .get_mut(&self.workspace_focused_pane_id)
                         {
                             *selected_index = 1;
                         }
                         return true;
                     }
                     Key::Named(NamedKey::Tab) => {
-                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) =
-                            self.workspace_panes.get_mut(&self.workspace_focused_pane_id)
+                        if let Some(WorkspacePaneKind::Chooser { selected_index, .. }) = self
+                            .workspace_panes
+                            .get_mut(&self.workspace_focused_pane_id)
                         {
                             *selected_index = 1 - (*selected_index).min(1);
                         }
                         return true;
                     }
                     Key::Named(NamedKey::Enter | NamedKey::Space) => {
-                        let choice = match self.workspace_panes.get(&self.workspace_focused_pane_id) {
+                        let choice = match self.workspace_panes.get(&self.workspace_focused_pane_id)
+                        {
                             Some(WorkspacePaneKind::Chooser { selected_index, .. }) => {
                                 *selected_index
                             }
@@ -7455,7 +7447,11 @@ impl App {
 
             // F11 toggles fullscreen for the focused terminal pane (Tern) when multiple panes exist;
             // otherwise it toggles full screen for the application window.
-            if !ctrl && !shift && !alt && !super_key && matches!(logical_key, Key::Named(NamedKey::F11))
+            if !ctrl
+                && !shift
+                && !alt
+                && !super_key
+                && matches!(logical_key, Key::Named(NamedKey::F11))
             {
                 if !in_workspace && self.terminal_panes.len() > 1 {
                     self.terminal_pane_fullscreen = !self.terminal_pane_fullscreen;
@@ -7521,10 +7517,7 @@ impl App {
                     }
                     return true;
                 }
-                if matches!(
-                    physical_key,
-                    Some(PhysicalKey::Code(KeyCode::BracketRight))
-                ) {
+                if matches!(physical_key, Some(PhysicalKey::Code(KeyCode::BracketRight))) {
                     if in_workspace {
                         self.focus_workspace_pane_offset(1);
                     } else {
@@ -7532,10 +7525,7 @@ impl App {
                     }
                     return true;
                 }
-                if matches!(
-                    physical_key,
-                    Some(PhysicalKey::Code(KeyCode::BracketLeft))
-                ) {
+                if matches!(physical_key, Some(PhysicalKey::Code(KeyCode::BracketLeft))) {
                     if in_workspace {
                         self.focus_workspace_pane_offset(-1);
                     } else {
@@ -8890,7 +8880,9 @@ impl App {
                 }
                 return false;
             }
-            if self.terminal_visible && let Some(pane_id) = self.terminal_focused_pane_id {
+            if self.terminal_visible
+                && let Some(pane_id) = self.terminal_focused_pane_id
+            {
                 let grid = self.terminal_grid_for_pane(pane_id);
                 let [bx, by, bw, bh] = grid.body_rect_px;
                 if bw > 0.0
@@ -8933,13 +8925,14 @@ impl App {
                 };
                 self.workspace_tree.set_ratio_at_path(&path, new_ratio);
                 let (_, dividers) = self.workspace_layout_computed();
-                let divider_pos_px = dividers
-                    .iter()
-                    .find(|d| d.path == path)
-                    .map(|d| match d.axis {
-                        SplitAxis::Vertical => d.line_rect_px[0].round() as i32,
-                        SplitAxis::Horizontal => d.line_rect_px[1].round() as i32,
-                    });
+                let divider_pos_px =
+                    dividers
+                        .iter()
+                        .find(|d| d.path == path)
+                        .map(|d| match d.axis {
+                            SplitAxis::Vertical => d.line_rect_px[0].round() as i32,
+                            SplitAxis::Horizontal => d.line_rect_px[1].round() as i32,
+                        });
                 if divider_pos_px != self.last_divider_pos_px {
                     self.last_divider_pos_px = divider_pos_px;
                     self.clamp_all_pane_scrolls();
@@ -9066,10 +9059,7 @@ impl App {
         if !self.palette.is_open()
             && let Some(div) = ws_dividers.iter().find(|d| {
                 let [hx, hy, hw, hh] = d.hit_rect_px;
-                (x as f32) >= hx
-                    && (x as f32) < hx + hw
-                    && (y as f32) >= hy
-                    && (y as f32) < hy + hh
+                (x as f32) >= hx && (x as f32) < hx + hw && (y as f32) >= hy && (y as f32) < hy + hh
             })
         {
             self.split_dragging = true;
@@ -9104,9 +9094,7 @@ impl App {
                 let xf = x as f32;
                 let yf = y as f32;
                 let in_body = xf >= bx && xf < bx + bw && yf >= by && yf < by + bh;
-                if in_body
-                    && let Some(pane) = self.terminal_pane_by_id(layout.pane_id)
-                {
+                if in_body && let Some(pane) = self.terminal_pane_by_id(layout.pane_id) {
                     let snap = pane.session.snapshot_visible_rows();
                     if let Some(sb) = TerminalScrollbarLayout::compute(
                         grid.body_rect_px,
@@ -9153,7 +9141,8 @@ impl App {
                                 let (start, end) = find_word_bounds(&snap, row, col);
                                 pane.selection.set_range(start, end);
                                 self.terminal_selecting = false;
-                                let txt = TerminalSelection::extract_selected_text(&snap, (start, end));
+                                let txt =
+                                    TerminalSelection::extract_selected_text(&snap, (start, end));
                                 if txt.is_empty() { None } else { Some(txt) }
                             }
                             3 => {
@@ -9162,7 +9151,8 @@ impl App {
                                 let end = (row, snap.cols);
                                 pane.selection.set_range(start, end);
                                 self.terminal_selecting = false;
-                                let txt = TerminalSelection::extract_selected_text(&snap, (start, end));
+                                let txt =
+                                    TerminalSelection::extract_selected_text(&snap, (start, end));
                                 if txt.is_empty() { None } else { Some(txt) }
                             }
                             _ => {
@@ -9758,17 +9748,22 @@ impl App {
                         let cur_scroll = self.get_active_scroll_y();
                         let total_lines = self.active_doc().len_lines();
                         let next_scroll = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => self
-                                .editor_view
-                                .scroll_wheel_lines_for_pane(cur_scroll, y, &pane_rect, total_lines),
-                            MouseScrollDelta::PixelDelta(pos) => self
-                                .editor_view
-                                .scroll_wheel_pixels_for_pane(
+                            MouseScrollDelta::LineDelta(_, y) => {
+                                self.editor_view.scroll_wheel_lines_for_pane(
+                                    cur_scroll,
+                                    y,
+                                    &pane_rect,
+                                    total_lines,
+                                )
+                            }
+                            MouseScrollDelta::PixelDelta(pos) => {
+                                self.editor_view.scroll_wheel_pixels_for_pane(
                                     cur_scroll,
                                     pos.y,
                                     &pane_rect,
                                     total_lines,
-                                ),
+                                )
+                            }
                         };
                         self.set_active_scroll_y(next_scroll);
                         return dismissed || self.get_active_scroll_y() != cur_scroll;
@@ -9826,10 +9821,10 @@ impl App {
         if text_mutated {
             self.clamp_all_code_pane_views(active_buf);
             self.clamp_all_pane_scrolls();
-            if let Some(doc) = self.buffers.get(active_buf) {
-                if self.search_overlay.is_open() {
-                    self.search_overlay.refresh(doc);
-                }
+            if let Some(doc) = self.buffers.get(active_buf)
+                && self.search_overlay.is_open()
+            {
+                self.search_overlay.refresh(doc);
             }
             self.last_hover_target = None;
             let text = self.buffers.get(active_buf).map(Document::text);
@@ -9892,10 +9887,7 @@ impl App {
         };
         let path_str = abs.to_string_lossy().into_owned();
         self.clipboard_set_text(&path_str);
-        self.set_status_flash(
-            format!("Copied path: {path_str}"),
-            Duration::from_secs(3),
-        );
+        self.set_status_flash(format!("Copied path: {path_str}"), Duration::from_secs(3));
         self.request_redraw();
     }
 
@@ -10251,7 +10243,8 @@ impl ApplicationHandler<LumenEvent> for App {
                                         .iter()
                                         .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)))
                                         .collect::<Vec<_>>();
-                                    let primary = vs.primary_index.min(sels.len().saturating_sub(1));
+                                    let primary =
+                                        vs.primary_index.min(sels.len().saturating_sub(1));
                                     (sels, primary)
                                 } else {
                                     let len = doc.len_chars();
@@ -10350,9 +10343,9 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.terminal_cell_w_logical = Some(measured_w);
                     self.terminal_wakeup_pending.store(false, Ordering::Release);
 
-                    let header_h_px =
-                        (lumen_ui::editor_view::TERMINAL_HEADER_HEIGHT_LOGICAL * metrics.scale_factor)
-                            .round();
+                    let header_h_px = (lumen_ui::editor_view::TERMINAL_HEADER_HEIGHT_LOGICAL
+                        * metrics.scale_factor)
+                        .round();
                     for (pane_num, pane_id, rect_px) in ws_term_leaves {
                         if let Some(WorkspacePaneKind::Terminal(pane)) =
                             self.workspace_panes.get(&pane_id)
@@ -10382,9 +10375,9 @@ impl ApplicationHandler<LumenEvent> for App {
                             let exit_code = pane.exit_code.or_else(|| pane.session.exit_code());
                             let focused = focus_target == FocusTarget::WorkspaceTerminal
                                 && self.workspace_focused_pane_id == pane_id;
-                            let scrollbar_dragging = self.terminal_scrollbar_drag.is_some_and(|d| {
-                                d.is_workspace && d.pane_id == pane_id
-                            });
+                            let scrollbar_dragging = self
+                                .terminal_scrollbar_drag
+                                .is_some_and(|d| d.is_workspace && d.pane_id == pane_id);
                             let scrollbar_hovered = self.cursor_pos_px.is_some_and(|(cx, cy)| {
                                 TerminalScrollbarLayout::compute(
                                     grid.body_rect_px,
@@ -11198,9 +11191,9 @@ fn pick_folder_dialog(start_dir: &Path) -> Result<Option<PathBuf>, ()> {
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(windows)]
@@ -11227,9 +11220,9 @@ fn pick_folder_dialog(start_dir: &Path) -> Result<Option<PathBuf>, ()> {
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -11279,9 +11272,9 @@ fn pick_open_file_dialog(start_path: &Path, title: &str) -> Result<Option<PathBu
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(windows)]
@@ -11313,9 +11306,9 @@ fn pick_open_file_dialog(start_path: &Path, title: &str) -> Result<Option<PathBu
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -11368,9 +11361,9 @@ fn pick_save_file_dialog(
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(windows)]
@@ -11410,9 +11403,9 @@ fn pick_save_file_dialog(
                         return Ok(Some(PathBuf::from(s)));
                     }
                 }
-                return Ok(None);
+                Ok(None)
             }
-            Err(_) => return Err(()),
+            Err(_) => Err(()),
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -12655,7 +12648,12 @@ mod tests {
         assert_eq!(app.test_active_pane_index(), 1);
         assert_eq!(app.focus_target, FocusTarget::PaneChooser);
         // Press '1' to select Code (opens empty untitled file), then open file_a to test shared edits.
-        assert!(send_key(&mut app, ModifiersState::empty(), key_char("1"), Some("1")));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::empty(),
+            key_char("1"),
+            Some("1")
+        ));
         assert_eq!(app.focus_target, FocusTarget::Editor);
         assert!(app.open_document_path(&file_a, true));
         assert_eq!(app.buffers.len(), 1);
@@ -14158,7 +14156,12 @@ command = "does.not.exist"
 
         // 2. Press '1' -> opens empty untitled file in pane_b_id; opening file_b replaces it.
         app.modifiers = ModifiersState::empty();
-        assert!(send_key(&mut app, ModifiersState::empty(), key_char("1"), Some("1")));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::empty(),
+            key_char("1"),
+            Some("1")
+        ));
         assert_eq!(app.focus_target, FocusTarget::Editor);
         assert!(matches!(
             app.workspace_panes.get(&pane_b_id),
@@ -14199,7 +14202,12 @@ command = "does.not.exist"
 
         // Press '2' -> spawns a Terminal leaf in pane_c_id.
         app.modifiers = ModifiersState::empty();
-        assert!(send_key(&mut app, ModifiersState::empty(), key_char("2"), Some("2")));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::empty(),
+            key_char("2"),
+            Some("2")
+        ));
         assert_eq!(app.focus_target, FocusTarget::WorkspaceTerminal);
         assert!(matches!(
             app.workspace_panes.get(&pane_c_id),
@@ -14226,16 +14234,36 @@ command = "does.not.exist"
         let mut order = Vec::new();
         app.workspace_tree.leaf_ids(&mut order);
         assert_eq!(order.len(), 4);
-        assert!(send_key(&mut app, ModifiersState::CONTROL, key_char("1"), None));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::CONTROL,
+            key_char("1"),
+            None
+        ));
         assert_eq!(app.workspace_focused_pane_id, order[0]);
         assert_eq!(app.focus_target, FocusTarget::Editor);
-        assert!(send_key(&mut app, ModifiersState::CONTROL, key_char("4"), None));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::CONTROL,
+            key_char("4"),
+            None
+        ));
         assert_eq!(app.workspace_focused_pane_id, order[3]);
         assert_eq!(app.focus_target, FocusTarget::PaneChooser);
-        assert!(send_key(&mut app, ModifiersState::CONTROL, key_char("3"), None));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::CONTROL,
+            key_char("3"),
+            None
+        ));
         assert_eq!(app.workspace_focused_pane_id, order[2]);
         assert_eq!(app.focus_target, FocusTarget::WorkspaceTerminal);
-        assert!(send_key(&mut app, ModifiersState::CONTROL, key_char("4"), None));
+        assert!(send_key(
+            &mut app,
+            ModifiersState::CONTROL,
+            key_char("4"),
+            None
+        ));
         assert_eq!(app.workspace_focused_pane_id, order[3]);
         assert_eq!(app.focus_target, FocusTarget::PaneChooser);
 
@@ -14360,10 +14388,8 @@ command = "does.not.exist"
 
     #[test]
     fn ctrl_l_copies_focused_file_path() {
-        let base = std::env::temp_dir().join(format!(
-            "lumen_copy_path_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lumen_copy_path_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let file_a = base.join("alpha.txt");
@@ -14373,13 +14399,8 @@ command = "does.not.exist"
 
         let doc = Document::open_file(&file_a).unwrap();
         let mut app = App::new_for_test(doc, base.clone());
-        let ctrl_l = lumen_core::KeyChord::new(
-            true,
-            false,
-            false,
-            false,
-            lumen_core::KeyToken::Char('l'),
-        );
+        let ctrl_l =
+            lumen_core::KeyChord::new(true, false, false, false, lumen_core::KeyToken::Char('l'));
 
         // Keymap scopes Ctrl+L to Editor and Sidebar, leaving Terminal free.
         assert_eq!(
@@ -14452,10 +14473,8 @@ command = "does.not.exist"
 
     #[test]
     fn open_document_replaces_empty_untitled_in_split_and_keeps_non_empty() {
-        let base = std::env::temp_dir().join(format!(
-            "lumen_app_replace_untitled_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lumen_app_replace_untitled_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 

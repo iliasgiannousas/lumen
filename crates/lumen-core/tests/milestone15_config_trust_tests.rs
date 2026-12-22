@@ -69,10 +69,7 @@ tab_size = 2
     assert_eq!(result.config.ui.sidebar_width, 300.0);
     assert_eq!(result.config.theme.preset, "nord-minimal");
     assert!(result.config.lsp.auto_start);
-    assert_eq!(
-        result.config.lsp.rust_analyzer_path,
-        "/usr/local/bin/ra"
-    );
+    assert_eq!(result.config.lsp.rust_analyzer_path, "/usr/local/bin/ra");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -322,10 +319,7 @@ fn document_save_atomic_preserves_existing_file_on_error() {
     let bad_path = dir.join("no_such_dir").join("note.txt");
     assert!(doc.save_file_as(&bad_path).is_err());
     assert!(doc.is_dirty());
-    assert_eq!(
-        fs::read_to_string(&file_path).unwrap(),
-        "original content"
-    );
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), "original content");
 
     // Normal atomic save succeeds and clears dirty flag.
     doc.save_file().unwrap();

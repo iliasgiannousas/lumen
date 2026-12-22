@@ -80,7 +80,12 @@ impl ChooserLayout {
         let title_rect_px = [inner_x, card_y + pad_y, inner_w, title_h];
         let options_top = title_rect_px[1] + title_h + gap;
         let hint_y = (card_y + card_h - pad_y - hint_h).max(options_top);
-        let hint_rect_px = [inner_x, hint_y, inner_w, (card_y + card_h - pad_y - hint_y).max(0.0)];
+        let hint_rect_px = [
+            inner_x,
+            hint_y,
+            inner_w,
+            (card_y + card_h - pad_y - hint_y).max(0.0),
+        ];
 
         let avail_opt_h = (hint_y - options_top - gap * 2.0).max(0.0);
         let opt_h = (avail_opt_h * 0.5).max(0.0);

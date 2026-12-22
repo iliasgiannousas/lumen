@@ -10,7 +10,8 @@ use lumen_ui::{
 fn temp_dir(prefix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("lumen_ui_m15_{prefix}_{}_{id}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("lumen_ui_m15_{prefix}_{}_{id}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -79,18 +80,27 @@ fn path_input_validates_save_as_and_open_folder() {
 
     save_as.clear();
     save_as.insert_text(&dir.to_string_lossy());
-    assert_eq!(save_as.error.as_deref(), Some("Path is an existing directory"));
+    assert_eq!(
+        save_as.error.as_deref(),
+        Some("Path is an existing directory")
+    );
 
     save_as.clear();
     save_as.insert_text("missing_dir/file.rs");
-    assert_eq!(save_as.error.as_deref(), Some("Parent directory does not exist"));
+    assert_eq!(
+        save_as.error.as_deref(),
+        Some("Parent directory does not exist")
+    );
 
     let mut open_folder = PathInputState::new(
         PathInputMode::OpenFolder,
         existing_file.to_string_lossy().into_owned(),
         dir.clone(),
     );
-    assert_eq!(open_folder.error.as_deref(), Some("Path is not a directory"));
+    assert_eq!(
+        open_folder.error.as_deref(),
+        Some("Path is not a directory")
+    );
 
     open_folder.clear();
     open_folder.insert_text(&dir.to_string_lossy());

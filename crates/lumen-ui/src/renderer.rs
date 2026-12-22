@@ -117,8 +117,10 @@ impl PaneRenderBuffers {
         let mut gutter_buffer = Buffer::new(font_system, text_metrics);
         let mut editor_buffer = Buffer::new(font_system, text_metrics);
         let mut virtual_text_buffer = Buffer::new(font_system, text_metrics);
-        let mut split_badge_buffer =
-            Buffer::new(font_system, Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL));
+        let mut split_badge_buffer = Buffer::new(
+            font_system,
+            Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
+        );
         gutter_buffer.set_wrap(Wrap::None);
         editor_buffer.set_wrap(Wrap::None);
         virtual_text_buffer.set_wrap(Wrap::None);
@@ -389,26 +391,14 @@ impl GpuRenderer {
             &mut font_system,
             Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
         );
-        let mut confirm_list_buffer = Buffer::new(
-            &mut font_system,
-            Metrics::new(14.0, 22.0),
-        );
-        let mut confirm_hints_buffer = Buffer::new(
-            &mut font_system,
-            Metrics::new(13.0, 20.0),
-        );
-        let mut path_label_buffer = Buffer::new(
-            &mut font_system,
-            Metrics::new(13.0, 18.0),
-        );
+        let mut confirm_list_buffer = Buffer::new(&mut font_system, Metrics::new(14.0, 22.0));
+        let mut confirm_hints_buffer = Buffer::new(&mut font_system, Metrics::new(13.0, 20.0));
+        let mut path_label_buffer = Buffer::new(&mut font_system, Metrics::new(13.0, 18.0));
         let mut path_input_buffer = Buffer::new(
             &mut font_system,
             Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL),
         );
-        let mut path_footer_buffer = Buffer::new(
-            &mut font_system,
-            Metrics::new(13.0, 18.0),
-        );
+        let mut path_footer_buffer = Buffer::new(&mut font_system, Metrics::new(13.0, 18.0));
         drag_label_buffer.set_wrap(Wrap::None);
         confirm_title_buffer.set_wrap(Wrap::None);
         confirm_list_buffer.set_wrap(Wrap::None);
@@ -791,8 +781,10 @@ impl GpuRenderer {
         let pane_count = panes.len().min(pane_rects.len());
         let editor_metrics = Metrics::new(font_size_logical, line_height_logical);
         while self.pane_buffers.len() < pane_count {
-            self.pane_buffers
-                .push(PaneRenderBuffers::new(&mut self.font_system, editor_metrics));
+            self.pane_buffers.push(PaneRenderBuffers::new(
+                &mut self.font_system,
+                editor_metrics,
+            ));
         }
         if (font_size_logical - self.current_editor_font_size).abs() > f32::EPSILON
             || (line_height_logical - self.current_editor_line_height).abs() > f32::EPSILON
@@ -1729,8 +1721,10 @@ impl GpuRenderer {
         let mut active_choosers: Vec<ChooserLayout> = Vec::with_capacity(choosers.len());
         if !choosers.is_empty() {
             while self.chooser_buffers.len() < choosers.len() {
-                self.chooser_buffers
-                    .push(ChooserRenderBuffers::new(&mut self.font_system, chrome_metrics));
+                self.chooser_buffers.push(ChooserRenderBuffers::new(
+                    &mut self.font_system,
+                    chrome_metrics,
+                ));
             }
             let bg_color = resolved_theme.canvas_bg.to_gpu_rgba(self.surface_is_srgb);
             let card_bg_color = resolved_theme.surface.to_gpu_rgba(self.surface_is_srgb);
@@ -1821,7 +1815,8 @@ impl GpuRenderer {
                     cb.title_buffer
                         .set_text("New Split", &title_attrs, Shaping::Advanced, None);
                 }
-                cb.title_buffer.shape_until_scroll(&mut self.font_system, false);
+                cb.title_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
 
                 let opt0_w = ((cl.options[0][2] / scale) - 16.0).max(1.0);
                 cb.opt0_buffer
@@ -1836,7 +1831,8 @@ impl GpuRenderer {
                     Shaping::Advanced,
                     None,
                 );
-                cb.opt0_buffer.shape_until_scroll(&mut self.font_system, false);
+                cb.opt0_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
 
                 let opt1_w = ((cl.options[1][2] / scale) - 16.0).max(1.0);
                 cb.opt1_buffer
@@ -1851,7 +1847,8 @@ impl GpuRenderer {
                     Shaping::Advanced,
                     None,
                 );
-                cb.opt1_buffer.shape_until_scroll(&mut self.font_system, false);
+                cb.opt1_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
 
                 let hint_w = (cl.hint_rect_px[2] / scale).max(1.0);
                 cb.hint_buffer
@@ -1862,7 +1859,8 @@ impl GpuRenderer {
                     Shaping::Advanced,
                     None,
                 );
-                cb.hint_buffer.shape_until_scroll(&mut self.font_system, false);
+                cb.hint_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
 
                 active_choosers.push(cl);
             }
@@ -1888,7 +1886,8 @@ impl GpuRenderer {
                 } else {
                     border_color
                 };
-                if metrics.terminal_border_rect_px[2] > 0.0 && metrics.terminal_border_rect_px[3] > 0.0
+                if metrics.terminal_border_rect_px[2] > 0.0
+                    && metrics.terminal_border_rect_px[3] > 0.0
                 {
                     quads.push(QuadInstance::new(
                         metrics.terminal_border_rect_px,
@@ -1906,8 +1905,7 @@ impl GpuRenderer {
                     row_buffers: Vec::new(),
                 });
             }
-            self.terminal_pane_buffers
-                .truncate(terminals.len().max(1));
+            self.terminal_pane_buffers.truncate(terminals.len().max(1));
 
             for (pane_idx, term) in terminals.iter().enumerate() {
                 if term.pane_rect_px[2] > 0.0 && term.pane_rect_px[3] > 0.0 {
@@ -2291,7 +2289,9 @@ impl GpuRenderer {
             .map_or(0, |sb| sb.rows.len())
             .max(project_search_layout.as_ref().map_or(0, |ps| ps.rows.len()));
         let mut text_areas = Vec::with_capacity(
-            12 + pane_count * 3 + total_tab_items + sidebar_row_count
+            12 + pane_count * 3
+                + total_tab_items
+                + sidebar_row_count
                 + active_terminal_panes.iter().map(|(_, r)| *r).sum::<usize>()
                 + 1,
         );
@@ -4184,8 +4184,12 @@ impl GpuRenderer {
                 let max_logical_w = (layout.label_max_w_px / scale).max(60.0);
                 self.drag_label_buffer
                     .set_size(Some(max_logical_w), Some(LINE_HEIGHT_LOGICAL));
-                self.drag_label_buffer
-                    .set_text(&label, &label_attrs, Shaping::Advanced, Some(Align::Center));
+                self.drag_label_buffer.set_text(
+                    &label,
+                    &label_attrs,
+                    Shaping::Advanced,
+                    Some(Align::Center),
+                );
                 self.drag_label_buffer
                     .shape_until_scroll(&mut self.font_system, false);
                 modal_areas.push(TextArea {

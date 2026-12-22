@@ -94,8 +94,14 @@ impl ConfirmModalLayout {
         let border_w = 1.0_f32.max(sf.round());
 
         let rows = item_lines.max(1) as f32;
-        let panel_h =
-            accent_h + pad_top + title_h + list_gap + rows * row_h + hints_gap + hints_h + pad_bottom;
+        let panel_h = accent_h
+            + pad_top
+            + title_h
+            + list_gap
+            + rows * row_h
+            + hints_gap
+            + hints_h
+            + pad_bottom;
 
         let x = ((viewport_w_px - panel_w) * 0.5).max(0.0).round();
         let y = ((viewport_h_px - panel_h) * 0.38).max(16.0 * sf).round();

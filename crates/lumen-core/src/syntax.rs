@@ -67,10 +67,7 @@ impl Language {
             Self::Tsx
         } else if ext.eq_ignore_ascii_case("go") {
             Self::Go
-        } else if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "sh" | "bash" | "zsh"
-        ) {
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "sh" | "bash" | "zsh") {
             Self::Bash
         } else if matches!(ext.to_ascii_lowercase().as_str(), "c" | "h") {
             Self::C
@@ -83,10 +80,7 @@ impl Language {
             Self::Java
         } else if ext.eq_ignore_ascii_case("cs") {
             Self::CSharp
-        } else if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "rb" | "rake" | "gemspec"
-        ) {
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "rb" | "rake" | "gemspec") {
             Self::Ruby
         } else if matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm") {
             Self::Html
@@ -145,13 +139,14 @@ impl Language {
         }
 
         let start = after_shebang.trim_start();
-        if start.starts_with("<?php")
-            || start.starts_with("<?PHP")
-            || start.starts_with("<?=")
-        {
+        if start.starts_with("<?php") || start.starts_with("<?PHP") || start.starts_with("<?=") {
             return Self::Php;
         }
-        let lower_prefix: String = start.chars().take(16).collect::<String>().to_ascii_lowercase();
+        let lower_prefix: String = start
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
         if lower_prefix.starts_with("<!doctype html") || lower_prefix.starts_with("<html") {
             return Self::Html;
         }
@@ -884,10 +879,7 @@ mod tests {
             Language::Python
         );
         assert_eq!(
-            Language::from_path_and_content(
-                Some(Path::new("run")),
-                "#!/bin/bash\necho hi\n"
-            ),
+            Language::from_path_and_content(Some(Path::new("run")), "#!/bin/bash\necho hi\n"),
             Language::Bash
         );
         assert_eq!(

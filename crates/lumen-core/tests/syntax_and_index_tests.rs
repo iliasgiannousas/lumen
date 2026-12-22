@@ -126,7 +126,7 @@ fn language_from_path_and_display_name_table() {
         (Some("Cargo.toml"), Language::Toml, "TOML"),
         (Some("CONFIG.TOML"), Language::Toml, "TOML"),
         (Some("notes.txt"), Language::PlainText, "Plain Text"),
-        (Some("README.md"), Language::PlainText, "Plain Text"),
+        (Some("README.md"), Language::Markdown, "Markdown"),
         (Some("Makefile"), Language::PlainText, "Plain Text"),
         (Some(".gitignore"), Language::PlainText, "Plain Text"),
         (None, Language::PlainText, "Plain Text"),
@@ -711,17 +711,61 @@ fn workspace_index_gitignore_default_exclusions_and_fuzzy_ranking() {
 #[test]
 fn all_popular_languages_detect_and_highlight() {
     let cases = [
-        ("main.go", Language::Go, "package main\nfunc main() { println(\"hi\") }\n"),
-        ("build.sh", Language::Bash, "#!/usr/bin/env bash\nset -euo pipefail\necho \"ok\"\n"),
-        ("main.c", Language::C, "#include <stdio.h>\nint main(void) { return 0; }\n"),
-        ("main.cpp", Language::Cpp, "#include <vector>\nint main() { return 0; }\n"),
-        ("Main.java", Language::Java, "class Main { public static void main(String[] args) {} }\n"),
-        ("Program.cs", Language::CSharp, "class Program { static void Main() {} }\n"),
-        ("app.rb", Language::Ruby, "def greet(name)\n  puts \"hi #{name}\"\nend\n"),
-        ("index.html", Language::Html, "<!DOCTYPE html><html><body>hi</body></html>\n"),
-        ("style.css", Language::Css, "body { color: #fff; margin: 0; }\n"),
-        ("config.yaml", Language::Yaml, "name: lumen\nenabled: true\n"),
-        ("README.md", Language::Markdown, "# Title\n\nSome **bold** text.\n"),
+        (
+            "main.go",
+            Language::Go,
+            "package main\nfunc main() { println(\"hi\") }\n",
+        ),
+        (
+            "build.sh",
+            Language::Bash,
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"ok\"\n",
+        ),
+        (
+            "main.c",
+            Language::C,
+            "#include <stdio.h>\nint main(void) { return 0; }\n",
+        ),
+        (
+            "main.cpp",
+            Language::Cpp,
+            "#include <vector>\nint main() { return 0; }\n",
+        ),
+        (
+            "Main.java",
+            Language::Java,
+            "class Main { public static void main(String[] args) {} }\n",
+        ),
+        (
+            "Program.cs",
+            Language::CSharp,
+            "class Program { static void Main() {} }\n",
+        ),
+        (
+            "app.rb",
+            Language::Ruby,
+            "def greet(name)\n  puts \"hi #{name}\"\nend\n",
+        ),
+        (
+            "index.html",
+            Language::Html,
+            "<!DOCTYPE html><html><body>hi</body></html>\n",
+        ),
+        (
+            "style.css",
+            Language::Css,
+            "body { color: #fff; margin: 0; }\n",
+        ),
+        (
+            "config.yaml",
+            Language::Yaml,
+            "name: lumen\nenabled: true\n",
+        ),
+        (
+            "README.md",
+            Language::Markdown,
+            "# Title\n\nSome **bold** text.\n",
+        ),
     ];
 
     let mut hl = SyntaxHighlighter::new();
@@ -735,7 +779,10 @@ fn all_popular_languages_detect_and_highlight() {
         let spans = hl.highlight_line_spans(&doc, 0..doc.len_lines());
         assert_line_spans_match_document(&doc, 0..doc.len_lines(), &spans);
         assert!(
-            spans.iter().flatten().any(|(_, k)| *k != HighlightKind::Variable),
+            spans
+                .iter()
+                .flatten()
+                .any(|(_, k)| *k != HighlightKind::Variable),
             "expected at least one semantic highlight token for {filename}"
         );
     }

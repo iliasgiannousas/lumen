@@ -612,8 +612,8 @@ impl LspManager {
     }
 
     pub fn route_did_open(&mut self, path: &Path, language_id: &str, text: &str) {
-        let Some(kind) = server_kind_for_path(path)
-            .or_else(|| server_kind_for_language_id(language_id))
+        let Some(kind) =
+            server_kind_for_path(path).or_else(|| server_kind_for_language_id(language_id))
         else {
             return;
         };

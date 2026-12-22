@@ -534,7 +534,11 @@ fn file_tree_multi_root_add_and_reveal() {
     assert_eq!(tree.extra_roots().len(), 1);
     assert_eq!(tree.rows()[0].name, "app_one");
     assert_eq!(tree.rows()[0].depth, 0);
-    assert!(tree.rows().iter().any(|r| r.name == "app_two" && r.depth == 0));
+    assert!(
+        tree.rows()
+            .iter()
+            .any(|r| r.name == "app_two" && r.depth == 0)
+    );
 
     let target = r2.join("nested/b.txt");
     assert!(tree.reveal_path(&target));

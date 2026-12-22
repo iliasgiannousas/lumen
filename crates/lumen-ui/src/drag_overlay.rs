@@ -72,19 +72,9 @@ impl DragOverlayLayout {
         Self {
             veil_rect_px: [0.0, 0.0, viewport_w_px, viewport_h_px],
             border_top_px: [inner_x, inner_y, inner_w, thickness],
-            border_bottom_px: [
-                inner_x,
-                inner_y + inner_h - thickness,
-                inner_w,
-                thickness,
-            ],
+            border_bottom_px: [inner_x, inner_y + inner_h - thickness, inner_w, thickness],
             border_left_px: [inner_x, inner_y, thickness, inner_h],
-            border_right_px: [
-                inner_x + inner_w - thickness,
-                inner_y,
-                thickness,
-                inner_h,
-            ],
+            border_right_px: [inner_x + inner_w - thickness, inner_y, thickness, inner_h],
             pill_border_px: [
                 pill_x - pill_border,
                 pill_y - pill_border,

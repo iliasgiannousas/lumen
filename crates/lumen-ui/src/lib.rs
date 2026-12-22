@@ -28,10 +28,10 @@ pub use confirm_modal::{
 pub use drag_overlay::{DragOverlayLayout, DragOverlayState};
 pub use editor_view::{
     ChooserLayout, EditorView, FocusTarget, LayoutMetrics, PaneRect, SelectionLineSegment,
-    SplitDividerMetrics, compute_highlight_rect_px, compute_highlight_rect_px_in_pane, compute_selection_line_segments,
-    compute_selection_line_segments_for_range, compute_underline_rect_px,
-    compute_underline_rect_px_in_pane, format_diff_summary, format_status_bar_with_git_diff,
-    virtual_text_fits_pane, virtual_text_fits_viewport,
+    SplitDividerMetrics, compute_highlight_rect_px, compute_highlight_rect_px_in_pane,
+    compute_selection_line_segments, compute_selection_line_segments_for_range,
+    compute_underline_rect_px, compute_underline_rect_px_in_pane, format_diff_summary,
+    format_status_bar_with_git_diff, virtual_text_fits_pane, virtual_text_fits_viewport,
 };
 pub use hover_tooltip::{
     HoverDiagnosticHeader, HoverDisplayLine, HoverInlineStyle, HoverLineSpan, HoverTooltipLayout,

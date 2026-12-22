@@ -1087,7 +1087,10 @@ mod tests {
         )
         .err()
         .expect("GUI terminal emulator should be rejected");
-        assert!(err.contains("GUI terminal emulator"), "unexpected err: {err}");
+        assert!(
+            err.contains("GUI terminal emulator"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]

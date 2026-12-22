@@ -378,7 +378,8 @@ mod tests {
         assert_eq!(tabs_rect[0], badge.rect_px[0] + badge.rect_px[2]);
         assert_eq!(tabs_rect[2], bar[2] - badge.rect_px[2]);
 
-        let (narrow_badge, narrow_rect) = split_badge_partition([0.0, 0.0, 12.0, 28.0], Some(1), 1.0);
+        let (narrow_badge, narrow_rect) =
+            split_badge_partition([0.0, 0.0, 12.0, 28.0], Some(1), 1.0);
         assert!(narrow_badge.is_none());
         assert_eq!(narrow_rect, [0.0, 0.0, 12.0, 28.0]);
     }

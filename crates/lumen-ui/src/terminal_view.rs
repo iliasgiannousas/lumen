@@ -568,7 +568,10 @@ pub fn find_word_bounds(snapshot: &TermSnapshot, row: u16, col: u16) -> ((u16, u
     {
         end += 1;
     }
-    ((row, start), (row, end.saturating_add(1).min(snapshot.cols)))
+    (
+        (row, start),
+        (row, end.saturating_add(1).min(snapshot.cols)),
+    )
 }
 
 /// Walks the terminal grid from `pos` in `dir` (+1 right, -1 left) to the next
@@ -707,8 +710,12 @@ mod tests {
 
     #[test]
     fn scrollbar_hidden_without_scrollback() {
-        assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 0, 0, 10, 1.0).is_none());
-        assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 50, 0, 0, 1.0).is_none());
+        assert!(
+            TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 0, 0, 10, 1.0).is_none()
+        );
+        assert!(
+            TerminalScrollbarLayout::compute([0.0, 0.0, 400.0, 200.0], 50, 0, 0, 1.0).is_none()
+        );
         assert!(TerminalScrollbarLayout::compute([0.0, 0.0, 6.0, 200.0], 50, 0, 10, 1.0).is_none());
     }
 
@@ -740,9 +747,18 @@ mod tests {
         assert!(!bottom.hit_test_thumb(405.0, top.thumb_rect_px[1] + 2.0));
 
         // Round-trip thumb drag / click mapping.
-        assert_eq!(top.scrollback_offset_for_thumb_top(top.thumb_rect_px[1]), 100);
-        assert_eq!(bottom.scrollback_offset_for_thumb_top(bottom.thumb_rect_px[1]), 0);
-        assert_eq!(mid.scrollback_offset_for_thumb_top(mid.thumb_rect_px[1]), 50);
+        assert_eq!(
+            top.scrollback_offset_for_thumb_top(top.thumb_rect_px[1]),
+            100
+        );
+        assert_eq!(
+            bottom.scrollback_offset_for_thumb_top(bottom.thumb_rect_px[1]),
+            0
+        );
+        assert_eq!(
+            mid.scrollback_offset_for_thumb_top(mid.thumb_rect_px[1]),
+            50
+        );
         assert_eq!(mid.scrollback_offset_for_click(top.track_rect_px[1]), 100);
         assert_eq!(mid.scrollback_offset_for_click(track_bottom), 0);
     }
