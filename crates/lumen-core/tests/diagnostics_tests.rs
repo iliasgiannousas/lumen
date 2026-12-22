@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use lumen_core::{
-    DiagnosticItem, DiagnosticSeverity, DiagnosticStore, Document, normalize_path,
-};
+use lumen_core::{DiagnosticItem, DiagnosticSeverity, DiagnosticStore, Document, normalize_path};
 
 fn item(
     line: usize,
@@ -50,7 +48,13 @@ fn diagnostic_store_sorting_line_queries_and_counts() {
             item(2, 3, 10, DiagnosticSeverity::Error, "err col 3..10"),
             item(2, 3, 6, DiagnosticSeverity::Error, "err col 3..6"),
             item(2, 0, 2, DiagnosticSeverity::Info, "info col 0"),
-            item(0, 0, usize::MAX, DiagnosticSeverity::Warning, "multiline warn"),
+            item(
+                0,
+                0,
+                usize::MAX,
+                DiagnosticSeverity::Warning,
+                "multiline warn",
+            ),
         ],
     );
 

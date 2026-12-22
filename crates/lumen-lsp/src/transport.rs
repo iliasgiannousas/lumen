@@ -92,13 +92,13 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
                     format!("Content-Length {parsed} out of allowed bounds"),
                 ));
             }
-            if let Some(prev) = content_length {
-                if prev != parsed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "conflicting Content-Length headers",
-                    ));
-                }
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting Content-Length headers",
+                ));
             }
             content_length = Some(parsed);
         }

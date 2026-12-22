@@ -81,11 +81,14 @@ rust_analyzer_path = "   "
     assert_eq!(cfg.ui.sidebar_width, 480.0); // clamped 160..=480
     assert!(cfg.ui.show_status_bar);
 
-    assert_eq!(cfg.theme.accent, "#112233");
+    assert_eq!(cfg.theme.accent.as_deref(), Some("#112233"));
     assert_eq!(cfg.theme.canvas_bg, ThemeConfig::default().canvas_bg);
 
     assert!(!cfg.lsp.auto_start);
-    assert_eq!(cfg.lsp.rust_analyzer_path, LspConfig::default().rust_analyzer_path);
+    assert_eq!(
+        cfg.lsp.rust_analyzer_path,
+        LspConfig::default().rust_analyzer_path
+    );
 
     let mut invalid_floats = LumenConfig::default();
     invalid_floats.editor.font_size = f32::NAN;
@@ -162,7 +165,7 @@ fn config_atomic_save_roundtrip_and_relative_path_guard() {
             show_status_bar: false,
         },
         theme: ThemeConfig {
-            accent: "#AABBCC".to_string(),
+            accent: Some("#AABBCC".to_string()),
             ..ThemeConfig::default()
         },
         lsp: LspConfig {
@@ -247,10 +250,7 @@ fn config_os_path_resolution() {
         Some(PathBuf::from("/home/alice/.config/lumen/config.toml"))
     );
 
-    assert_eq!(
-        resolve_config_path_with_env(false, None, None, None),
-        None
-    );
+    assert_eq!(resolve_config_path_with_env(false, None, None, None), None);
 
     assert_eq!(
         resolve_config_path_with_env(
@@ -267,7 +267,12 @@ fn config_os_path_resolution() {
     );
 
     assert_eq!(
-        resolve_config_path_with_env(true, None, Some(OsStr::new("/home/alice")), Some(OsStr::new(""))),
+        resolve_config_path_with_env(
+            true,
+            None,
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new(""))
+        ),
         None
     );
 }
@@ -323,7 +328,12 @@ fn file_tree_is_lazy_and_sorts_dirs_before_files_case_insensitively() {
             ("Zebra.txt", 0, false, false),
         ]
     );
-    assert!(!tree.rows().iter().any(|r| r.name == "hidden_until_expanded.rs"));
+    assert!(
+        !tree
+            .rows()
+            .iter()
+            .any(|r| r.name == "hidden_until_expanded.rs")
+    );
 }
 
 #[test]
@@ -387,7 +397,11 @@ fn file_tree_navigation_collapse_refresh_scroll_and_reveal() {
 
     // Expand `a`, select `root.txt`, refresh after creating `new_file.txt`
     assert!(tree.expand(0));
-    let root_txt_idx = tree.rows().iter().position(|r| r.name == "root.txt").unwrap();
+    let root_txt_idx = tree
+        .rows()
+        .iter()
+        .position(|r| r.name == "root.txt")
+        .unwrap();
     tree.select(root_txt_idx);
     fs::write(root.join("new_file.txt"), "").unwrap();
     tree.refresh();
@@ -468,20 +482,21 @@ fn file_tree_reveal_works_across_symlink_and_unexpanded_unreadable_dir() {
 #[test]
 fn commands_catalog_and_fuzzy_matcher() {
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 52);
+    assert_eq!(cmds.len(), 73);
 
     let mut ids = std::collections::HashSet::new();
     for entry in cmds {
         assert!(ids.insert(entry.id), "duplicate command id: {:?}", entry.id);
         assert!(!entry.label.is_empty());
+        assert_eq!(CommandId::from_id_str(entry.id.as_str()), Some(entry.id));
     }
 
     let mut matcher = CommandMatcher::new();
     let all = matcher.search("   ");
-    assert_eq!(all.len(), 52);
+    assert_eq!(all.len(), 73);
     assert!(all.iter().all(|m| m.score == 0));
     assert_eq!(all[0].entry.id, CommandId::FileSave);
-    assert_eq!(all[51].entry.id, CommandId::AppQuit);
+    assert_eq!(all[72].entry.id, CommandId::AppQuit);
 
     let save_matches = matcher.search("save");
     assert!(!save_matches.is_empty());
@@ -495,4 +510,35 @@ fn commands_catalog_and_fuzzy_matcher() {
 
     let none_matches = matcher.search("zzzz_nonexistent_command");
     assert!(none_matches.is_empty());
+}
+
+#[test]
+fn file_tree_multi_root_add_and_reveal() {
+    let base = std::env::temp_dir().join(format!("lumen_multi_root_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let r1 = base.join("app_one");
+    let r2 = base.join("app_two");
+    fs::create_dir_all(&r1).unwrap();
+    fs::create_dir_all(r2.join("nested")).unwrap();
+    fs::write(r1.join("a.txt"), "a").unwrap();
+    fs::write(r2.join("nested/b.txt"), "b").unwrap();
+
+    let mut tree = FileTree::new(&r1);
+    assert!(tree.extra_roots().is_empty());
+    assert_eq!(tree.rows().len(), 1);
+    assert_eq!(tree.rows()[0].name, "a.txt");
+
+    assert!(tree.add_root(&r2));
+    assert!(!tree.add_root(&r2));
+    assert!(!tree.add_root(&r1));
+    assert_eq!(tree.extra_roots().len(), 1);
+    assert_eq!(tree.rows()[0].name, "app_one");
+    assert_eq!(tree.rows()[0].depth, 0);
+    assert!(tree.rows().iter().any(|r| r.name == "app_two" && r.depth == 0));
+
+    let target = r2.join("nested/b.txt");
+    assert!(tree.reveal_path(&target));
+    assert_eq!(tree.selected_row().unwrap().name, "b.txt");
+
+    let _ = fs::remove_dir_all(&base);
 }

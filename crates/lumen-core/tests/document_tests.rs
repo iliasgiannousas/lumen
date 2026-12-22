@@ -266,7 +266,11 @@ fn crlf_lf_and_unicode_line_terminators() {
     }
     assert_eq!(doc.line_col(), (6, 2));
     // Verify CRLF jumped directly from (0, 2) to (1, 0).
-    assert!(positions.windows(2).any(|w| w[0] == (0, 2) && w[1] == (1, 0)));
+    assert!(
+        positions
+            .windows(2)
+            .any(|w| w[0] == (0, 2) && w[1] == (1, 0))
+    );
     assert!(!positions.contains(&(0, 3)));
 
     // Full leftwards sweep: cursor must never land between \r and \n.

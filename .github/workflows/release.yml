@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-version:
+    name: Validate Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate workspace Cargo.toml version against tag
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+
+          with pathlib.Path("Cargo.toml").open("rb") as f:
+              cargo_toml = tomllib.load(f)
+
+          cargo_version = (
+              cargo_toml.get("workspace", {})
+              .get("package", {})
+              .get("version")
+          )
+          if not cargo_version:
+              sys.exit("::error::Missing [workspace.package].version in root Cargo.toml")
+
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+
+          if github_ref.startswith("refs/tags/v"):
+              tag_version = github_ref_name.removeprefix("v")
+              if tag_version != cargo_version:
+                  sys.exit(
+                      f"::error::Tag/Cargo.toml version mismatch: tag '{github_ref_name}' "
+                      f"expects version '{tag_version}', but Cargo.toml [workspace.package].version "
+                      f"is '{cargo_version}'."
+                  )
+              print(f"Verified tag {github_ref_name} matches Cargo.toml version {cargo_version}")
+          else:
+              print(f"Dry-run release build for Cargo.toml version {cargo_version} (ref: {github_ref})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={cargo_version}\n")
+          PY
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: validate-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04 (glibc 2.35) maximizes binary portability across older Linux distributions.
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            artifact_name: release-linux-x64
+          - label: windows-x86_64
+            os: windows-latest
+            artifact_name: release-windows-x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev \
+            imagemagick
+
+      - name: Ensure ImageMagick is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command magick -ErrorAction SilentlyContinue)) {
+            Write-Host "ImageMagick ('magick') not found on PATH; installing via Chocolatey..."
+            choco install imagemagick -y --no-progress
+            $machinePath = [System.Environment]::GetEnvironmentVariable('Path', 'Machine')
+            $userPath = [System.Environment]::GetEnvironmentVariable('Path', 'User')
+            $env:Path = "$machinePath;$userPath"
+
+            if (-not (Get-Command magick -ErrorAction SilentlyContinue)) {
+              $imDir = Get-ChildItem -Path 'C:\Program Files' -Filter 'ImageMagick*' -Directory -ErrorAction SilentlyContinue |
+                Select-Object -First 1 -ExpandProperty FullName
+              if ($imDir) {
+                $env:Path = "$imDir;$env:Path"
+              }
+            }
+
+            if (-not (Get-Command magick -ErrorAction SilentlyContinue)) {
+              Write-Host "Chocolatey lookup did not find magick; falling back to Scoop..."
+              if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+                Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+              }
+              scoop install imagemagick
+              $scoopShims = Join-Path $HOME 'scoop\shims'
+              if (Test-Path $scoopShims) {
+                $env:Path = "$scoopShims;$env:Path"
+              }
+            }
+          }
+
+          $magickCmd = Get-Command magick -ErrorAction Stop
+          $magickDir = Split-Path -Parent $magickCmd.Source
+          Add-Content -Path $env:GITHUB_PATH -Value $magickDir
+          & magick --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "magick --version failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Package Linux x86_64 release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          ./scripts/build-linux.sh --tar
+          test -f dist/lumen-linux-x64.tar.gz
+
+          version_out="$(./dist/linux/lumen --version)"
+          echo "Staged binary version: $version_out"
+          if [[ "$version_out" != "lumen ${EXPECTED_VERSION}" ]]; then
+            echo "::error::Expected 'lumen ${EXPECTED_VERSION}', got '${version_out}'"
+            exit 1
+          fi
+
+          (cd dist && sha256sum lumen-linux-x64.tar.gz > lumen-linux-x64.tar.gz.sha256)
+          cat dist/lumen-linux-x64.tar.gz.sha256
+
+      - name: Package Linux Debian (.deb)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          ./scripts/package-deb.sh --skip-build
+          deb_name="lumen_${EXPECTED_VERSION}_amd64.deb"
+          test -f "dist/${deb_name}"
+          (cd dist && sha256sum "${deb_name}" > "${deb_name}.sha256")
+          cat "dist/${deb_name}.sha256"
+
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          # Verify this pinned appimagetool release URL/version at push time.
+          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          APPIMAGETOOL_BIN="${RUNNER_TEMP}/appimagetool"
+          if ! command -v appimagetool >/dev/null 2>&1; then
+            echo "Fetching appimagetool from ${APPIMAGETOOL_URL}..."
+            curl -fsSL -o "${APPIMAGETOOL_BIN}" "${APPIMAGETOOL_URL}"
+            chmod +x "${APPIMAGETOOL_BIN}"
+            export APPIMAGETOOL="${APPIMAGETOOL_BIN}"
+          fi
+
+          APPIMAGE_EXTRACT_AND_RUN=1 ./scripts/package-appimage.sh --skip-build
+          appimage_name="Lumen-${EXPECTED_VERSION}-x86_64.AppImage"
+          test -f "dist/${appimage_name}"
+          (cd dist && sha256sum "${appimage_name}" > "${appimage_name}.sha256")
+          cat "dist/${appimage_name}.sha256"
+
+      - name: Upload Linux release artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          if-no-files-found: error
+          path: |
+            dist/lumen-linux-x64.tar.gz
+            dist/lumen-linux-x64.tar.gz.sha256
+            dist/lumen_${{ needs.validate-version.outputs.version }}_amd64.deb
+            dist/lumen_${{ needs.validate-version.outputs.version }}_amd64.deb.sha256
+            dist/Lumen-${{ needs.validate-version.outputs.version }}-x86_64.AppImage
+            dist/Lumen-${{ needs.validate-version.outputs.version }}-x86_64.AppImage.sha256
+
+      - name: Package Windows x86_64 release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          pwsh ./scripts/build-windows.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "scripts/build-windows.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+          if (-not (Test-Path 'assets/lumen.ico')) {
+            throw "Expected generated icon assets/lumen.ico was not found"
+          }
+          if (-not (Test-Path 'dist/lumen-windows-x64.zip')) {
+            throw "Expected archive dist/lumen-windows-x64.zip was not found"
+          }
+
+          $raw = & .\dist\windows\lumen.exe --version
+          $exitCode = $LASTEXITCODE
+          $versionOut = ($raw -join "`n").Trim()
+          if ($exitCode -ne 0) {
+            throw "dist\windows\lumen.exe --version failed with exit code $exitCode"
+          }
+          Write-Host "Staged binary version: $versionOut"
+          $expected = "lumen $env:EXPECTED_VERSION"
+          if ($versionOut -ne $expected) {
+            throw "Expected '$expected', got '$versionOut'"
+          }
+
+          $hash = (Get-FileHash -Path 'dist/lumen-windows-x64.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  lumen-windows-x64.zip`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $shaPath = Join-Path (Resolve-Path 'dist').Path 'lumen-windows-x64.zip.sha256'
+          [System.IO.File]::WriteAllText($shaPath, $line, $utf8NoBom)
+          Get-Content -Raw $shaPath
+
+      - name: Ensure Inno Setup 6 is installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $stdPath = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            $altPath = Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'
+            if (-not (Test-Path $stdPath) -and -not (Test-Path $altPath)) {
+              Write-Host "Inno Setup 6 (ISCC.exe) not found; installing via Chocolatey..."
+              choco install innosetup -y --no-progress
+            }
+          }
+
+      - name: Package Windows x86_64 installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          pwsh ./scripts/package-windows-installer.ps1 -SkipBuild
+          if ($LASTEXITCODE -ne 0) {
+            throw "scripts/package-windows-installer.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+          $installerName = "lumen-$env:EXPECTED_VERSION-x64-setup.exe"
+          $installerPath = Join-Path 'dist' $installerName
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected installer $installerPath was not found"
+          }
+
+          $hash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $installerName`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $shaPath = Join-Path (Resolve-Path 'dist').Path "$installerName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, $line, $utf8NoBom)
+          Get-Content -Raw $shaPath
+
+      - name: Upload Windows release artifacts
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          if-no-files-found: error
+          path: |
+            dist/lumen-windows-x64.zip
+            dist/lumen-windows-x64.zip.sha256
+            dist/lumen-${{ needs.validate-version.outputs.version }}-x64-setup.exe
+            dist/lumen-${{ needs.validate-version.outputs.version }}-x64-setup.exe.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate-version, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Assemble and verify SHA256SUMS.txt
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          cat \
+            release-assets/lumen-linux-x64.tar.gz.sha256 \
+            "release-assets/lumen_${EXPECTED_VERSION}_amd64.deb.sha256" \
+            "release-assets/Lumen-${EXPECTED_VERSION}-x86_64.AppImage.sha256" \
+            release-assets/lumen-windows-x64.zip.sha256 \
+            "release-assets/lumen-${EXPECTED_VERSION}-x64-setup.exe.sha256" \
+            > release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/lumen-linux-x64.tar.gz
+            release-assets/lumen_${{ needs.validate-version.outputs.version }}_amd64.deb
+            release-assets/Lumen-${{ needs.validate-version.outputs.version }}-x86_64.AppImage
+            release-assets/lumen-windows-x64.zip
+            release-assets/lumen-${{ needs.validate-version.outputs.version }}-x64-setup.exe
+            release-assets/SHA256SUMS.txt

@@ -5,16 +5,14 @@ pub mod transport;
 
 pub use features::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, ParsedCompletion,
-    ParsedWorkspaceEdit, PrepareRenameInfo, code_action_kind_tag,
-    RangeDto, ReferenceLocation, cancel_request_notification, completion_kind_tag,
-    hover_contents_to_markdown, parse_completion_response, parse_completion_response_value,
-    parse_document_symbols_response, parse_document_symbols_response_value,
-    parse_code_action_item_value, parse_code_actions_response_value,
-    parse_formatting_response_value, parse_hover_response, parse_hover_response_value,
-    parse_prepare_rename_response,
-    parse_prepare_rename_response_value, parse_references_response,
-    parse_references_response_value, parse_workspace_edit, parse_workspace_edit_value,
-    symbol_kind_tag,
+    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto, ReferenceLocation,
+    cancel_request_notification, code_action_kind_tag, completion_kind_tag,
+    hover_contents_to_markdown, parse_code_action_item_value, parse_code_actions_response_value,
+    parse_completion_response, parse_completion_response_value, parse_document_symbols_response,
+    parse_document_symbols_response_value, parse_formatting_response_value, parse_hover_response,
+    parse_hover_response_value, parse_prepare_rename_response, parse_prepare_rename_response_value,
+    parse_references_response, parse_references_response_value, parse_workspace_edit,
+    parse_workspace_edit_value, symbol_kind_tag,
 };
 pub use manager::{
     LspManager, LspServerKind, LspStatus, OpenDocument, ResolvedServerConfig,
@@ -36,8 +34,8 @@ pub use lsp_types;
 pub use lumen_core::{DiagnosticItem, DiagnosticSeverity, normalize_path};
 pub use protocol::{
     LocationTarget, LspError, PositionEncoding, char_col_to_lsp_col, lsp_col_to_char_col,
-    parse_goto_definition_response, parse_publish_diagnostics,
-    parse_publish_diagnostics_with_text, path_to_uri, uri_to_path,
+    parse_goto_definition_response, parse_publish_diagnostics, parse_publish_diagnostics_with_text,
+    path_to_uri, uri_to_path,
 };
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -209,6 +207,7 @@ impl LspServerConfig {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum LspEvent {
     Initialized {
@@ -478,9 +477,7 @@ impl LspClient {
             .and_then(|caps| caps.rename_provider.as_ref())
         {
             Some(lsp_types::OneOf::Left(true)) => (true, false),
-            Some(lsp_types::OneOf::Right(opts)) => {
-                (true, opts.prepare_provider.unwrap_or(false))
-            }
+            Some(lsp_types::OneOf::Right(opts)) => (true, opts.prepare_provider.unwrap_or(false)),
             _ => (false, false),
         }
     }
@@ -1068,10 +1065,10 @@ impl LspClient {
             let done_rx = self.reader_done_rx.take();
             if had_child {
                 let _ = handle.join();
-            } else if let Some(rx) = done_rx {
-                if rx.recv_timeout(Duration::from_millis(200)).is_ok() {
-                    let _ = handle.join();
-                }
+            } else if let Some(rx) = done_rx
+                && rx.recv_timeout(Duration::from_millis(200)).is_ok()
+            {
+                let _ = handle.join();
             }
         } else {
             self.reader_done_rx = None;
@@ -1190,22 +1187,22 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
     }
 
     fn flush_pending_for_path(&mut self, norm_path: &Path) {
-        if self.pending_changes.remove(norm_path).is_some() {
-            if let Some(doc) = self.docs.get_mut(norm_path) {
-                doc.version = doc.version.saturating_add(1);
-                let params = lsp_types::DidChangeTextDocumentParams {
-                    text_document: lsp_types::VersionedTextDocumentIdentifier {
-                        uri: doc.uri.clone(),
-                        version: doc.version,
-                    },
-                    content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
-                        range: None,
-                        range_length: None,
-                        text: doc.text.clone(),
-                    }],
-                };
-                self.send_notification("textDocument/didChange", params);
-            }
+        if self.pending_changes.remove(norm_path).is_some()
+            && let Some(doc) = self.docs.get_mut(norm_path)
+        {
+            doc.version = doc.version.saturating_add(1);
+            let params = lsp_types::DidChangeTextDocumentParams {
+                text_document: lsp_types::VersionedTextDocumentIdentifier {
+                    uri: doc.uri.clone(),
+                    version: doc.version,
+                },
+                content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: doc.text.clone(),
+                }],
+            };
+            self.send_notification("textDocument/didChange", params);
         }
     }
 
@@ -1334,12 +1331,11 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             CoordMsg::DidSave { path, text } => {
                 let norm = normalize_path(&path);
                 self.flush_pending_for_path(&norm);
-                if let Some(new_text) = &text {
-                    if let Some(doc) = self.docs.get_mut(&norm) {
-                        if doc.text != *new_text {
-                            doc.text = new_text.clone();
-                        }
-                    }
+                if let Some(new_text) = &text
+                    && let Some(doc) = self.docs.get_mut(&norm)
+                    && doc.text != *new_text
+                {
+                    doc.text = new_text.clone();
                 }
                 let uri = match self.docs.get(&norm) {
                     Some(doc) => doc.uri.clone(),
@@ -1842,17 +1838,16 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
 
     fn handle_incoming(&mut self, val: serde_json::Value) -> Option<bool> {
         let has_id = val.get("id").is_some() && !val.get("id").unwrap().is_null();
-        let method = val.get("method").and_then(|m| m.as_str()).map(str::to_owned);
+        let method = val
+            .get("method")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned);
 
         match (has_id, method) {
             // Response to client request
             (true, None) => {
-                let Some(id) = val.get("id").and_then(|v| v.as_u64()) else {
-                    return None;
-                };
-                let Some(kind) = self.pending_requests.remove(&id) else {
-                    return None;
-                };
+                let id = val.get("id").and_then(|v| v.as_u64())?;
+                let kind = self.pending_requests.remove(&id)?;
 
                 if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
                     let msg = err_val
@@ -1951,7 +1946,10 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                     return None;
                 }
 
-                let result = val.get("result").cloned().unwrap_or(serde_json::Value::Null);
+                let result = val
+                    .get("result")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
                 match kind {
                     PendingRequestKind::Initialize => {
                         match serde_json::from_value::<lsp_types::InitializeResult>(result) {
@@ -2044,9 +2042,7 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                                 let text = cached.or_else(|| {
                                     file_cache
                                         .entry(loc.path.clone())
-                                        .or_insert_with(|| {
-                                            std::fs::read_to_string(&loc.path).ok()
-                                        })
+                                        .or_insert_with(|| std::fs::read_to_string(&loc.path).ok())
                                         .clone()
                                 });
                                 if let Some(text) = text
@@ -2187,28 +2183,22 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             }
             // Notification from server
             (false, Some(method_name)) => {
-                if method_name == "textDocument/publishDiagnostics" {
-                    if let Some(params_val) = val.get("params") {
-                        if let Ok(params) =
-                            serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(
-                                params_val.clone(),
-                            )
-                        {
-                            if let Some(raw_path) = uri_to_path(&params.uri) {
-                                let norm = normalize_path(&raw_path);
-                                let cached_text = self.docs.get(&norm).map(|d| d.text.as_str());
-                                if let Some((_, diagnostics)) = parse_publish_diagnostics_with_text(
-                                    &params,
-                                    cached_text,
-                                    self.encoding,
-                                ) {
-                                    self.emit(LspEvent::Diagnostics {
-                                        path: norm,
-                                        diagnostics,
-                                    });
-                                }
-                            }
-                        }
+                if method_name == "textDocument/publishDiagnostics"
+                    && let Some(params_val) = val.get("params")
+                    && let Ok(params) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(
+                        params_val.clone(),
+                    )
+                    && let Some(raw_path) = uri_to_path(&params.uri)
+                {
+                    let norm = normalize_path(&raw_path);
+                    let cached_text = self.docs.get(&norm).map(|d| d.text.as_str());
+                    if let Some((_, diagnostics)) =
+                        parse_publish_diagnostics_with_text(&params, cached_text, self.encoding)
+                    {
+                        self.emit(LspEvent::Diagnostics {
+                            path: norm,
+                            diagnostics,
+                        });
                     }
                 }
             }
@@ -2435,10 +2425,10 @@ mod tests {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "timed out waiting for LspEvent");
-            if let Ok(ev) = rx.recv_timeout(remaining) {
-                if let Some(v) = pred(&ev) {
-                    return v;
-                }
+            if let Ok(ev) = rx.recv_timeout(remaining)
+                && let Some(v) = pred(&ev)
+            {
+                return v;
             }
         }
     }
@@ -2664,7 +2654,8 @@ mod tests {
                         &serde_json::to_vec(&reg_req).unwrap(),
                     )
                     .unwrap();
-                } else if val.get("method").and_then(|m| m.as_str()) == Some("textDocument/didChange")
+                } else if val.get("method").and_then(|m| m.as_str())
+                    == Some("textDocument/didChange")
                 {
                     // Publish a diagnostic on line 0 at UTF-16 cols 2..3 (after "🦀", which is 2 UTF-16 units)
                     let diag = serde_json::json!({
@@ -2682,8 +2673,11 @@ mod tests {
                             }]
                         }
                     });
-                    transport::write_message(&mut server_write, &serde_json::to_vec(&diag).unwrap())
-                        .unwrap();
+                    transport::write_message(
+                        &mut server_write,
+                        &serde_json::to_vec(&diag).unwrap(),
+                    )
+                    .unwrap();
                 } else if val.get("method").and_then(|m| m.as_str()) == Some("shutdown") {
                     let ok_resp = serde_json::json!({
                         "jsonrpc": "2.0",
@@ -2749,10 +2743,24 @@ mod tests {
             .collect();
         // Exactly 2 didChanges: 1 from the debounced burst, 1 flushed by did_save; 0 from discarded shutdown edit.
         assert_eq!(did_changes.len(), 2);
-        assert_eq!(did_changes[0]["textDocument"]["version"].as_i64().or_else(|| did_changes[0]["params"]["textDocument"]["version"].as_i64()), Some(2));
-        assert_eq!(did_changes[0]["params"]["contentChanges"][0]["text"], "🦀x\n");
-        assert_eq!(did_changes[1]["params"]["textDocument"]["version"].as_i64(), Some(3));
-        assert_eq!(did_changes[1]["params"]["contentChanges"][0]["text"], "saved_text\n");
+        assert_eq!(
+            did_changes[0]["textDocument"]["version"]
+                .as_i64()
+                .or_else(|| did_changes[0]["params"]["textDocument"]["version"].as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            did_changes[0]["params"]["contentChanges"][0]["text"],
+            "🦀x\n"
+        );
+        assert_eq!(
+            did_changes[1]["params"]["textDocument"]["version"].as_i64(),
+            Some(3)
+        );
+        assert_eq!(
+            did_changes[1]["params"]["contentChanges"][0]["text"],
+            "saved_text\n"
+        );
 
         // Verify server-to-client responses.
         let cfg_reply = recorded
@@ -2833,11 +2841,7 @@ mod tests {
 
         let methods: Vec<String> = srv_msg_rx
             .try_iter()
-            .filter_map(|v| {
-                v.get("method")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
+            .filter_map(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string))
             .collect();
         assert_eq!(methods, vec!["initialize", "shutdown", "exit"]);
 
@@ -3072,7 +3076,11 @@ mod tests {
                                 }}
                             ]
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("textDocument/prepareRename") => {
                         let resp = serde_json::json!({
@@ -3086,7 +3094,11 @@ mod tests {
                                 "placeholder": "foo"
                             }
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("textDocument/rename") => {
                         assert_eq!(val["params"]["newName"], "bar");
@@ -3105,7 +3117,11 @@ mod tests {
                                 }
                             }
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("textDocument/documentSymbol") => {
                         let resp = serde_json::json!({
@@ -3124,11 +3140,19 @@ mod tests {
                                 }]
                             }]
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("shutdown") => {
                         let ok = serde_json::json!({ "jsonrpc": "2.0", "id": val["id"], "result": null });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&ok).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&ok).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("exit") => break,
                     _ => {}
@@ -3154,7 +3178,11 @@ mod tests {
         client.did_open(&file, "rust", "// Ελληνικά 🦀\nfn main() { foo(); }\n");
         let refs_id = client.request_references(&file, 0, 13, true).unwrap();
         let locations = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::ReferencesResult { request_id, locations, error } if *request_id == refs_id => {
+            LspEvent::ReferencesResult {
+                request_id,
+                locations,
+                error,
+            } if *request_id == refs_id => {
                 assert!(error.is_none());
                 Some(locations.clone())
             }
@@ -3168,9 +3196,12 @@ mod tests {
 
         let prep_id = client.request_prepare_rename(&file, 1, 11).unwrap();
         let (range, placeholder, error) = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::PrepareRenameResult { request_id, range, placeholder, error } if *request_id == prep_id => {
-                Some((range.clone(), placeholder.clone(), error.clone()))
-            }
+            LspEvent::PrepareRenameResult {
+                request_id,
+                range,
+                placeholder,
+                error,
+            } if *request_id == prep_id => Some((*range, placeholder.clone(), error.clone())),
             _ => None,
         });
         assert!(error.is_none());
@@ -3179,9 +3210,16 @@ mod tests {
 
         let rename_id = client.request_rename(&file, 1, 11, "bar").unwrap();
         let (edits, unsupported, error) = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::RenameResult { request_id, edits_by_path, unsupported_ops, error } if *request_id == rename_id => {
-                Some((edits_by_path.clone(), unsupported_ops.clone(), error.clone()))
-            }
+            LspEvent::RenameResult {
+                request_id,
+                edits_by_path,
+                unsupported_ops,
+                error,
+            } if *request_id == rename_id => Some((
+                edits_by_path.clone(),
+                unsupported_ops.clone(),
+                error.clone(),
+            )),
             _ => None,
         });
         assert!(error.is_none());
@@ -3191,7 +3229,11 @@ mod tests {
 
         let sym_id = client.request_document_symbols(&file).unwrap();
         let symbols = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::DocumentSymbolsResult { request_id, symbols, error } if *request_id == sym_id => {
+            LspEvent::DocumentSymbolsResult {
+                request_id,
+                symbols,
+                error,
+            } if *request_id == sym_id => {
                 assert!(error.is_none());
                 Some(symbols.clone())
             }
@@ -3223,13 +3265,18 @@ mod tests {
                 "id": init_val["id"],
                 "result": { "capabilities": { "renameProvider": true } }
             });
-            transport::write_message(&mut server_write, &serde_json::to_vec(&init_resp).unwrap()).unwrap();
+            transport::write_message(&mut server_write, &serde_json::to_vec(&init_resp).unwrap())
+                .unwrap();
             while let Ok(Some(msg_bytes)) = transport::read_message(&mut server_read) {
                 let val: serde_json::Value = serde_json::from_slice(&msg_bytes).unwrap();
                 match val["method"].as_str() {
                     Some("shutdown") => {
                         let ok = serde_json::json!({ "jsonrpc": "2.0", "id": val["id"], "result": null });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&ok).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&ok).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("exit") => break,
                     _ => {}
@@ -3237,10 +3284,15 @@ mod tests {
             }
         });
         let mut client = LspClient::new();
-        client.start_with_io(&workspace, client_read, client_write, move |ev| {
-            let _ = ev_tx.send(ev);
-        }).unwrap();
-        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(), LspEvent::Initialized { .. }));
+        client
+            .start_with_io(&workspace, client_read, client_write, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+            .unwrap();
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            LspEvent::Initialized { .. }
+        ));
         assert!(client.supports_rename());
         assert!(!client.supports_prepare_rename());
         client.shutdown();
@@ -3268,7 +3320,8 @@ mod tests {
                     "executeCommandProvider": { "commands": ["test.cmd"] }
                 }}
             });
-            transport::write_message(&mut server_write, &serde_json::to_vec(&init_resp).unwrap()).unwrap();
+            transport::write_message(&mut server_write, &serde_json::to_vec(&init_resp).unwrap())
+                .unwrap();
             let mut formatting_count = 0usize;
             while let Ok(Some(msg_bytes)) = transport::read_message(&mut server_read) {
                 let val: serde_json::Value = serde_json::from_slice(&msg_bytes).unwrap();
@@ -3284,7 +3337,11 @@ mod tests {
                                   "edit": { "changes": { "file:///tmp/x.rs": [] } } }
                             ]
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("codeAction/resolve") => {
                         let resp = serde_json::json!({
@@ -3296,11 +3353,19 @@ mod tests {
                                 "edit": { "changes": { "file:///tmp/x.rs": [] } }
                             }
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("workspace/executeCommand") => {
                         let resp = serde_json::json!({ "jsonrpc": "2.0", "id": val["id"], "result": null });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("textDocument/formatting") => {
                         formatting_count += 1;
@@ -3316,11 +3381,19 @@ mod tests {
                                 "newText": "fn"
                             }]
                         });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&resp).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("shutdown") => {
                         let ok = serde_json::json!({ "jsonrpc": "2.0", "id": val["id"], "result": null });
-                        transport::write_message(&mut server_write, &serde_json::to_vec(&ok).unwrap()).unwrap();
+                        transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&ok).unwrap(),
+                        )
+                        .unwrap();
                     }
                     Some("exit") => break,
                     _ => {}
@@ -3329,19 +3402,30 @@ mod tests {
         });
 
         let mut client = LspClient::new();
-        client.start_with_io(&workspace, client_read, client_write, move |ev| {
-            let _ = ev_tx.send(ev);
-        }).unwrap();
-        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(), LspEvent::Initialized { .. }));
+        client
+            .start_with_io(&workspace, client_read, client_write, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+            .unwrap();
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            LspEvent::Initialized { .. }
+        ));
         assert!(client.supports_code_actions());
         assert!(client.code_action_resolve_provider());
         assert!(client.supports_formatting());
         assert!(client.supports_execute_command());
 
         client.did_open(&file, "rust", "fn main() {}\n");
-        let ca_id = client.request_code_actions(&file, 0, 0, 0, 2, Vec::new()).unwrap();
+        let ca_id = client
+            .request_code_actions(&file, 0, 0, 0, 2, Vec::new())
+            .unwrap();
         let actions = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::CodeActionsResult { request_id, actions, error } if *request_id == ca_id => {
+            LspEvent::CodeActionsResult {
+                request_id,
+                actions,
+                error,
+            } if *request_id == ca_id => {
                 assert!(error.is_none());
                 Some(actions.clone())
             }
@@ -3351,9 +3435,15 @@ mod tests {
         assert_eq!(actions[0].title, "Fix it");
         assert_eq!(actions[0].kind_tag, "fix");
 
-        let resolve_id = client.request_resolve_code_action(serde_json::json!({"title": "Fixed"})).unwrap();
+        let resolve_id = client
+            .request_resolve_code_action(serde_json::json!({"title": "Fixed"}))
+            .unwrap();
         let resolved = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::CodeActionResolved { request_id, action, error } if *request_id == resolve_id => {
+            LspEvent::CodeActionResolved {
+                request_id,
+                action,
+                error,
+            } if *request_id == resolve_id => {
                 assert!(error.is_none());
                 Some(action.clone())
             }
@@ -3361,9 +3451,15 @@ mod tests {
         });
         assert_eq!(resolved.unwrap().title, "Resolved");
 
-        let exec_id = client.request_execute_command("test.cmd", vec![serde_json::json!(1)]).unwrap();
+        let exec_id = client
+            .request_execute_command("test.cmd", vec![serde_json::json!(1)])
+            .unwrap();
         let ok = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::ExecuteCommandResult { request_id, ok, error } if *request_id == exec_id => {
+            LspEvent::ExecuteCommandResult {
+                request_id,
+                ok,
+                error,
+            } if *request_id == exec_id => {
                 assert!(error.is_none());
                 Some(*ok)
             }
@@ -3373,16 +3469,23 @@ mod tests {
 
         let fmt_timeout_id = client.request_formatting(&file, 4, true, 30).unwrap();
         let timed_out = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::FormatResult { request_id, timed_out, .. } if *request_id == fmt_timeout_id => {
-                Some(*timed_out)
-            }
+            LspEvent::FormatResult {
+                request_id,
+                timed_out,
+                ..
+            } if *request_id == fmt_timeout_id => Some(*timed_out),
             _ => None,
         });
         assert!(timed_out);
 
         let fmt_id = client.request_formatting(&file, 4, true, 1500).unwrap();
         let edits = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::FormatResult { request_id, edits, timed_out, error } if *request_id == fmt_id => {
+            LspEvent::FormatResult {
+                request_id,
+                edits,
+                timed_out,
+                error,
+            } if *request_id == fmt_id => {
                 assert!(!*timed_out);
                 assert!(error.is_none());
                 Some(edits.clone())
@@ -3396,5 +3499,4 @@ mod tests {
         server_thread.join().unwrap();
         let _ = std::fs::remove_file(&file);
     }
-
 }

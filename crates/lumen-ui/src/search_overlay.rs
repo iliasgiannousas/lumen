@@ -155,7 +155,8 @@ impl SearchOverlayState {
         let counter_origin_x = (panel_x_px + panel_w_px - counter_w_px).max(input_origin_x);
         let counter_origin_y = panel_y_px + pad_y_px;
 
-        let input_right_px = (panel_x_px + panel_w_px - counter_w_px - pad_x_px).max(input_origin_x);
+        let input_right_px =
+            (panel_x_px + panel_w_px - counter_w_px - pad_x_px).max(input_origin_x);
         let counter_right_px = (panel_x_px + panel_w_px - pad_x_px).max(counter_origin_x);
         let panel_bottom_px = panel_y_px + panel_h_px;
 
@@ -215,7 +216,10 @@ mod tests {
         assert_eq!(overlay.counter_label(), "0/0");
 
         // Control chars and newlines are ignored.
-        assert_eq!(overlay.handle_text("\n\r\t\x7f", &doc), SearchOverlayAction::None);
+        assert_eq!(
+            overlay.handle_text("\n\r\t\x7f", &doc),
+            SearchOverlayAction::None
+        );
 
         let action = overlay.handle_text("alpha", &doc);
         assert!(matches!(action, SearchOverlayAction::JumpTo(_)));
@@ -227,7 +231,10 @@ mod tests {
         assert_eq!(overlay.prev_match().unwrap().char_start, 0);
         assert_eq!(overlay.counter_label(), "1/3");
 
-        assert!(matches!(overlay.handle_backspace(&doc), SearchOverlayAction::JumpTo(_)));
+        assert!(matches!(
+            overlay.handle_backspace(&doc),
+            SearchOverlayAction::JumpTo(_)
+        ));
         assert_eq!(overlay.query(), "alph");
 
         overlay.close();

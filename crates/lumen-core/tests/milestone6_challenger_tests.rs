@@ -48,7 +48,10 @@ sidebar_width = -inf
 "#;
     fs::write(&path, toml_nan_inf).unwrap();
     let (cfg, warn) = load_config_from_path(&path);
-    assert!(warn.is_none(), "TOML nan/inf should parse and sanitize: {warn:?}");
+    assert!(
+        warn.is_none(),
+        "TOML nan/inf should parse and sanitize: {warn:?}"
+    );
     assert_eq!(cfg.editor.font_size, 18.0);
     assert_eq!(cfg.editor.line_height, 26.0);
     assert_eq!(cfg.editor.tab_size, 1);
@@ -189,7 +192,11 @@ fn file_tree_gitignore_whitelist_negation_collapse_and_deleted_expanded_dir() {
     assert!(!root_names.contains(&"debug.log"));
 
     // Expand ephemeral and sub, select inside ephemeral, then delete ephemeral from disk and refresh.
-    let eph_idx = tree.rows().iter().position(|r| r.name == "ephemeral").unwrap();
+    let eph_idx = tree
+        .rows()
+        .iter()
+        .position(|r| r.name == "ephemeral")
+        .unwrap();
     assert!(tree.expand(eph_idx));
     let inner_idx = tree.rows().iter().position(|r| r.name == "inner").unwrap();
     assert!(tree.expand(inner_idx));
@@ -216,7 +223,11 @@ fn file_tree_gitignore_whitelist_negation_collapse_and_deleted_expanded_dir() {
     assert!(!tree.rows()[sub_idx].is_expanded);
     assert!(!tree.collapse_or_parent(sub_idx)); // already collapsed at depth 0
 
-    let file_idx = tree.rows().iter().position(|r| r.name == "important.log").unwrap();
+    let file_idx = tree
+        .rows()
+        .iter()
+        .position(|r| r.name == "important.log")
+        .unwrap();
     assert!(!tree.collapse_or_parent(file_idx));
 
     // Outside-root reveal fails cleanly.

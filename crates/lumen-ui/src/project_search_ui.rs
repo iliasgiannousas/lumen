@@ -258,6 +258,16 @@ impl ProjectSearchPanelState {
         self.selected_row
     }
 
+    pub fn selected_path(&self) -> Option<&std::path::Path> {
+        let row = self.rows.get(self.selected_row)?;
+        match row {
+            SearchResultRow::FileHeader { group_idx, .. } => {
+                self.groups.get(*group_idx).map(|g| g.path.as_path())
+            }
+            SearchResultRow::Hit { path, .. } => Some(path.as_path()),
+        }
+    }
+
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }
@@ -402,7 +412,11 @@ impl ProjectSearchPanelState {
         let sanitized: String = query
             .chars()
             .filter(|&ch| {
-                ch >= ' ' && ch != '\x7f' && !ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}'
+                ch >= ' '
+                    && ch != '\x7f'
+                    && !ch.is_control()
+                    && ch != '\u{2028}'
+                    && ch != '\u{2029}'
             })
             .collect();
         if sanitized == self.query {
@@ -605,9 +619,7 @@ impl ProjectSearchLayout {
     }
 
     pub fn max_visible_rows_below_y(metrics: &LayoutMetrics, content_top_y_px: f32) -> usize {
-        if !metrics.sidebar_visible
-            || metrics.sidebar_w_px <= 0.0
-            || !content_top_y_px.is_finite()
+        if !metrics.sidebar_visible || metrics.sidebar_w_px <= 0.0 || !content_top_y_px.is_finite()
         {
             return 0;
         }
@@ -732,8 +744,7 @@ impl ProjectSearchLayout {
             .min((bottom_y - status_y).max(0.0));
         let status_rect_px = [pad_x, status_y, inner_w, status_h];
         let status_text_origin_px = [pad_x, status_y];
-        let status_bounds_px =
-            make_bounds(pad_x, status_y, pad_x + inner_w, status_y + status_h);
+        let status_bounds_px = make_bounds(pad_x, status_y, pad_x + inner_w, status_y + status_h);
 
         let results_top_y = (status_y + status_h + results_top_gap).min(bottom_y);
         let results_h = (bottom_y - results_top_y).max(0.0);
@@ -849,8 +860,7 @@ impl ProjectSearchLayout {
             .min((bottom_y - status_y).max(0.0));
         let status_rect_px = [pad_x, status_y, inner_w, status_h];
         let status_text_origin_px = [pad_x, status_y];
-        let status_bounds_px =
-            make_bounds(pad_x, status_y, pad_x + inner_w, status_y + status_h);
+        let status_bounds_px = make_bounds(pad_x, status_y, pad_x + inner_w, status_y + status_h);
         let results_top_y = (status_y + status_h + gap + results_top_gap).min(bottom_y);
         let results_h = (bottom_y - results_top_y).max(0.0);
         let results_rect_px = [0.0, results_top_y, sidebar_w, results_h];

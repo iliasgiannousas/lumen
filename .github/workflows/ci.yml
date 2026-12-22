@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-and-scripts:
+    name: Format & Script Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Validate Bash script syntax
+        run: |
+          bash -n scripts/build-linux.sh
+          bash -n scripts/bench-runtime.sh
+
+      - name: Validate SVG assets
+        run: |
+          python3 -c '
+          import pathlib, sys, xml.etree.ElementTree as ET
+
+          for rel in ("assets/lumen-mark.svg", "assets/lumen-icon.svg"):
+              path = pathlib.Path(rel)
+              if not path.is_file() or path.stat().st_size == 0:
+                  sys.exit(f"Missing or empty SVG asset: {rel}")
+              root = ET.parse(path).getroot()
+              local_tag = root.tag.split("}")[-1]
+              if local_tag != "svg":
+                  sys.exit(f"Expected <svg> root element in {rel}, got {root.tag!r}")
+              print(f"Validated {rel} ({path.stat().st_size} bytes)")
+          '
+
+  test-and-lint:
+    name: Test & Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 (glibc 2.35) is chosen intentionally to maintain broad binary
+        # compatibility across older Linux distributions and parity with release builds.
+        os: [ubuntu-22.04, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+      - name: Build release lumen-ui binary
+        run: cargo build --release -p lumen-ui
+
+      - name: Verify lumen-ui --version (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          output="$(./target/release/lumen-ui --version)"
+          echo "Version output: $output"
+          if [[ ! "$output" =~ ^lumen\ [0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::Unexpected --version output: $output"
+            exit 1
+          fi
+
+      - name: Verify lumen-ui.exe --version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $raw = & .\target\release\lumen-ui.exe --version
+          $exitCode = $LASTEXITCODE
+          $output = ($raw -join "`n").Trim()
+          if ($exitCode -ne 0) {
+            throw "lumen-ui.exe --version exited with code $exitCode"
+          }
+          Write-Host "Version output: $output"
+          if ($output -notmatch '^lumen \d+\.\d+\.\d+') {
+            throw "Unexpected --version output: '$output'"
+          }
+
+      - name: Validate PowerShell script syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($rel in @('scripts/build-windows.ps1', 'scripts/bench-runtime.ps1')) {
+            if (-not (Test-Path $rel)) {
+              throw "Missing PowerShell script: $rel"
+            }
+            $path = (Resolve-Path $rel).Path
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              foreach ($err in $errors) {
+                Write-Error $err.ToString()
+              }
+              throw "PowerShell syntax check failed for $rel ($($errors.Count) error(s))"
+            }
+            Write-Host "Validated PowerShell syntax: $rel"
+          }
+
+      - name: Run bench_core smoke benchmark (Linux)
+        if: runner.os == 'Linux'
+        run: cargo run --release -p lumen-core --example bench_core -- --smoke

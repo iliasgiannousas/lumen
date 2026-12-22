@@ -22,7 +22,8 @@ fn pixel_to_line_col_accounts_for_dpi_gutter_tabbar_and_scroll() {
     assert_eq!(view.pixel_to_char_index(&doc, x0, y0), 0);
 
     // Click at line 1, col 3
-    let x3 = (metrics.text_origin_x_px + 3.0 * MONO_CELL_WIDTH_LOGICAL * metrics.scale_factor) as f64;
+    let x3 =
+        (metrics.text_origin_x_px + 3.0 * MONO_CELL_WIDTH_LOGICAL * metrics.scale_factor) as f64;
     let y1 = (metrics.editor_top_y_px
         + (TOP_PAD_LOGICAL + 1.5 * LINE_HEIGHT_LOGICAL) * metrics.scale_factor) as f64;
     assert_eq!(view.pixel_to_line_col(&doc, x3, y1), (1, 3));

@@ -115,8 +115,12 @@ impl DiagnosticStore {
             return;
         }
         items.sort_by(|a, b| {
-            (a.line, a.severity, a.col_start, a.col_end)
-                .cmp(&(b.line, b.severity, b.col_start, b.col_end))
+            (a.line, a.severity, a.col_start, a.col_end).cmp(&(
+                b.line,
+                b.severity,
+                b.col_start,
+                b.col_end,
+            ))
         });
         self.by_path.insert(key, items);
     }

@@ -20,6 +20,7 @@ pub struct TreeRow {
 #[derive(Debug)]
 pub struct FileTree {
     root: PathBuf,
+    extra_roots: Vec<PathBuf>,
     expanded: HashSet<PathBuf>,
     rows: Vec<TreeRow>,
     selected_index: usize,
@@ -37,6 +38,7 @@ impl FileTree {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let mut tree = Self {
             root: root.into(),
+            extra_roots: Vec::new(),
             expanded: HashSet::new(),
             rows: Vec::new(),
             selected_index: 0,
@@ -48,6 +50,37 @@ impl FileTree {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn extra_roots(&self) -> &[PathBuf] {
+        &self.extra_roots
+    }
+
+    /// Adds an additional root folder to the workspace tree.
+    /// Returns `true` if the folder was newly added.
+    pub fn add_root(&mut self, path: impl Into<PathBuf>) -> bool {
+        let path = path.into();
+        if !path.is_dir() {
+            return false;
+        }
+        let norm = normalize_path(&path);
+        if normalize_path(&self.root) == norm
+            || self.extra_roots.iter().any(|r| normalize_path(r) == norm)
+        {
+            return false;
+        }
+        let was_single_root = self.extra_roots.is_empty();
+        self.extra_roots.push(path.clone());
+        if was_single_root {
+            self.expanded.insert(self.root.clone());
+        }
+        self.expanded.insert(path.clone());
+        self.rebuild_rows();
+        if let Some(pos) = self.rows.iter().position(|r| r.path == path) {
+            self.selected_index = pos;
+        }
+        self.clamp_scroll_bounds();
+        true
     }
 
     pub fn rows(&self) -> &[TreeRow] {
@@ -213,8 +246,20 @@ impl FileTree {
     }
 
     pub fn reveal_path(&mut self, target: &Path) -> bool {
-        let norm_root = normalize_path(&self.root);
         let norm_target = normalize_path(target);
+        let mut matched_root: Option<PathBuf> = None;
+        let all_roots = std::iter::once(&self.root).chain(self.extra_roots.iter());
+        for root in all_roots {
+            let norm_root = normalize_path(root);
+            if norm_target.starts_with(&norm_root) {
+                matched_root = Some(root.clone());
+                break;
+            }
+        }
+        let Some(root) = matched_root else {
+            return false;
+        };
+        let norm_root = normalize_path(&root);
         let Ok(rel) = norm_target.strip_prefix(&norm_root) else {
             return false;
         };
@@ -227,10 +272,22 @@ impl FileTree {
             })
             .collect();
         if parts.is_empty() {
+            if !self.extra_roots.is_empty()
+                && let Some(pos) = self
+                    .rows
+                    .iter()
+                    .position(|r| normalize_path(&r.path) == norm_target)
+            {
+                self.selected_index = pos;
+                return true;
+            }
             return false;
         }
 
-        let mut cur = self.root.clone();
+        let mut cur = root;
+        if !self.extra_roots.is_empty() {
+            self.expanded.insert(cur.clone());
+        }
         for part in &parts[..parts.len() - 1] {
             cur.push(part);
             self.expanded.insert(cur.clone());
@@ -274,16 +331,36 @@ impl FileTree {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
-        let mut ignore_stack = Vec::new();
-        self.read_dir_into_rows(&self.root.clone(), 0, &mut ignore_stack);
+        if self.extra_roots.is_empty() {
+            let mut ignore_stack = Vec::new();
+            self.read_dir_into_rows(&self.root.clone(), 0, &mut ignore_stack);
+            return;
+        }
+        let roots: Vec<PathBuf> = std::iter::once(self.root.clone())
+            .chain(self.extra_roots.iter().cloned())
+            .collect();
+        for root in roots {
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| root.to_string_lossy().into_owned());
+            let is_expanded = self.expanded.contains(&root);
+            self.rows.push(TreeRow {
+                path: root.clone(),
+                name,
+                depth: 0,
+                is_dir: true,
+                is_expanded,
+            });
+            if is_expanded {
+                let mut ignore_stack = Vec::new();
+                self.read_dir_into_rows(&root, 1, &mut ignore_stack);
+            }
+        }
     }
 
-    fn read_dir_into_rows(
-        &mut self,
-        dir: &Path,
-        depth: usize,
-        ignore_stack: &mut Vec<Gitignore>,
-    ) {
+    fn read_dir_into_rows(&mut self, dir: &Path, depth: usize, ignore_stack: &mut Vec<Gitignore>) {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return;
         };

@@ -20,6 +20,17 @@ pub enum Language {
     JavaScript,
     TypeScript,
     Tsx,
+    Go,
+    Bash,
+    C,
+    Cpp,
+    Java,
+    CSharp,
+    Ruby,
+    Html,
+    Css,
+    Yaml,
+    Markdown,
     #[default]
     PlainText,
 }
@@ -50,15 +61,110 @@ impl Language {
             "js" | "mjs" | "cjs" | "jsx"
         ) {
             Self::JavaScript
-        } else if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "ts" | "mts" | "cts"
-        ) {
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts") {
             Self::TypeScript
         } else if ext.eq_ignore_ascii_case("tsx") {
             Self::Tsx
+        } else if ext.eq_ignore_ascii_case("go") {
+            Self::Go
+        } else if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "sh" | "bash" | "zsh"
+        ) {
+            Self::Bash
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "c" | "h") {
+            Self::C
+        } else if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
+        ) {
+            Self::Cpp
+        } else if ext.eq_ignore_ascii_case("java") {
+            Self::Java
+        } else if ext.eq_ignore_ascii_case("cs") {
+            Self::CSharp
+        } else if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "rb" | "rake" | "gemspec"
+        ) {
+            Self::Ruby
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm") {
+            Self::Html
+        } else if ext.eq_ignore_ascii_case("css") {
+            Self::Css
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml") {
+            Self::Yaml
+        } else if matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown") {
+            Self::Markdown
         } else {
             Self::PlainText
+        }
+    }
+
+    /// Detects language from the leading shebang or opening tag when a file has no extension.
+    pub fn from_content_prefix(text: &str) -> Self {
+        let trimmed_bom = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut after_shebang = trimmed_bom;
+
+        if let Some(first_line) = trimmed_bom.lines().next()
+            && let Some(rest) = first_line.strip_prefix("#!")
+        {
+            let mut parts = rest.split_whitespace();
+            if let Some(cmd) = parts.next() {
+                let mut bin = cmd.rsplit('/').next().unwrap_or(cmd);
+                if bin == "env" {
+                    for arg in parts {
+                        if arg.starts_with('-') {
+                            continue;
+                        }
+                        bin = arg.rsplit('/').next().unwrap_or(arg);
+                        break;
+                    }
+                }
+                let bin_lower = bin.to_ascii_lowercase();
+                if bin_lower == "php" || bin_lower.starts_with("php") {
+                    return Self::Php;
+                }
+                if bin_lower == "python" || bin_lower.starts_with("python") {
+                    return Self::Python;
+                }
+                if matches!(bin_lower.as_str(), "node" | "nodejs") {
+                    return Self::JavaScript;
+                }
+                if bin_lower == "ruby" {
+                    return Self::Ruby;
+                }
+                if matches!(bin_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
+                    return Self::Bash;
+                }
+            }
+            after_shebang = trimmed_bom
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("");
+        }
+
+        let start = after_shebang.trim_start();
+        if start.starts_with("<?php")
+            || start.starts_with("<?PHP")
+            || start.starts_with("<?=")
+        {
+            return Self::Php;
+        }
+        let lower_prefix: String = start.chars().take(16).collect::<String>().to_ascii_lowercase();
+        if lower_prefix.starts_with("<!doctype html") || lower_prefix.starts_with("<html") {
+            return Self::Html;
+        }
+        Self::PlainText
+    }
+
+    /// Detects language from path extension first, falling back to content inspection.
+    pub fn from_path_and_content(path: Option<&Path>, text: &str) -> Self {
+        let by_path = Self::from_path(path);
+        if by_path != Self::PlainText {
+            by_path
+        } else {
+            Self::from_content_prefix(text)
         }
     }
 
@@ -73,6 +179,17 @@ impl Language {
             Self::JavaScript => "JavaScript",
             Self::TypeScript => "TypeScript",
             Self::Tsx => "TSX",
+            Self::Go => "Go",
+            Self::Bash => "Shell",
+            Self::C => "C",
+            Self::Cpp => "C++",
+            Self::Java => "Java",
+            Self::CSharp => "C#",
+            Self::Ruby => "Ruby",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Yaml => "YAML",
+            Self::Markdown => "Markdown",
             Self::PlainText => "Plain Text",
         }
     }
@@ -86,47 +203,68 @@ impl Language {
         static JS_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
         static TS_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
         static TSX_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static GO_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static BASH_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static C_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static CPP_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static JAVA_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static CSHARP_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static RUBY_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static HTML_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static CSS_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static YAML_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
+        static MARKDOWN_GRAMMAR: OnceLock<GrammarConfig> = OnceLock::new();
 
         match self {
-            Self::Rust => Some(RUST_GRAMMAR.get_or_init(|| GrammarConfig {
-                language: tree_sitter_rust::LANGUAGE.into(),
-                query: Query::new(
-                    &tree_sitter_rust::LANGUAGE.into(),
-                    tree_sitter_rust::HIGHLIGHTS_QUERY,
-                )
-                .expect("valid Rust highlight query"),
+            Self::Rust => Some(RUST_GRAMMAR.get_or_init(|| {
+                GrammarConfig {
+                    language: tree_sitter_rust::LANGUAGE.into(),
+                    query: Query::new(
+                        &tree_sitter_rust::LANGUAGE.into(),
+                        tree_sitter_rust::HIGHLIGHTS_QUERY,
+                    )
+                    .expect("valid Rust highlight query"),
+                }
             })),
-            Self::Json => Some(JSON_GRAMMAR.get_or_init(|| GrammarConfig {
-                language: tree_sitter_json::LANGUAGE.into(),
-                query: Query::new(
-                    &tree_sitter_json::LANGUAGE.into(),
-                    tree_sitter_json::HIGHLIGHTS_QUERY,
-                )
-                .expect("valid JSON highlight query"),
+            Self::Json => Some(JSON_GRAMMAR.get_or_init(|| {
+                GrammarConfig {
+                    language: tree_sitter_json::LANGUAGE.into(),
+                    query: Query::new(
+                        &tree_sitter_json::LANGUAGE.into(),
+                        tree_sitter_json::HIGHLIGHTS_QUERY,
+                    )
+                    .expect("valid JSON highlight query"),
+                }
             })),
-            Self::Toml => Some(TOML_GRAMMAR.get_or_init(|| GrammarConfig {
-                language: tree_sitter_toml_ng::LANGUAGE.into(),
-                query: Query::new(
-                    &tree_sitter_toml_ng::LANGUAGE.into(),
-                    tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-                )
-                .expect("valid TOML highlight query"),
+            Self::Toml => Some(TOML_GRAMMAR.get_or_init(|| {
+                GrammarConfig {
+                    language: tree_sitter_toml_ng::LANGUAGE.into(),
+                    query: Query::new(
+                        &tree_sitter_toml_ng::LANGUAGE.into(),
+                        tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+                    )
+                    .expect("valid TOML highlight query"),
+                }
             })),
-            Self::Php => Some(PHP_GRAMMAR.get_or_init(|| GrammarConfig {
-                language: tree_sitter_php::LANGUAGE_PHP.into(),
-                query: Query::new(
-                    &tree_sitter_php::LANGUAGE_PHP.into(),
-                    tree_sitter_php::HIGHLIGHTS_QUERY,
-                )
-                .expect("valid PHP highlight query"),
+            Self::Php => Some(PHP_GRAMMAR.get_or_init(|| {
+                GrammarConfig {
+                    language: tree_sitter_php::LANGUAGE_PHP.into(),
+                    query: Query::new(
+                        &tree_sitter_php::LANGUAGE_PHP.into(),
+                        tree_sitter_php::HIGHLIGHTS_QUERY,
+                    )
+                    .expect("valid PHP highlight query"),
+                }
             })),
-            Self::Python => Some(PYTHON_GRAMMAR.get_or_init(|| GrammarConfig {
-                language: tree_sitter_python::LANGUAGE.into(),
-                query: Query::new(
-                    &tree_sitter_python::LANGUAGE.into(),
-                    tree_sitter_python::HIGHLIGHTS_QUERY,
-                )
-                .expect("valid Python highlight query"),
+            Self::Python => Some(PYTHON_GRAMMAR.get_or_init(|| {
+                GrammarConfig {
+                    language: tree_sitter_python::LANGUAGE.into(),
+                    query: Query::new(
+                        &tree_sitter_python::LANGUAGE.into(),
+                        tree_sitter_python::HIGHLIGHTS_QUERY,
+                    )
+                    .expect("valid Python highlight query"),
+                }
             })),
             Self::JavaScript => Some(JS_GRAMMAR.get_or_init(|| {
                 let lang: tree_sitter::Language = tree_sitter_javascript::LANGUAGE.into();
@@ -136,21 +274,20 @@ impl Language {
                     tree_sitter_javascript::JSX_HIGHLIGHT_QUERY
                 );
                 GrammarConfig {
-                    query: Query::new(&lang, &combined)
-                        .expect("valid JavaScript highlight query"),
+                    query: Query::new(&lang, &combined).expect("valid JavaScript highlight query"),
                     language: lang,
                 }
             })),
             Self::TypeScript => Some(TS_GRAMMAR.get_or_init(|| {
-                let lang: tree_sitter::Language = tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
+                let lang: tree_sitter::Language =
+                    tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into();
                 let combined = format!(
                     "{}\n{}",
                     tree_sitter_javascript::HIGHLIGHT_QUERY,
                     tree_sitter_typescript::HIGHLIGHTS_QUERY
                 );
                 GrammarConfig {
-                    query: Query::new(&lang, &combined)
-                        .expect("valid TypeScript highlight query"),
+                    query: Query::new(&lang, &combined).expect("valid TypeScript highlight query"),
                     language: lang,
                 }
             })),
@@ -164,6 +301,98 @@ impl Language {
                 );
                 GrammarConfig {
                     query: Query::new(&lang, &combined).expect("valid TSX highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Go => Some(GO_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_go::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_go::HIGHLIGHTS_QUERY)
+                        .expect("valid Go highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Bash => Some(BASH_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_bash::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_bash::HIGHLIGHT_QUERY)
+                        .expect("valid Bash highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::C => Some(C_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_c::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_c::HIGHLIGHT_QUERY)
+                        .expect("valid C highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Cpp => Some(CPP_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_cpp::LANGUAGE.into();
+                let combined = format!(
+                    "{}\n{}",
+                    tree_sitter_c::HIGHLIGHT_QUERY,
+                    tree_sitter_cpp::HIGHLIGHT_QUERY
+                );
+                GrammarConfig {
+                    query: Query::new(&lang, &combined).expect("valid C++ highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Java => Some(JAVA_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_java::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_java::HIGHLIGHTS_QUERY)
+                        .expect("valid Java highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::CSharp => Some(CSHARP_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_c_sharp::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_c_sharp::HIGHLIGHTS_QUERY)
+                        .expect("valid C# highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Ruby => Some(RUBY_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_ruby::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_ruby::HIGHLIGHTS_QUERY)
+                        .expect("valid Ruby highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Html => Some(HTML_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_html::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_html::HIGHLIGHTS_QUERY)
+                        .expect("valid HTML highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Css => Some(CSS_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_css::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_css::HIGHLIGHTS_QUERY)
+                        .expect("valid CSS highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Yaml => Some(YAML_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_yaml::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_yaml::HIGHLIGHTS_QUERY)
+                        .expect("valid YAML highlight query"),
+                    language: lang,
+                }
+            })),
+            Self::Markdown => Some(MARKDOWN_GRAMMAR.get_or_init(|| {
+                let lang: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+                GrammarConfig {
+                    query: Query::new(&lang, tree_sitter_md::HIGHLIGHT_QUERY_BLOCK)
+                        .expect("valid Markdown highlight query"),
                     language: lang,
                 }
             })),
@@ -189,7 +418,7 @@ pub enum HighlightKind {
     Type,           // #FDE68A  [0xFD, 0xE6, 0x8A]
     NumberConstant, // #FB923C  [0xFB, 0x92, 0x3C]
     #[default]
-    Variable,       // #E2E8F0  [0xE2, 0xE8, 0xF0]
+    Variable, // #E2E8F0  [0xE2, 0xE8, 0xF0]
     Punctuation,    // #94A3B8  [0x94, 0xA3, 0xB8]
 }
 
@@ -247,8 +476,7 @@ impl Ord for RawCapture {
             .orig_len
             .cmp(&self.orig_len)
             .then_with(|| {
-                (self.kind != HighlightKind::Variable)
-                    .cmp(&(other.kind != HighlightKind::Variable))
+                (self.kind != HighlightKind::Variable).cmp(&(other.kind != HighlightKind::Variable))
             })
             .then_with(|| self.pattern_index.cmp(&other.pattern_index))
             .then_with(|| self.capture_index.cmp(&other.capture_index))
@@ -469,6 +697,55 @@ impl SyntaxHighlighter {
     /// Each line's spans are line-local UTF-8 byte ranges covering `0..line_str.len()`
     /// (excluding trailing line terminators `\r\n`, `\n`, etc.), sorted, non-overlapping, gapless.
     /// Empty lines yield an empty `Vec`.
+    /// Like [`Self::highlight_line_spans`], but each line is only highlighted for its
+    /// first `max_cols` characters (spans are clipped to that prefix).
+    pub fn highlight_line_spans_capped(
+        &mut self,
+        doc: &Document,
+        line_range: Range<usize>,
+        max_cols: usize,
+    ) -> Vec<Vec<(Range<usize>, HighlightKind)>> {
+        let total_lines = doc.len_lines();
+        let start_line = line_range.start.min(total_lines);
+        let end_line = line_range.end.min(total_lines);
+        if start_line >= end_line {
+            return Vec::new();
+        }
+        let any_capped = (start_line..end_line)
+            .any(|l| doc.line_prefix_byte_len(l, max_cols) < doc.line_usable_byte_len(l));
+        if !any_capped {
+            return self.highlight_line_spans(doc, line_range);
+        }
+        let rope = doc.rope();
+        let mut per_line = Vec::with_capacity(end_line - start_line);
+        for line_idx in start_line..end_line {
+            let line_start = rope.line_to_byte(line_idx);
+            let len = doc.line_prefix_byte_len(line_idx, max_cols);
+            if len == 0 {
+                per_line.push(Vec::new());
+                continue;
+            }
+            let byte_spans = self.highlight_byte_range(doc, line_start..line_start + len);
+            let mut line_spans: Vec<(Range<usize>, HighlightKind)> = Vec::new();
+            for (r, kind) in byte_spans {
+                let s = r.start.max(line_start) - line_start;
+                let e = r.end.min(line_start + len) - line_start;
+                if s < e {
+                    if let Some(last) = line_spans.last_mut()
+                        && last.1 == kind
+                        && last.0.end == s
+                    {
+                        last.0.end = e;
+                    } else {
+                        line_spans.push((s..e, kind));
+                    }
+                }
+            }
+            per_line.push(line_spans);
+        }
+        per_line
+    }
+
     pub fn highlight_line_spans(
         &mut self,
         doc: &Document,
@@ -555,14 +832,73 @@ mod tests {
     #[test]
     fn language_detection_and_display_names() {
         assert_eq!(Language::from_path(None), Language::PlainText);
-        assert_eq!(Language::from_path(Some(Path::new("no_ext"))), Language::PlainText);
-        assert_eq!(Language::from_path(Some(Path::new("main.rs"))), Language::Rust);
-        assert_eq!(Language::from_path(Some(Path::new("LIB.RS"))), Language::Rust);
-        assert_eq!(Language::from_path(Some(Path::new("cfg.json"))), Language::Json);
-        assert_eq!(Language::from_path(Some(Path::new("CFG.JSON"))), Language::Json);
-        assert_eq!(Language::from_path(Some(Path::new("Cargo.toml"))), Language::Toml);
-        assert_eq!(Language::from_path(Some(Path::new("CFG.TOML"))), Language::Toml);
-        assert_eq!(Language::from_path(Some(Path::new("notes.txt"))), Language::PlainText);
+        assert_eq!(
+            Language::from_path(Some(Path::new("no_ext"))),
+            Language::PlainText
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("main.rs"))),
+            Language::Rust
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("LIB.RS"))),
+            Language::Rust
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("cfg.json"))),
+            Language::Json
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("CFG.JSON"))),
+            Language::Json
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("Cargo.toml"))),
+            Language::Toml
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("CFG.TOML"))),
+            Language::Toml
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("notes.txt"))),
+            Language::PlainText
+        );
+        // Content-based detection for extensionless scripts.
+        assert_eq!(
+            Language::from_path_and_content(
+                Some(Path::new("builds")),
+                "#!/usr/bin/env php\n<?php\necho 'hi';\n"
+            ),
+            Language::Php
+        );
+        assert_eq!(
+            Language::from_path_and_content(Some(Path::new("spark")), "<?php\n$a = 1;\n"),
+            Language::Php
+        );
+        assert_eq!(
+            Language::from_path_and_content(
+                Some(Path::new("script")),
+                "#!/usr/bin/env python3\nprint('hi')\n"
+            ),
+            Language::Python
+        );
+        assert_eq!(
+            Language::from_path_and_content(
+                Some(Path::new("run")),
+                "#!/bin/bash\necho hi\n"
+            ),
+            Language::Bash
+        );
+        assert_eq!(
+            Language::from_path_and_content(Some(Path::new("notes.txt")), "<?php\n"),
+            Language::Php
+        );
+        // Explicit known extension still wins over content.
+        assert_eq!(
+            Language::from_path_and_content(Some(Path::new("doc.md")), "<?php\n"),
+            Language::Markdown
+        );
 
         assert_eq!(Language::Rust.display_name(), "Rust");
         assert_eq!(Language::Json.display_name(), "JSON");
@@ -581,31 +917,106 @@ mod tests {
         assert_eq!(HighlightKind::Variable.to_rgb(), [0xE2, 0xE8, 0xF0]);
         assert_eq!(HighlightKind::Punctuation.to_rgb(), [0x94, 0xA3, 0xB8]);
 
-        assert_eq!(HighlightKind::from_capture_name("keyword"), HighlightKind::Keyword);
-        assert_eq!(HighlightKind::from_capture_name("keyword.control"), HighlightKind::Keyword);
-        assert_eq!(HighlightKind::from_capture_name("string"), HighlightKind::String);
-        assert_eq!(HighlightKind::from_capture_name("string.special.key"), HighlightKind::String);
-        assert_eq!(HighlightKind::from_capture_name("escape"), HighlightKind::String);
-        assert_eq!(HighlightKind::from_capture_name("comment"), HighlightKind::Comment);
-        assert_eq!(HighlightKind::from_capture_name("comment.documentation"), HighlightKind::Comment);
-        assert_eq!(HighlightKind::from_capture_name("function"), HighlightKind::Function);
-        assert_eq!(HighlightKind::from_capture_name("function.method"), HighlightKind::Function);
-        assert_eq!(HighlightKind::from_capture_name("constructor"), HighlightKind::Type);
-        assert_eq!(HighlightKind::from_capture_name("type"), HighlightKind::Type);
-        assert_eq!(HighlightKind::from_capture_name("type.builtin"), HighlightKind::Type);
-        assert_eq!(HighlightKind::from_capture_name("number"), HighlightKind::NumberConstant);
-        assert_eq!(HighlightKind::from_capture_name("float"), HighlightKind::NumberConstant);
-        assert_eq!(HighlightKind::from_capture_name("constant"), HighlightKind::NumberConstant);
-        assert_eq!(HighlightKind::from_capture_name("constant.builtin"), HighlightKind::NumberConstant);
-        assert_eq!(HighlightKind::from_capture_name("boolean"), HighlightKind::NumberConstant);
-        assert_eq!(HighlightKind::from_capture_name("punctuation"), HighlightKind::Punctuation);
-        assert_eq!(HighlightKind::from_capture_name("punctuation.bracket"), HighlightKind::Punctuation);
-        assert_eq!(HighlightKind::from_capture_name("operator"), HighlightKind::Punctuation);
-        assert_eq!(HighlightKind::from_capture_name("variable"), HighlightKind::Variable);
-        assert_eq!(HighlightKind::from_capture_name("variable.parameter"), HighlightKind::Variable);
-        assert_eq!(HighlightKind::from_capture_name("property"), HighlightKind::Variable);
-        assert_eq!(HighlightKind::from_capture_name("label"), HighlightKind::Variable);
-        assert_eq!(HighlightKind::from_capture_name("unknown.custom"), HighlightKind::Variable);
+        assert_eq!(
+            HighlightKind::from_capture_name("keyword"),
+            HighlightKind::Keyword
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("keyword.control"),
+            HighlightKind::Keyword
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("string"),
+            HighlightKind::String
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("string.special.key"),
+            HighlightKind::String
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("escape"),
+            HighlightKind::String
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("comment"),
+            HighlightKind::Comment
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("comment.documentation"),
+            HighlightKind::Comment
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("function"),
+            HighlightKind::Function
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("function.method"),
+            HighlightKind::Function
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("constructor"),
+            HighlightKind::Type
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("type"),
+            HighlightKind::Type
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("type.builtin"),
+            HighlightKind::Type
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("number"),
+            HighlightKind::NumberConstant
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("float"),
+            HighlightKind::NumberConstant
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("constant"),
+            HighlightKind::NumberConstant
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("constant.builtin"),
+            HighlightKind::NumberConstant
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("boolean"),
+            HighlightKind::NumberConstant
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("punctuation"),
+            HighlightKind::Punctuation
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("punctuation.bracket"),
+            HighlightKind::Punctuation
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("operator"),
+            HighlightKind::Punctuation
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("variable"),
+            HighlightKind::Variable
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("variable.parameter"),
+            HighlightKind::Variable
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("property"),
+            HighlightKind::Variable
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("label"),
+            HighlightKind::Variable
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name("unknown.custom"),
+            HighlightKind::Variable
+        );
     }
 
     #[test]
@@ -650,21 +1061,24 @@ mod tests {
             .unwrap();
         assert_eq!(num_span.1, HighlightKind::NumberConstant);
 
-        let json_doc = Document::from_text_with_language(
-            "{\"k\": [1, true]}",
-            Language::Json,
-        );
+        let json_doc = Document::from_text_with_language("{\"k\": [1, true]}", Language::Json);
         let json_spans = hl.highlight_line_spans(&json_doc, 0..1);
         let json_line = json_doc.line_str(0).unwrap();
-        assert!(json_spans[0]
-            .iter()
-            .any(|(r, k)| &json_line[r.clone()] == "\"k\"" && *k == HighlightKind::String));
-        assert!(json_spans[0]
-            .iter()
-            .any(|(r, k)| &json_line[r.clone()] == "1" && *k == HighlightKind::NumberConstant));
-        assert!(json_spans[0]
-            .iter()
-            .any(|(r, k)| &json_line[r.clone()] == "true" && *k == HighlightKind::NumberConstant));
+        assert!(
+            json_spans[0]
+                .iter()
+                .any(|(r, k)| &json_line[r.clone()] == "\"k\"" && *k == HighlightKind::String)
+        );
+        assert!(
+            json_spans[0]
+                .iter()
+                .any(|(r, k)| &json_line[r.clone()] == "1" && *k == HighlightKind::NumberConstant)
+        );
+        assert!(
+            json_spans[0].iter().any(
+                |(r, k)| &json_line[r.clone()] == "true" && *k == HighlightKind::NumberConstant
+            )
+        );
 
         let toml_doc = Document::from_text_with_language(
             "[pkg]\nname = \"lumen\"\ncount = 3\n",
@@ -672,16 +1086,22 @@ mod tests {
         );
         let toml_spans = hl.highlight_line_spans(&toml_doc, 0..3);
         let line0 = toml_doc.line_str(0).unwrap();
-        assert!(toml_spans[0]
-            .iter()
-            .any(|(r, k)| &line0[r.clone()] == "pkg" && *k == HighlightKind::Type));
+        assert!(
+            toml_spans[0]
+                .iter()
+                .any(|(r, k)| &line0[r.clone()] == "pkg" && *k == HighlightKind::Type)
+        );
         let line1 = toml_doc.line_str(1).unwrap();
-        assert!(toml_spans[1]
-            .iter()
-            .any(|(r, k)| &line1[r.clone()] == "name" && *k == HighlightKind::Type));
-        assert!(toml_spans[1]
-            .iter()
-            .any(|(r, k)| &line1[r.clone()] == "\"lumen\"" && *k == HighlightKind::String));
+        assert!(
+            toml_spans[1]
+                .iter()
+                .any(|(r, k)| &line1[r.clone()] == "name" && *k == HighlightKind::Type)
+        );
+        assert!(
+            toml_spans[1]
+                .iter()
+                .any(|(r, k)| &line1[r.clone()] == "\"lumen\"" && *k == HighlightKind::String)
+        );
     }
     fn kind_at<'a>(
         spans: &'a [(Range<usize>, HighlightKind)],
@@ -698,18 +1118,54 @@ mod tests {
 
     #[test]
     fn new_language_extension_mapping_and_display_names() {
-        assert_eq!(Language::from_path(Some(Path::new("index.php"))), Language::Php);
-        assert_eq!(Language::from_path(Some(Path::new("view.PHTML"))), Language::Php);
-        assert_eq!(Language::from_path(Some(Path::new("app.py"))), Language::Python);
-        assert_eq!(Language::from_path(Some(Path::new("stub.pyi"))), Language::Python);
-        assert_eq!(Language::from_path(Some(Path::new("main.js"))), Language::JavaScript);
-        assert_eq!(Language::from_path(Some(Path::new("mod.mjs"))), Language::JavaScript);
-        assert_eq!(Language::from_path(Some(Path::new("mod.cjs"))), Language::JavaScript);
-        assert_eq!(Language::from_path(Some(Path::new("App.jsx"))), Language::JavaScript);
-        assert_eq!(Language::from_path(Some(Path::new("main.ts"))), Language::TypeScript);
-        assert_eq!(Language::from_path(Some(Path::new("mod.mts"))), Language::TypeScript);
-        assert_eq!(Language::from_path(Some(Path::new("mod.cts"))), Language::TypeScript);
-        assert_eq!(Language::from_path(Some(Path::new("App.tsx"))), Language::Tsx);
+        assert_eq!(
+            Language::from_path(Some(Path::new("index.php"))),
+            Language::Php
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("view.PHTML"))),
+            Language::Php
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("app.py"))),
+            Language::Python
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("stub.pyi"))),
+            Language::Python
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("main.js"))),
+            Language::JavaScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("mod.mjs"))),
+            Language::JavaScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("mod.cjs"))),
+            Language::JavaScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("App.jsx"))),
+            Language::JavaScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("main.ts"))),
+            Language::TypeScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("mod.mts"))),
+            Language::TypeScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("mod.cts"))),
+            Language::TypeScript
+        );
+        assert_eq!(
+            Language::from_path(Some(Path::new("App.tsx"))),
+            Language::Tsx
+        );
 
         assert_eq!(Language::Php.display_name(), "PHP");
         assert_eq!(Language::Python.display_name(), "Python");
@@ -727,16 +1183,37 @@ mod tests {
         let mut php_doc = Document::from_text_with_language(php, Language::Php);
         let spans = hl.highlight_line_spans(&php_doc, 0..5);
         let l0 = php_doc.line_str(0).unwrap();
-        assert_eq!(kind_at(&spans[0], &l0, "<?php"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_at(&spans[0], &l0, "<?php"),
+            Some(HighlightKind::Keyword)
+        );
         let l1 = php_doc.line_str(1).unwrap();
-        assert_eq!(kind_at(&spans[1], &l1, "// note"), Some(HighlightKind::Comment));
+        assert_eq!(
+            kind_at(&spans[1], &l1, "// note"),
+            Some(HighlightKind::Comment)
+        );
         let l2 = php_doc.line_str(2).unwrap();
-        assert_eq!(kind_at(&spans[2], &l2, "$"), Some(HighlightKind::Punctuation));
-        assert_eq!(kind_at(&spans[2], &l2, "name"), Some(HighlightKind::Variable));
-        assert_eq!(kind_at(&spans[2], &l2, "\"lumen\""), Some(HighlightKind::String));
+        assert_eq!(
+            kind_at(&spans[2], &l2, "$"),
+            Some(HighlightKind::Punctuation)
+        );
+        assert_eq!(
+            kind_at(&spans[2], &l2, "name"),
+            Some(HighlightKind::Variable)
+        );
+        assert_eq!(
+            kind_at(&spans[2], &l2, "\"lumen\""),
+            Some(HighlightKind::String)
+        );
         let l3 = php_doc.line_str(3).unwrap();
-        assert_eq!(kind_at(&spans[3], &l3, "function"), Some(HighlightKind::Keyword));
-        assert_eq!(kind_at(&spans[3], &l3, "greet"), Some(HighlightKind::Function));
+        assert_eq!(
+            kind_at(&spans[3], &l3, "function"),
+            Some(HighlightKind::Keyword)
+        );
+        assert_eq!(
+            kind_at(&spans[3], &l3, "greet"),
+            Some(HighlightKind::Function)
+        );
         let before = php_doc.parse_stats().full_parses;
         php_doc.set_cursor_line_col(1, 0);
         php_doc.insert_str("$x = 1;\n");
@@ -753,15 +1230,27 @@ mod tests {
         let mut py_doc = Document::from_text_with_language(py, Language::Python);
         let spans = hl.highlight_line_spans(&py_doc, 0..7);
         let l0 = py_doc.line_str(0).unwrap();
-        assert_eq!(kind_at(&spans[0], &l0, "import"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_at(&spans[0], &l0, "import"),
+            Some(HighlightKind::Keyword)
+        );
         let l2 = py_doc.line_str(2).unwrap();
-        assert_eq!(kind_at(&spans[2], &l2, "@decorator"), Some(HighlightKind::Function));
+        assert_eq!(
+            kind_at(&spans[2], &l2, "@decorator"),
+            Some(HighlightKind::Function)
+        );
         let l3 = py_doc.line_str(3).unwrap();
         assert_eq!(kind_at(&spans[3], &l3, "def"), Some(HighlightKind::Keyword));
-        assert_eq!(kind_at(&spans[3], &l3, "greet"), Some(HighlightKind::Function));
+        assert_eq!(
+            kind_at(&spans[3], &l3, "greet"),
+            Some(HighlightKind::Function)
+        );
         assert_eq!(kind_at(&spans[3], &l3, "str"), Some(HighlightKind::Type));
         let l4 = py_doc.line_str(4).unwrap();
-        assert_eq!(kind_at(&spans[4], &l4, "# note"), Some(HighlightKind::Comment));
+        assert_eq!(
+            kind_at(&spans[4], &l4, "# note"),
+            Some(HighlightKind::Comment)
+        );
         let before = py_doc.parse_stats().full_parses;
         py_doc.set_cursor_line_col(1, 0);
         py_doc.insert_str("é\n");
@@ -778,8 +1267,14 @@ mod tests {
         let mut js_doc = Document::from_text_with_language(js, Language::JavaScript);
         let spans = hl.highlight_line_spans(&js_doc, 0..4);
         let l0 = js_doc.line_str(0).unwrap();
-        assert_eq!(kind_at(&spans[0], &l0, "const"), Some(HighlightKind::Keyword));
-        assert_eq!(kind_at(&spans[0], &l0, "add"), Some(HighlightKind::Function));
+        assert_eq!(
+            kind_at(&spans[0], &l0, "const"),
+            Some(HighlightKind::Keyword)
+        );
+        assert_eq!(
+            kind_at(&spans[0], &l0, "add"),
+            Some(HighlightKind::Function)
+        );
         let l1 = js_doc.line_str(1).unwrap();
         assert_eq!(kind_at(&spans[1], &l1, "div"), Some(HighlightKind::Keyword));
         let before = js_doc.parse_stats().full_parses;
@@ -793,7 +1288,10 @@ mod tests {
         let mut ts_doc = Document::from_text_with_language(ts, Language::TypeScript);
         let spans = hl.highlight_line_spans(&ts_doc, 0..3);
         let l0 = ts_doc.line_str(0).unwrap();
-        assert_eq!(kind_at(&spans[0], &l0, "interface"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_at(&spans[0], &l0, "interface"),
+            Some(HighlightKind::Keyword)
+        );
         assert_eq!(kind_at(&spans[0], &l0, "Foo"), Some(HighlightKind::Type));
         assert_eq!(kind_at(&spans[0], &l0, "number"), Some(HighlightKind::Type));
         let before = ts_doc.parse_stats().full_parses;
@@ -807,10 +1305,16 @@ mod tests {
         let mut tsx_doc = Document::from_text_with_language(tsx, Language::Tsx);
         let spans = hl.highlight_line_spans(&tsx_doc, 0..3);
         let l0 = tsx_doc.line_str(0).unwrap();
-        assert_eq!(kind_at(&spans[0], &l0, "type"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_at(&spans[0], &l0, "type"),
+            Some(HighlightKind::Keyword)
+        );
         assert_eq!(kind_at(&spans[0], &l0, "Props"), Some(HighlightKind::Type));
         let l1 = tsx_doc.line_str(1).unwrap();
-        assert_eq!(kind_at(&spans[1], &l1, "section"), Some(HighlightKind::Keyword));
+        assert_eq!(
+            kind_at(&spans[1], &l1, "section"),
+            Some(HighlightKind::Keyword)
+        );
         let before = tsx_doc.parse_stats().full_parses;
         tsx_doc.set_cursor_line_col(0, 0);
         tsx_doc.insert_str("// é🦀\n");
@@ -838,5 +1342,4 @@ mod tests {
             }
         }
     }
-
 }

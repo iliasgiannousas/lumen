@@ -163,7 +163,8 @@ impl SidebarLayout {
 
         let left = metrics.sidebar_rect_px[0].round() as i32;
         let top = top_y_px.round() as i32;
-        let right = ((metrics.sidebar_rect_px[0] + metrics.sidebar_rect_px[2]).round() as i32).max(left);
+        let right =
+            ((metrics.sidebar_rect_px[0] + metrics.sidebar_rect_px[2]).round() as i32).max(left);
         let bottom = (metrics.editor_bottom_y_px.round() as i32).max(top);
 
         Some(Self {
@@ -185,7 +186,13 @@ impl SidebarLayout {
         row_count: usize,
         y_px: f32,
     ) -> Option<usize> {
-        Self::row_at_y_below(metrics, metrics.editor_top_y_px, scroll_offset, row_count, y_px)
+        Self::row_at_y_below(
+            metrics,
+            metrics.editor_top_y_px,
+            scroll_offset,
+            row_count,
+            y_px,
+        )
     }
 
     pub fn row_at_y_below(

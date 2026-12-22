@@ -120,28 +120,84 @@ impl Default for UiConfig {
     }
 }
 
+fn default_theme_preset() -> String {
+    "lumen-amber".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
-    pub canvas_bg: String,
-    pub surface: String,
-    pub border: String,
-    pub text_primary: String,
-    pub text_muted: String,
-    pub accent: String,
-    pub accent_soft: String,
+    #[serde(default = "default_theme_preset")]
+    pub preset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canvas_bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_primary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_muted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_soft: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_keyword: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_string: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_variable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_punctuation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diag_info: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_added: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_deleted: Option<String>,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            canvas_bg: "#0E1015".to_string(),
-            surface: "#161922".to_string(),
-            border: "#242938".to_string(),
-            text_primary: "#E2E8F0".to_string(),
-            text_muted: "#64748B".to_string(),
-            accent: "#F59E0B".to_string(),
-            accent_soft: "#FDE68A".to_string(),
+            preset: default_theme_preset(),
+            canvas_bg: None,
+            surface: None,
+            border: None,
+            text_primary: None,
+            text_muted: None,
+            accent: None,
+            accent_soft: None,
+            syntax_keyword: None,
+            syntax_string: None,
+            syntax_comment: None,
+            syntax_function: None,
+            syntax_type: None,
+            syntax_number: None,
+            syntax_variable: None,
+            syntax_punctuation: None,
+            diag_error: None,
+            diag_warning: None,
+            diag_info: None,
+            diff_added: None,
+            diff_modified: None,
+            diff_deleted: None,
         }
     }
 }
@@ -299,7 +355,12 @@ pub fn config_path() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
     let appdata = std::env::var_os("APPDATA");
-    resolve_config_path_with_env(cfg!(windows), xdg.as_deref(), home.as_deref(), appdata.as_deref())
+    resolve_config_path_with_env(
+        cfg!(windows),
+        xdg.as_deref(),
+        home.as_deref(),
+        appdata.as_deref(),
+    )
 }
 
 pub fn load_config() -> (LumenConfig, Option<String>) {
@@ -353,6 +414,205 @@ pub fn save_config_to_path(config: &LumenConfig, path: &Path) -> io::Result<()> 
     write_atomic(path, toml_text.as_bytes())
 }
 
+pub fn workspace_config_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".lumen").join("config.toml")
+}
+
+pub fn default_workspace_config_toml() -> &'static str {
+    r##"# Lumen Workspace-Local Configuration
+# Safe overrides ([editor], [ui], [theme], [search], [git].diff_markers, [session])
+# always apply. Executable/auto-start keys require trusting this workspace first.
+
+[editor]
+tab_size = 4
+insert_spaces = true
+format_on_save = false
+
+# [theme]
+# preset = "lumen-amber"
+"##
+}
+
+/// Recursively merge `overlay` into `base`.
+/// Tables merge key-by-key; scalars and arrays in `overlay` replace those in `base`.
+pub fn merge_toml_tables(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_map), toml::Value::Table(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) if existing.is_table() && v.is_table() => {
+                        merge_toml_tables(existing, v);
+                    }
+                    _ => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (base_slot, overlay_val) => {
+            *base_slot = overlay_val;
+        }
+    }
+}
+
+/// Remove executable / auto-start keys from a parsed workspace TOML table.
+/// Returns the sorted list of stripped dotted key paths.
+pub fn strip_restricted_workspace_keys(table: &mut toml::Value) -> Vec<String> {
+    let mut stripped = Vec::new();
+    let Some(root) = table.as_table_mut() else {
+        return stripped;
+    };
+
+    if let Some(term) = root.get_mut("terminal").and_then(toml::Value::as_table_mut) {
+        for key in ["shell", "auto_start"] {
+            if term.remove(key).is_some() {
+                stripped.push(format!("terminal.{key}"));
+            }
+        }
+    }
+
+    if let Some(lsp) = root.get_mut("lsp").and_then(toml::Value::as_table_mut) {
+        for key in ["auto_start", "rust_analyzer_path"] {
+            if lsp.remove(key).is_some() {
+                stripped.push(format!("lsp.{key}"));
+            }
+        }
+
+        if let Some(servers) = lsp.get_mut("servers").and_then(toml::Value::as_table_mut) {
+            for (server_name, server_val) in servers.iter_mut() {
+                if let Some(server_tbl) = server_val.as_table_mut() {
+                    for key in ["command", "args", "auto_start", "initialization_options"] {
+                        if server_tbl.remove(key).is_some() {
+                            stripped.push(format!("lsp.servers.{server_name}.{key}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stripped.sort();
+    stripped
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedConfigResult {
+    pub config: LumenConfig,
+    pub global_warning: Option<String>,
+    pub workspace_warning: Option<String>,
+    pub restricted_keys: Vec<String>,
+    pub has_workspace_config: bool,
+}
+
+pub fn load_merged_config(workspace_root: Option<&Path>, is_trusted: bool) -> MergedConfigResult {
+    let global_path = config_path();
+    load_merged_config_from_paths(global_path.as_deref(), workspace_root, is_trusted)
+}
+
+pub fn load_merged_config_from_paths(
+    global_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    is_trusted: bool,
+) -> MergedConfigResult {
+    let mut base_value = toml::Value::try_from(LumenConfig::default())
+        .unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()));
+    let mut global_warning = None;
+
+    if let Some(gpath) = global_path {
+        match fs::read_to_string(gpath) {
+            Ok(contents) => match toml::from_str::<toml::Value>(&contents) {
+                Ok(val) => {
+                    // Validate global TOML against LumenConfig schema before merging.
+                    if let Err(err) = val.clone().try_into::<LumenConfig>() {
+                        global_warning = Some(format!("Invalid config.toml: {err}"));
+                    } else {
+                        merge_toml_tables(&mut base_value, val);
+                    }
+                }
+                Err(err) => {
+                    global_warning = Some(format!("Invalid config.toml: {err}"));
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                global_warning = Some(format!("Failed to read config {}: {err}", gpath.display()));
+            }
+        }
+    }
+
+    let mut workspace_warning = None;
+    let mut restricted_keys = Vec::new();
+    let mut has_workspace_config = false;
+
+    if let Some(ws_root) = workspace_root {
+        let ws_path = workspace_config_path(ws_root);
+        match fs::read_to_string(&ws_path) {
+            Ok(contents) => {
+                has_workspace_config = true;
+                match toml::from_str::<toml::Value>(&contents) {
+                    Ok(mut ws_val) => {
+                        if !is_trusted {
+                            restricted_keys = strip_restricted_workspace_keys(&mut ws_val);
+                        }
+                        let mut candidate = base_value.clone();
+                        merge_toml_tables(&mut candidate, ws_val);
+                        match candidate.clone().try_into::<LumenConfig>() {
+                            Ok(_) => {
+                                base_value = candidate;
+                            }
+                            Err(err) => {
+                                workspace_warning = Some(format!(
+                                    "Invalid .lumen/config.toml (using global config): {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        workspace_warning = Some(format!(
+                            "Invalid .lumen/config.toml (using global config): {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                has_workspace_config = true;
+                workspace_warning = Some(format!("Failed to read .lumen/config.toml: {err}"));
+            }
+        }
+    }
+
+    let mut config = match base_value.try_into::<LumenConfig>() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if global_warning.is_none() {
+                global_warning = Some(format!("Invalid config.toml: {err}"));
+            }
+            LumenConfig::default()
+        }
+    };
+    config.sanitize();
+
+    MergedConfigResult {
+        config,
+        global_warning,
+        workspace_warning,
+        restricted_keys,
+        has_workspace_config,
+    }
+}
+
+pub fn ensure_default_workspace_config_file(workspace_root: &Path) -> io::Result<(PathBuf, bool)> {
+    let path = workspace_config_path(workspace_root);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Ok((path, false)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    write_atomic(&path, default_workspace_config_toml().as_bytes())?;
+    Ok((path, true))
+}
+
 pub fn default_config_toml() -> &'static str {
     r##"# Lumen Editor Configuration
 # Saved changes reload automatically when editing this file in Lumen.
@@ -373,13 +633,32 @@ sidebar_width = 240.0
 show_status_bar = true
 
 [theme]
-canvas_bg = "#0E1015"
-surface = "#161922"
-border = "#242938"
-text_primary = "#E2E8F0"
-text_muted = "#64748B"
-accent = "#F59E0B"
-accent_soft = "#FDE68A"
+# Built-in presets: "lumen-amber", "lumen-slate", "nord-minimal", "gruvbox-dark", "lumen-light",
+# "catppuccin-mocha", "tokyo-night", "dracula", "one-dark", "rose-pine", "solarized-dark",
+# "everforest-dark", "catppuccin-latte", "solarized-light", "gruvbox-light"
+preset = "lumen-amber"
+# Optional hex overrides (any omitted key inherits from the selected preset):
+# canvas_bg = "#0E1015"
+# surface = "#161922"
+# border = "#242938"
+# text_primary = "#E2E8F0"
+# text_muted = "#64748B"
+# accent = "#F59E0B"
+# accent_soft = "#FDE68A"
+# syntax_keyword = "#F59E0B"
+# syntax_string = "#A3E635"
+# syntax_comment = "#64748B"
+# syntax_function = "#38BDF8"
+# syntax_type = "#FDE68A"
+# syntax_number = "#FB923C"
+# syntax_variable = "#E2E8F0"
+# syntax_punctuation = "#94A3B8"
+# diag_error = "#EF4444"
+# diag_warning = "#F59E0B"
+# diag_info = "#94A3B8"
+# diff_added = "#4ADE80"
+# diff_modified = "#F59E0B"
+# diff_deleted = "#EF4444"
 
 [lsp]
 auto_start = false

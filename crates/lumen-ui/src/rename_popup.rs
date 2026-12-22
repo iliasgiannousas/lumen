@@ -8,7 +8,7 @@ const RENAME_MIN_W_LOGICAL: f32 = 160.0;
 const RENAME_H_LOGICAL: f32 = LINE_HEIGHT_LOGICAL + 12.0;
 const RENAME_ERROR_H_LOGICAL: f32 = LINE_HEIGHT_LOGICAL + 2.0;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenamePopupState {
     pub visible: bool,
     pub buffer_id: Option<BufferId>,
@@ -22,25 +22,6 @@ pub struct RenamePopupState {
     pub generation: u64,
     pub pending_prepare: bool,
     pub error: Option<String>,
-}
-
-impl Default for RenamePopupState {
-    fn default() -> Self {
-        Self {
-            visible: false,
-            buffer_id: None,
-            pane_id: 0,
-            target_line: 0,
-            target_utf16_col: 0,
-            replace_range: None,
-            input: String::new(),
-            selection_all: false,
-            cursor_char: 0,
-            generation: 0,
-            pending_prepare: false,
-            error: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +45,7 @@ impl RenamePopupState {
         self.visible
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         buffer_id: BufferId,
@@ -229,7 +211,11 @@ impl RenamePopupState {
         pane_editor_rect_px: [f32; 4],
         scale: f32,
     ) -> RenamePopupLayout {
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let pane_left = pane_editor_rect_px[0];
         let pane_top = pane_editor_rect_px[1];
         let pane_right = pane_editor_rect_px[0] + pane_editor_rect_px[2];
@@ -249,14 +235,19 @@ impl RenamePopupState {
         } else if above_y >= pane_top + margin {
             above_y
         } else {
-            below_y.min(pane_bottom - h_px - margin).max(pane_top + margin)
+            below_y
+                .min(pane_bottom - h_px - margin)
+                .max(pane_top + margin)
         }
         .round();
         let panel_rect_px = [x, y, w_px, h_px];
         let border_rect_px = panel_rect_px;
         let pad_x = 8.0 * scale;
         let text_logical_w = ((w_px - pad_x * 2.0) / scale).max(1.0);
-        let text_origin_px = [x + pad_x, y + ((h_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0)];
+        let text_origin_px = [
+            x + pad_x,
+            y + ((h_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0),
+        ];
         let text_bounds_px = [
             (x + pad_x).round() as i32,
             y.round() as i32,
@@ -266,7 +257,12 @@ impl RenamePopupState {
         let selection_rect_px = if self.selection_all && !self.input.is_empty() {
             let sel_w = (self.input.chars().count() as f32 * MONO_CELL_WIDTH_LOGICAL * scale)
                 .min(text_logical_w * scale);
-            Some([text_origin_px[0], text_origin_px[1], sel_w, LINE_HEIGHT_LOGICAL * scale])
+            Some([
+                text_origin_px[0],
+                text_origin_px[1],
+                sel_w,
+                LINE_HEIGHT_LOGICAL * scale,
+            ])
         } else {
             None
         };

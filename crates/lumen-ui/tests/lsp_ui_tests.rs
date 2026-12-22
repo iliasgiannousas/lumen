@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_core::Document;
 use lumen_ui::editor_view::{
-    EditorView, LINE_HEIGHT_LOGICAL, MONO_CELL_WIDTH_LOGICAL, TEXT_PAD_X_LOGICAL,
-    TOP_PAD_LOGICAL, LspStatus, compute_underline_rect_px, format_status_bar,
-    format_status_bar_with_lsp, resolve_workspace_root, sanitize_single_line_message,
-    virtual_text_fits_viewport,
+    EditorView, LINE_HEIGHT_LOGICAL, LspStatus, MONO_CELL_WIDTH_LOGICAL, TEXT_PAD_X_LOGICAL,
+    TOP_PAD_LOGICAL, compute_underline_rect_px, format_status_bar, format_status_bar_with_lsp,
+    resolve_workspace_root, sanitize_single_line_message, virtual_text_fits_viewport,
 };
 use lumen_ui::theme::{
     DIAG_ERROR, DIAG_INFO, DIAG_VIRTUAL_ERROR, DIAG_VIRTUAL_WARNING, DIAG_WARNING, ThemeColor,
@@ -106,7 +105,8 @@ fn center_on_line_handles_top_middle_bottom_and_hidpi_clamping() {
 
     // Middle centering: line 50 centered in 200px viewport
     view.center_on_line(50, total_lines);
-    let expected_mid = TOP_PAD_LOGICAL + 50.5 * LINE_HEIGHT_LOGICAL - view.editor_height_logical() * 0.5;
+    let expected_mid =
+        TOP_PAD_LOGICAL + 50.5 * LINE_HEIGHT_LOGICAL - view.editor_height_logical() * 0.5;
     assert!((view.scroll_y_logical() - expected_mid).abs() < 1e-4);
     let range = view.visible_line_range(total_lines);
     assert!(range.contains(&50));
@@ -137,7 +137,9 @@ fn compute_underline_rect_px_handles_scaling_clipping_offscreen_and_min_width() 
     let m1 = view_1x.metrics(20);
     let r1 = compute_underline_rect_px(&view_1x, 0, 10.0, 40.0, 20).unwrap();
     assert!((r1[0] - (m1.text_origin_x_px + 10.0)).abs() < 1e-4);
-    assert!((r1[1] - (m1.editor_top_y_px + TOP_PAD_LOGICAL + LINE_HEIGHT_LOGICAL - 2.0)).abs() < 1e-4);
+    assert!(
+        (r1[1] - (m1.editor_top_y_px + TOP_PAD_LOGICAL + LINE_HEIGHT_LOGICAL - 2.0)).abs() < 1e-4
+    );
     assert!((r1[2] - 30.0).abs() < 1e-4);
     assert_eq!(r1[3], 2.0); // 2px physical height at 1x
 
@@ -146,7 +148,11 @@ fn compute_underline_rect_px_handles_scaling_clipping_offscreen_and_min_width() 
     let m2 = view_2x.metrics(20);
     let r2 = compute_underline_rect_px(&view_2x, 1, 5.0, 25.0, 20).unwrap();
     assert!((r2[0] - (m2.text_origin_x_px + 10.0)).abs() < 1e-4);
-    assert!((r2[1] - (m2.editor_top_y_px + (TOP_PAD_LOGICAL + 2.0 * LINE_HEIGHT_LOGICAL) * 2.0 - 4.0)).abs() < 1e-4);
+    assert!(
+        (r2[1] - (m2.editor_top_y_px + (TOP_PAD_LOGICAL + 2.0 * LINE_HEIGHT_LOGICAL) * 2.0 - 4.0))
+            .abs()
+            < 1e-4
+    );
     assert!((r2[2] - 40.0).abs() < 1e-4);
     assert_eq!(r2[3], 4.0); // (2.0 * 2.0).round()
 
@@ -172,7 +178,10 @@ fn compute_underline_rect_px_handles_scaling_clipping_offscreen_and_min_width() 
     assert!((r_vclip[3] - 2.0).abs() < 1e-4);
 
     // Offscreen horizontally (past right edge) and vertically (above/below viewport) -> None
-    assert!(compute_underline_rect_px(&view_2x, 0, avail_logical + 1.0, avail_logical + 20.0, 20).is_none());
+    assert!(
+        compute_underline_rect_px(&view_2x, 0, avail_logical + 1.0, avail_logical + 20.0, 20)
+            .is_none()
+    );
     assert!(compute_underline_rect_px(&view_2x, 15, 0.0, 10.0, 20).is_none());
     view_2x.scroll_by_logical(60.0, 20);
     assert!(compute_underline_rect_px(&view_2x, 0, 0.0, 10.0, 20).is_none());
@@ -198,7 +207,11 @@ fn virtual_text_fits_viewport_and_sanitize_single_line_message() {
     assert!(!virtual_text_fits_viewport(&m, 10.0, f32::INFINITY));
 
     let tiny_view = EditorView::new(10, 300, 1.0);
-    assert!(!virtual_text_fits_viewport(&tiny_view.metrics(10), 0.0, 1.0));
+    assert!(!virtual_text_fits_viewport(
+        &tiny_view.metrics(10),
+        0.0,
+        1.0
+    ));
 
     // sanitize_single_line_message collapses \r/\n/\t runs to single spaces and trims outer spaces
     assert_eq!(
@@ -259,7 +272,11 @@ fn diagnostic_theme_colors_match_hex_spec_and_gpu_conversions() {
         ("DIAG_WARNING", DIAG_WARNING, [0xF5, 0x9E, 0x0B]),
         ("DIAG_INFO", DIAG_INFO, [0x94, 0xA3, 0xB8]),
         ("DIAG_VIRTUAL_ERROR", DIAG_VIRTUAL_ERROR, [0xFC, 0xA5, 0xA5]),
-        ("DIAG_VIRTUAL_WARNING", DIAG_VIRTUAL_WARNING, [0x94, 0xA3, 0xB8]),
+        (
+            "DIAG_VIRTUAL_WARNING",
+            DIAG_VIRTUAL_WARNING,
+            [0x94, 0xA3, 0xB8],
+        ),
     ];
 
     for (name, color, [r, g, b]) in expected {

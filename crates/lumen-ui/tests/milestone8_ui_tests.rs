@@ -31,11 +31,11 @@ fn layout_metrics_terminal_geometry_sidebar_splits_diff_strip_and_clamping() {
     assert!(!hidden.terminal_visible);
     assert_eq!(hidden.panes_bottom_y_px, hidden.editor_bottom_y_px);
     assert_eq!(hidden.terminal_rect_px[3], 0.0);
-    assert_eq!(hidden.panes[0].editor_bottom_y_px, hidden.editor_bottom_y_px);
     assert_eq!(
-        hidden.panes[0].diff_strip[2],
-        GUTTER_DIFF_STRIP_W_LOGICAL
+        hidden.panes[0].editor_bottom_y_px,
+        hidden.editor_bottom_y_px
     );
+    assert_eq!(hidden.panes[0].diff_strip[2], GUTTER_DIFF_STRIP_W_LOGICAL);
     assert_eq!(
         hidden.panes[0].diff_strip[0] + hidden.panes[0].diff_strip[2],
         hidden.panes[0].gutter_border[0]
@@ -57,7 +57,10 @@ fn layout_metrics_terminal_geometry_sidebar_splits_diff_strip_and_clamping() {
         visible.panes_bottom_y_px,
         visible.editor_bottom_y_px - 220.0
     );
-    assert_eq!(visible.panes[0].editor_bottom_y_px, visible.panes_bottom_y_px);
+    assert_eq!(
+        visible.panes[0].editor_bottom_y_px,
+        visible.panes_bottom_y_px
+    );
     assert_eq!(visible.terminal_rect_px[0], visible.sidebar_w_px + 1.0);
     assert_eq!(visible.terminal_rect_px[1], visible.panes_bottom_y_px);
     assert_eq!(visible.terminal_rect_px[3], 220.0);
@@ -72,7 +75,9 @@ fn layout_metrics_terminal_geometry_sidebar_splits_diff_strip_and_clamping() {
     );
 
     let shrunk_editor_h = view.editor_height_logical();
-    assert!((shrunk_editor_h - view.editor_height_logical_for_pane(&visible.panes[0])).abs() < 1e-4);
+    assert!(
+        (shrunk_editor_h - view.editor_height_logical_for_pane(&visible.panes[0])).abs() < 1e-4
+    );
     assert!((full_editor_h - shrunk_editor_h - 220.0).abs() < 1e-4);
 
     // Split panes (Vertical and Horizontal) both shrink cleanly above terminal.
@@ -87,7 +92,10 @@ fn layout_metrics_terminal_geometry_sidebar_splits_diff_strip_and_clamping() {
             assert!(p.editor_bottom_y_px <= split_m.panes_bottom_y_px);
             assert!(p.diff_strip[2] > 0.0);
         }
-        assert_eq!(split_m.panes[1].editor_bottom_y_px, split_m.panes_bottom_y_px);
+        assert_eq!(
+            split_m.panes[1].editor_bottom_y_px,
+            split_m.panes_bottom_y_px
+        );
         let div = split_m.split_divider.expect("split divider");
         assert!(div.line_rect_px[1] + div.line_rect_px[3] <= split_m.panes_bottom_y_px);
     }
@@ -149,26 +157,15 @@ fn terminal_grid_metrics_and_selection_extraction() {
     let mut view = EditorView::new(1280, 720, 1.0);
     view.set_terminal(true, 220.0);
     let m_full = view.metrics(10);
-    let grid_full = TerminalGridMetrics::compute(
-        m_full.terminal_body_rect_px,
-        14.0,
-        20.0,
-        None,
-        1.0,
-    );
+    let grid_full =
+        TerminalGridMetrics::compute(m_full.terminal_body_rect_px, 14.0, 20.0, None, 1.0);
     assert!(grid_full.rows >= 8);
     assert!(grid_full.cols >= 80);
 
     // Toggling sidebar reduces available terminal width & cols without changing rows.
     view.set_sidebar(true, 240.0);
     let m_sb = view.metrics(10);
-    let grid_sb = TerminalGridMetrics::compute(
-        m_sb.terminal_body_rect_px,
-        14.0,
-        20.0,
-        None,
-        1.0,
-    );
+    let grid_sb = TerminalGridMetrics::compute(m_sb.terminal_body_rect_px, 14.0, 20.0, None, 1.0);
     assert_eq!(grid_sb.rows, grid_full.rows);
     assert!(grid_sb.cols < grid_full.cols);
 
@@ -312,8 +309,7 @@ fn status_bar_diff_summary_formatting_and_theme_tokens() {
     assert!(zero_diff.contains("LUMEN | main | untitled"));
     assert!(!zero_diff.contains("+0"));
 
-    let no_branch =
-        format_status_bar_with_git_diff(&doc, None, Some((5, 0, 0)), &lsp, None);
+    let no_branch = format_status_bar_with_git_diff(&doc, None, Some((5, 0, 0)), &lsp, None);
     assert!(!no_branch.contains("+5"));
 
     assert_eq!(DIFF_ADDED.to_srgb_bytes(), [0x4A, 0xDE, 0x80]);

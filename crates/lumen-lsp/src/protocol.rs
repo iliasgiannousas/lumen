@@ -68,11 +68,7 @@ pub fn path_to_uri(path: &Path) -> Result<lsp_types::Uri, LspError> {
     let bytes = unix_like.as_bytes();
     // Preserve Windows drive prefix `/C:` (colon unencoded) while encoding everything else safely.
     let mut idx = 0usize;
-    if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-    {
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         uri_str.push('/');
         uri_str.push(bytes[1] as char);
         uri_str.push(':');
@@ -87,8 +83,11 @@ pub fn path_to_uri(path: &Path) -> Result<lsp_types::Uri, LspError> {
         }
     }
 
-    lsp_types::Uri::from_str(&uri_str)
-        .map_err(|err| LspError(format!("failed to construct LSP Uri from '{uri_str}': {err}")))
+    lsp_types::Uri::from_str(&uri_str).map_err(|err| {
+        LspError(format!(
+            "failed to construct LSP Uri from '{uri_str}': {err}"
+        ))
+    })
 }
 
 pub fn uri_to_path(uri: &lsp_types::Uri) -> Option<PathBuf> {
@@ -359,10 +358,10 @@ pub(crate) fn convert_location_target_col(
     } else {
         None
     };
-    if let Some(text) = doc_text.or(disk_fallback.as_deref()) {
-        if let Some(line_str) = line_at(text, target.line) {
-            target.col = lsp_col_to_char_col(line_str, target.col as u32, encoding);
-        }
+    if let Some(text) = doc_text.or(disk_fallback.as_deref())
+        && let Some(line_str) = line_at(text, target.line)
+    {
+        target.col = lsp_col_to_char_col(line_str, target.col as u32, encoding);
     }
     target
 }

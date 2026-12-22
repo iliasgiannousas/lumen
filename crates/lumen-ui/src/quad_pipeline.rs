@@ -38,6 +38,7 @@ pub struct QuadPipeline {
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
     instance_count: u32,
+    last_screen_size: Option<[f32; 2]>,
 }
 
 impl QuadPipeline {
@@ -122,7 +123,7 @@ impl QuadPipeline {
             cache: None,
         });
 
-        let initial_capacity = 16;
+        let initial_capacity = 256;
         let instance_buffer = Self::create_instance_buffer(device, initial_capacity);
 
         Self {
@@ -132,6 +133,7 @@ impl QuadPipeline {
             instance_buffer,
             instance_capacity: initial_capacity,
             instance_count: 0,
+            last_screen_size: Some([1.0, 1.0]),
         }
     }
 
@@ -152,11 +154,15 @@ impl QuadPipeline {
         screen_height_px: f32,
         instances: &[QuadInstance],
     ) {
-        let uniforms = QuadUniforms {
-            screen_size: [screen_width_px.max(1.0), screen_height_px.max(1.0)],
-            _pad: [0.0, 0.0],
-        };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let screen_size = [screen_width_px.max(1.0), screen_height_px.max(1.0)];
+        if self.last_screen_size != Some(screen_size) {
+            let uniforms = QuadUniforms {
+                screen_size,
+                _pad: [0.0, 0.0],
+            };
+            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            self.last_screen_size = Some(screen_size);
+        }
 
         if instances.len() > self.instance_capacity {
             let new_capacity = instances.len().next_power_of_two();
@@ -174,9 +180,11 @@ impl QuadPipeline {
         if self.instance_count == 0 {
             return;
         }
+        let active_bytes = u64::from(self.instance_count)
+            * std::mem::size_of::<QuadInstance>() as wgpu::BufferAddress;
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+        pass.set_vertex_buffer(0, self.instance_buffer.slice(0..active_bytes));
         pass.draw(0..6, 0..self.instance_count);
     }
 }

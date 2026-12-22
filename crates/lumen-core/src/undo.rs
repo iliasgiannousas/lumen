@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::Selection;
 
 pub const DEFAULT_MAX_HISTORY: usize = 1000;
+pub const DEFAULT_MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub struct UndoHistory {
     undo_stack: VecDeque<Transaction>,
     redo_stack: Vec<Transaction>,
     max_history: usize,
+    max_bytes: usize,
+    undo_bytes: usize,
     current_revision: usize,
     next_revision: usize,
     saved_revision: Option<usize>,
@@ -56,12 +59,29 @@ impl UndoHistory {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_history: max_history.max(1),
+            max_bytes: DEFAULT_MAX_UNDO_BYTES,
+            undo_bytes: 0,
             current_revision: 0,
             next_revision: 0,
             saved_revision: Some(0),
             last_edit_time: None,
             coalesce_allowed: false,
         }
+    }
+
+    /// Sets the total op-text byte cap for the undo stack (oldest evicted,
+    /// but at least one transaction is always kept).
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+
+    fn tx_bytes(tx: &Transaction) -> usize {
+        tx.ops.iter().map(|o| o.text.len()).sum()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -104,15 +124,7 @@ impl UndoHistory {
             selection_after.unwrap_or(cursor_after),
             cursor_after,
         )];
-        self.record_at_with_selections(
-            ops,
-            before,
-            0,
-            after,
-            0,
-            allow_coalesce,
-            now,
-        );
+        self.record_at_with_selections(ops, before, 0, after, 0, allow_coalesce, now);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -150,9 +162,7 @@ impl UndoHistory {
         if ops.is_empty() {
             return;
         }
-        let cursor_before = selections_before
-            .get(primary_before)
-            .map_or(0, |s| s.head);
+        let cursor_before = selections_before.get(primary_before).map_or(0, |s| s.head);
         let cursor_after = selections_after
             .get(primary_after)
             .map_or(cursor_before, |s| s.head);
@@ -184,6 +194,7 @@ impl UndoHistory {
             && last.selections_after.len() <= 1
             && Self::try_coalesce(&mut last.ops[0], &ops[0])
         {
+            self.undo_bytes += ops[0].text.len();
             last.cursor_after = cursor_after;
             last.selections_after = selections_after;
             last.primary_after = primary_after;
@@ -197,6 +208,7 @@ impl UndoHistory {
         let rev_after = self.next_revision;
         self.current_revision = rev_after;
 
+        self.undo_bytes += ops.iter().map(|o| o.text.len()).sum::<usize>();
         self.undo_stack.push_back(Transaction {
             ops,
             cursor_before,
@@ -210,11 +222,19 @@ impl UndoHistory {
             rev_before,
             rev_after,
         });
-        while self.undo_stack.len() > self.max_history {
-            self.undo_stack.pop_front();
-        }
+        self.evict();
         self.last_edit_time = Some(now);
         self.coalesce_allowed = allow_coalesce;
+    }
+
+    fn evict(&mut self) {
+        while self.undo_stack.len() > self.max_history
+            || (self.undo_bytes > self.max_bytes && self.undo_stack.len() > 1)
+        {
+            if let Some(tx) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(Self::tx_bytes(&tx));
+            }
+        }
     }
 
     fn try_coalesce(prev: &mut EditOp, next: &EditOp) -> bool {
@@ -260,6 +280,7 @@ impl UndoHistory {
 
     pub fn undo(&mut self) -> Option<Transaction> {
         let tx = self.undo_stack.pop_back()?;
+        self.undo_bytes = self.undo_bytes.saturating_sub(Self::tx_bytes(&tx));
         self.current_revision = tx.rev_before;
         self.coalesce_allowed = false;
         self.redo_stack.push(tx.clone());
@@ -268,9 +289,11 @@ impl UndoHistory {
 
     pub fn redo(&mut self) -> Option<Transaction> {
         let tx = self.redo_stack.pop()?;
+        self.undo_bytes += Self::tx_bytes(&tx);
         self.current_revision = tx.rev_after;
         self.coalesce_allowed = false;
         self.undo_stack.push_back(tx.clone());
+        self.evict();
         Some(tx)
     }
 
@@ -305,5 +328,53 @@ impl UndoHistory {
 
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()
+    }
+}
+
+#[cfg(test)]
+mod byte_cap_tests {
+    use super::*;
+
+    fn ins(text: &str) -> Vec<EditOp> {
+        vec![EditOp {
+            pos_char: 0,
+            text: text.to_string(),
+            is_insert: true,
+        }]
+    }
+
+    #[test]
+    fn byte_cap_evicts_oldest_but_keeps_one() {
+        let mut h = UndoHistory::new().with_max_bytes(100);
+        for _ in 0..5 {
+            h.record(ins(&"x".repeat(40)), 0, 40, None, None, false);
+        }
+        assert_eq!(h.undo_len(), 2);
+        assert_eq!(h.undo_bytes(), 80);
+        h.record(ins(&"y".repeat(500)), 0, 500, None, None, false);
+        assert_eq!(h.undo_len(), 1);
+        assert_eq!(h.undo_bytes(), 500);
+    }
+
+    #[test]
+    fn byte_accounting_follows_undo_redo() {
+        let mut h = UndoHistory::new();
+        h.record(ins("abc"), 0, 3, None, None, false);
+        h.record(ins("de"), 3, 5, None, None, false);
+        assert_eq!(h.undo_bytes(), 5);
+        h.undo();
+        assert_eq!(h.undo_bytes(), 3);
+        h.redo();
+        assert_eq!(h.undo_bytes(), 5);
+    }
+
+    #[test]
+    fn max_history_still_applies() {
+        let mut h = UndoHistory::with_max_history(3);
+        for _ in 0..10 {
+            h.record(ins("a"), 0, 1, None, None, false);
+        }
+        assert_eq!(h.undo_len(), 3);
+        assert_eq!(h.undo_bytes(), 3);
     }
 }

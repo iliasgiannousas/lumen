@@ -304,10 +304,7 @@ pub fn fetch_git_head_content(file_path: &Path) -> GitHeadResult {
         return empty_res(GitHeadStatus::NotGitRepo);
     };
 
-    let Some(parent_dir) = abs_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    else {
+    let Some(parent_dir) = abs_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return empty_res(GitHeadStatus::NotGitRepo);
     };
 

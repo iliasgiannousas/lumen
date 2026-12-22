@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_core::{Document, FileSearchGroup, FileTree, SearchHit, SplitAxis, TabInfo};
 use lumen_ui::editor_view::{
-    EditorView, FocusTarget, compute_highlight_rect_px_in_pane,
-    compute_underline_rect_px_in_pane,
+    EditorView, FocusTarget, compute_highlight_rect_px_in_pane, compute_underline_rect_px_in_pane,
 };
 use lumen_ui::project_search_ui::{
     ProjectSearchAction, ProjectSearchLayout, ProjectSearchPanelState, SidebarMode,
@@ -108,27 +107,43 @@ fn extreme_window_sizes_and_dpi_3x_in_vertical_and_horizontal_splits_with_sideba
     for &(w, h) in &[(0, 0), (1, 1), (100, 80), (320, 200), (1280, 720)] {
         for &scale in &[1.0, 2.0, 3.0] {
             for &axis in &[SplitAxis::Vertical, SplitAxis::Horizontal] {
-                for &ratio in &[0.0, 0.2, 0.5, 0.8, 1.0, f32::NAN, f32::INFINITY, -f32::INFINITY] {
+                for &ratio in &[
+                    0.0,
+                    0.2,
+                    0.5,
+                    0.8,
+                    1.0,
+                    f32::NAN,
+                    f32::INFINITY,
+                    -f32::INFINITY,
+                ] {
                     for &active_pane in &[0usize, 1] {
                         let mut view = EditorView::new(w, h, scale);
                         view.set_sidebar(true, 240.0);
-                        let m = view.metrics_for_panes(
-                            Some((axis, ratio, active_pane)),
-                            [50, 12000],
-                        );
+                        let m =
+                            view.metrics_for_panes(Some((axis, ratio, active_pane)), [50, 12000]);
 
                         assert_rect_valid(m.sidebar_rect_px, "sidebar_rect_px");
                         assert_rect_valid(m.sidebar_border_rect_px, "sidebar_border_rect_px");
-                        assert_rect_valid(m.sidebar_top_filler_rect_px, "sidebar_top_filler_rect_px");
+                        assert_rect_valid(
+                            m.sidebar_top_filler_rect_px,
+                            "sidebar_top_filler_rect_px",
+                        );
                         assert_rect_valid(m.status_bar_rect_px, "status_bar_rect_px");
                         assert!(m.editor_bottom_y_px >= m.editor_top_y_px);
 
                         for (idx, p) in m.panes.iter().enumerate() {
                             assert_rect_valid(p.pane_rect_px, &format!("pane[{idx}].pane_rect_px"));
                             assert_rect_valid(p.tab_bar, &format!("pane[{idx}].tab_bar"));
-                            assert_rect_valid(p.tab_bar_border, &format!("pane[{idx}].tab_bar_border"));
+                            assert_rect_valid(
+                                p.tab_bar_border,
+                                &format!("pane[{idx}].tab_bar_border"),
+                            );
                             assert_rect_valid(p.gutter, &format!("pane[{idx}].gutter"));
-                            assert_rect_valid(p.gutter_border, &format!("pane[{idx}].gutter_border"));
+                            assert_rect_valid(
+                                p.gutter_border,
+                                &format!("pane[{idx}].gutter_border"),
+                            );
                             assert_rect_valid(p.editor, &format!("pane[{idx}].editor"));
                             assert_rect_valid(p.status_hint, &format!("pane[{idx}].status_hint"));
                             assert!(p.editor_bottom_y_px >= p.editor_top_y_px);
@@ -170,14 +185,14 @@ fn extreme_window_sizes_and_dpi_3x_in_vertical_and_horizontal_splits_with_sideba
                             assert_rect_valid(div.hit_rect_px, "div.hit");
                         }
 
-                        if let Some(sw) = SidebarModeSwitcherLayout::compute(&m, SidebarMode::Search)
+                        if let Some(sw) =
+                            SidebarModeSwitcherLayout::compute(&m, SidebarMode::Search)
                         {
                             assert_rect_valid(sw.bar_rect_px, "sw.bar");
                             assert_bounds_valid(sw.bounds_px, "sw.bounds");
                             let top_y = sw.content_top_y_px();
 
-                            if let Some(sb) =
-                                SidebarLayout::compute_below_y(&tree, &m, None, top_y)
+                            if let Some(sb) = SidebarLayout::compute_below_y(&tree, &m, None, top_y)
                             {
                                 assert_rect_valid(sb.panel_rect_px, "sb.panel");
                                 assert_bounds_valid(sb.bounds_px, "sb.bounds");

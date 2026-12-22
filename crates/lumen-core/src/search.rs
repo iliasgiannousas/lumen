@@ -183,7 +183,10 @@ impl SearchState {
 
         if self.matches.is_empty() {
             self.active_index = None;
-        } else if self.active_index.is_none_or(|idx| idx >= self.matches.len()) {
+        } else if self
+            .active_index
+            .is_none_or(|idx| idx >= self.matches.len())
+        {
             self.active_index = Some(0);
         }
     }

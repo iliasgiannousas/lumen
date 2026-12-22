@@ -198,11 +198,18 @@ mod tests {
         }
         assert_eq!(h.back_len(), NAV_HISTORY_CAP);
         // Oldest entries dropped: top is latest, stepping back never sees f0.
-        assert_eq!(h.peek_back().unwrap().path, PathBuf::from(format!("f{}.rs", NAV_HISTORY_CAP + 24)));
+        assert_eq!(
+            h.peek_back().unwrap().path,
+            PathBuf::from(format!("f{}.rs", NAV_HISTORY_CAP + 24))
+        );
         for i in 0..NAV_HISTORY_CAP {
             let cur = loc("cursor.rs", i * 10);
             let item = h.go_back(cur).unwrap();
-            assert_ne!(item.path, PathBuf::from("f0.rs"), "oldest should have been dropped at {i}");
+            assert_ne!(
+                item.path,
+                PathBuf::from("f0.rs"),
+                "oldest should have been dropped at {i}"
+            );
         }
         assert_eq!(h.forward_len(), NAV_HISTORY_CAP);
     }

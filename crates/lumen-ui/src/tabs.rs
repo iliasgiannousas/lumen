@@ -6,6 +6,78 @@ pub const MIN_TAB_W_LOGICAL: f32 = 64.0;
 pub const PREFERRED_MIN_TAB_W_LOGICAL: f32 = 120.0;
 pub const MAX_TAB_W_LOGICAL: f32 = 200.0;
 pub const TAB_PAD_X_LOGICAL: f32 = 10.0;
+pub const SPLIT_BADGE_PAD_X_LOGICAL: f32 = 8.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitBadgeLayout {
+    pub number: usize,
+    pub label: String,
+    pub rect_px: [f32; 4],
+    pub separator_rect_px: [f32; 4],
+    pub text_origin_px: [f32; 2],
+    pub bounds_px: [i32; 4],
+}
+
+pub fn split_badge_partition(
+    bar_rect_px: [f32; 4],
+    pane_number: Option<usize>,
+    scale_factor: f32,
+) -> (Option<SplitBadgeLayout>, [f32; 4]) {
+    let Some(number) = pane_number else {
+        return (None, bar_rect_px);
+    };
+    let scale = sanitize_scale(scale_factor);
+    let bx = if bar_rect_px[0].is_finite() {
+        bar_rect_px[0]
+    } else {
+        0.0
+    };
+    let by = if bar_rect_px[1].is_finite() {
+        bar_rect_px[1]
+    } else {
+        0.0
+    };
+    let bw = if bar_rect_px[2].is_finite() && bar_rect_px[2] > 0.0 {
+        bar_rect_px[2]
+    } else {
+        0.0
+    };
+    let bh = if bar_rect_px[3].is_finite() && bar_rect_px[3] > 0.0 {
+        bar_rect_px[3]
+    } else {
+        0.0
+    };
+    if bw <= 0.0 || bh <= 0.0 {
+        return (None, [bx, by, bw, bh]);
+    }
+
+    let label = format!("#{number}");
+    let chars = label.chars().count() as f32;
+    let badge_w_logical = chars * MONO_CELL_WIDTH_LOGICAL + 2.0 * SPLIT_BADGE_PAD_X_LOGICAL;
+    let badge_w_px = (badge_w_logical * scale).round().max(1.0);
+    if bw <= badge_w_px {
+        return (None, [bx, by, bw, bh]);
+    }
+
+    let pad_x_px = (SPLIT_BADGE_PAD_X_LOGICAL * scale).round();
+    let text_top_px = by + ((bh - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
+    let text_origin_x = (bx + pad_x_px).min(bx + badge_w_px);
+    let bounds_left_i = bx.round() as i32;
+    let bounds_top_i = by.round() as i32;
+    let bounds_right_i = ((bx + badge_w_px).round() as i32).max(bounds_left_i);
+    let bounds_bottom_i = ((by + bh).round() as i32).max(bounds_top_i);
+
+    let badge = SplitBadgeLayout {
+        number,
+        label,
+        rect_px: [bx, by, badge_w_px, bh],
+        separator_rect_px: [(bx + badge_w_px - 1.0).max(bx), by, 1.0, bh],
+        text_origin_px: [text_origin_x, text_top_px],
+        bounds_px: [bounds_left_i, bounds_top_i, bounds_right_i, bounds_bottom_i],
+    };
+    let tabs_rect_px = [bx + badge_w_px, by, (bw - badge_w_px).max(0.0), bh];
+    (Some(badge), tabs_rect_px)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabItemLayout {
@@ -42,8 +114,16 @@ impl TabBarLayout {
 
     pub fn compute_in_rect(tabs: &[TabInfo], bar_rect_px: [f32; 4], scale_factor: f32) -> Self {
         let scale = sanitize_scale(scale_factor);
-        let bx = if bar_rect_px[0].is_finite() { bar_rect_px[0] } else { 0.0 };
-        let by = if bar_rect_px[1].is_finite() { bar_rect_px[1] } else { 0.0 };
+        let bx = if bar_rect_px[0].is_finite() {
+            bar_rect_px[0]
+        } else {
+            0.0
+        };
+        let by = if bar_rect_px[1].is_finite() {
+            bar_rect_px[1]
+        } else {
+            0.0
+        };
         let bw = if bar_rect_px[2].is_finite() && bar_rect_px[2] > 0.0 {
             bar_rect_px[2]
         } else {
@@ -97,9 +177,7 @@ impl TabBarLayout {
             };
             (0, widths)
         } else {
-            let max_visible = (bar_w_logical / MIN_TAB_W_LOGICAL)
-                .floor()
-                .max(1.0) as usize;
+            let max_visible = (bar_w_logical / MIN_TAB_W_LOGICAL).floor().max(1.0) as usize;
             let count = tabs.len().min(max_visible);
             let active_pos = tabs.iter().position(|t| t.is_active).unwrap_or(0);
             let mut start = active_pos.saturating_sub(count / 2);
@@ -272,10 +350,36 @@ mod tests {
             .collect();
         let layout = TabBarLayout::compute(&tabs, 320.0, 1.0);
         assert_eq!(layout.items.len(), 5);
-        assert!(layout.items.iter().any(|item| item.index == 7 && item.is_active));
+        assert!(
+            layout
+                .items
+                .iter()
+                .any(|item| item.index == 7 && item.is_active)
+        );
         for item in &layout.items {
             assert!(item.rect_px[0] >= 0.0);
             assert!(item.rect_px[0] + item.rect_px[2] <= 320.0);
         }
+    }
+
+    #[test]
+    fn split_badge_partition_reserves_left_badge_only_when_numbered() {
+        let bar = [100.0, 0.0, 400.0, 28.0];
+        let (none_badge, full_rect) = split_badge_partition(bar, None, 1.0);
+        assert!(none_badge.is_none());
+        assert_eq!(full_rect, bar);
+
+        let (badge, tabs_rect) = split_badge_partition(bar, Some(2), 1.0);
+        let badge = badge.expect("badge present");
+        assert_eq!(badge.number, 2);
+        assert_eq!(badge.label, "#2");
+        assert_eq!(badge.rect_px[0], 100.0);
+        assert_eq!(badge.rect_px[3], 28.0);
+        assert_eq!(tabs_rect[0], badge.rect_px[0] + badge.rect_px[2]);
+        assert_eq!(tabs_rect[2], bar[2] - badge.rect_px[2]);
+
+        let (narrow_badge, narrow_rect) = split_badge_partition([0.0, 0.0, 12.0, 28.0], Some(1), 1.0);
+        assert!(narrow_badge.is_none());
+        assert_eq!(narrow_rect, [0.0, 0.0, 12.0, 28.0]);
     }
 }

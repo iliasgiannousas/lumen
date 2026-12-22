@@ -167,27 +167,28 @@ fn parse_inline_markdown(input: &str) -> Vec<HoverSpan> {
 
     while i < len {
         // Inline code span: `code`
-        if chars[i] == '`' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
-                let end = i + 1 + rel_end;
-                let code: String = chars[i + 1..end].iter().collect();
-                flush_plain(&mut plain, &mut spans);
-                spans.push(HoverSpan::InlineCode(code));
-                i = end + 1;
-                continue;
-            }
+        if chars[i] == '`'
+            && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`')
+        {
+            let end = i + 1 + rel_end;
+            let code: String = chars[i + 1..end].iter().collect();
+            flush_plain(&mut plain, &mut spans);
+            spans.push(HoverSpan::InlineCode(code));
+            i = end + 1;
+            continue;
         }
         // Bold: **text**
-        if chars[i] == '*' && i + 1 < len && chars[i + 1] == '*' {
-            if let Some(rel_end) = (i + 2..len.saturating_sub(1))
-                .find(|&k| chars[k] == '*' && chars[k + 1] == '*')
-            {
-                let bold: String = chars[i + 2..rel_end].iter().collect();
-                flush_plain(&mut plain, &mut spans);
-                spans.push(HoverSpan::Bold(bold));
-                i = rel_end + 2;
-                continue;
-            }
+        if chars[i] == '*'
+            && i + 1 < len
+            && chars[i + 1] == '*'
+            && let Some(rel_end) =
+                (i + 2..len.saturating_sub(1)).find(|&k| chars[k] == '*' && chars[k + 1] == '*')
+        {
+            let bold: String = chars[i + 2..rel_end].iter().collect();
+            flush_plain(&mut plain, &mut spans);
+            spans.push(HoverSpan::Bold(bold));
+            i = rel_end + 2;
+            continue;
         }
         // Markdown link: [label](url) -> label
         if chars[i] == '['
@@ -507,10 +508,7 @@ mod tests {
             strip_lsp_snippet("fn ${1:name}($0)"),
             ("fn name()".to_string(), Some(8))
         );
-        assert_eq!(
-            strip_lsp_snippet("$0hello"),
-            ("hello".to_string(), Some(0))
-        );
+        assert_eq!(strip_lsp_snippet("$0hello"), ("hello".to_string(), Some(0)));
         assert_eq!(
             strip_lsp_snippet("foo$1bar"),
             ("foobar".to_string(), Some(3))
@@ -632,5 +630,4 @@ mod tests {
         assert_eq!(sorted[1].name, "alpha");
         assert_eq!(sorted[2].name, "method");
     }
-
 }

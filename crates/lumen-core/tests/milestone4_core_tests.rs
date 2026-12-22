@@ -63,7 +63,6 @@ fn lock_cwd() -> MutexGuard<'static, ()> {
 
 fn assert_buffer_manager_invariants(bm: &BufferManager, pane: &PaneState) {
     assert!(!bm.is_empty());
-    assert!(bm.len() >= 1);
     assert_eq!(bm.buffer_ids().len(), bm.len());
     assert!(!pane.tabs.is_empty());
     assert!(pane.active_tab < pane.tabs.len());
@@ -195,9 +194,7 @@ fn buffer_manager_open_or_focus_dedup_and_error_handling() {
     assert_eq!(bm.len(), 2);
 
     // Introduce unsaved edits in foo.rs; deduplication must preserve them.
-    bm.get_mut(foo_id)
-        .unwrap()
-        .insert_str("// unsaved edit\n");
+    bm.get_mut(foo_id).unwrap().insert_str("// unsaved edit\n");
     assert!(bm.get(foo_id).unwrap().is_dirty());
     let expected_text = bm.get(foo_id).unwrap().text();
 
@@ -245,10 +242,7 @@ fn buffer_manager_open_or_focus_dedup_and_error_handling() {
     assert_eq!(bm.buffer_ids(), before_ids.as_slice());
     assert_eq!(pane.active_tab, before_active);
     assert_eq!(pane.active_buffer_id(), before_active_id);
-    assert_eq!(
-        bm.tab_infos_for(&pane.tabs, pane.active_tab),
-        before_infos
-    );
+    assert_eq!(bm.tab_infos_for(&pane.tabs, pane.active_tab), before_infos);
     assert_buffer_manager_invariants(&bm, &pane);
 }
 
@@ -283,7 +277,9 @@ fn buffer_manager_close_tabs_middle_last_and_single_replacement() {
         .expect("close middle tab");
     assert_eq!(removed_mid, a_id);
     assert!(!layout.is_buffer_open_anywhere(a_id));
-    let closed_a_doc = bm.close_buffer(a_id).expect("close a.rs from BufferManager");
+    let closed_a_doc = bm
+        .close_buffer(a_id)
+        .expect("close a.rs from BufferManager");
     assert_eq!(closed_a_doc.path(), Some(a_path.as_path()));
     assert_eq!(layout.active_pane().active_tab, 1);
     assert_eq!(layout.active_buffer_id(), b_id);
@@ -642,14 +638,20 @@ fn search_state_multiline_query_fallback() {
     assert_eq!(search.counter_label(), "1/2");
 
     let m0: MatchSpan = search.matches()[0];
-    assert_eq!(rope.slice(m0.char_start..m0.char_end).to_string(), "CAFÉ\n🦀");
+    assert_eq!(
+        rope.slice(m0.char_start..m0.char_end).to_string(),
+        "CAFÉ\n🦀"
+    );
     assert_eq!(m0.line, 1);
     assert_eq!(m0.col_start, 0);
     // Clamped to end of starting line when match spans a line boundary.
     assert_eq!(m0.col_end, rope.line_to_char(2) - rope.line_to_char(1));
 
     let m1: MatchSpan = search.matches()[1];
-    assert_eq!(rope.slice(m1.char_start..m1.char_end).to_string(), "café\n🦀");
+    assert_eq!(
+        rope.slice(m1.char_start..m1.char_end).to_string(),
+        "café\n🦀"
+    );
     assert_eq!(m1.line, 3);
     assert_eq!(m1.col_start, 0);
     assert_eq!(m1.col_end, rope.line_to_char(4) - rope.line_to_char(3));

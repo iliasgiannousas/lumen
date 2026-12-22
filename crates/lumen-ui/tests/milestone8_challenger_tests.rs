@@ -32,10 +32,7 @@ fn terminal_layout_split_panes_extreme_viewports_and_clipping() {
                     let single = view.metrics(200);
                     assert!(single.terminal_visible);
                     assert!(single.panes_bottom_y_px >= single.editor_top_y_px);
-                    assert_eq!(
-                        single.panes[0].editor_bottom_y_px,
-                        single.panes_bottom_y_px
-                    );
+                    assert_eq!(single.panes[0].editor_bottom_y_px, single.panes_bottom_y_px);
                     assert!(
                         (view.editor_height_logical()
                             - view.editor_height_logical_for_pane(&single.panes[0]))
@@ -107,7 +104,9 @@ fn terminal_layout_split_panes_extreme_viewports_and_clipping() {
     let mut view = EditorView::new(1280, 720, 1.0);
     view.set_terminal(true, 220.0);
     let m = view.metrics_for_panes(Some((SplitAxis::Horizontal, 0.5, 0)), [50, 50]);
-    let at_half = m.split_ratio_from_cursor(500.0, m.panes_bottom_y_px * 0.5).unwrap();
+    let at_half = m
+        .split_ratio_from_cursor(500.0, m.panes_bottom_y_px * 0.5)
+        .unwrap();
     assert!((at_half - 0.5).abs() < 1e-4);
     assert!(m.terminal_height_from_cursor(f32::NAN).is_none());
     assert!(m.terminal_height_from_cursor(f32::INFINITY).is_none());
@@ -140,7 +139,11 @@ fn terminal_grid_metrics_nonfinite_sanitization_and_hit_testing() {
         normal.pixel_to_cell_clamped(10.0 + 300.0, 20.0 + 50.0),
         None
     );
-    assert!(normal.pixel_to_cell_clamped(10.0 + 299.5, 20.0 + 199.5).is_some());
+    assert!(
+        normal
+            .pixel_to_cell_clamped(10.0 + 299.5, 20.0 + 199.5)
+            .is_some()
+    );
 }
 
 #[test]
@@ -209,7 +212,10 @@ fn terminal_selection_tricky_slice_columns_edge_cases() {
     cluster_screen.process_bytes("👍\u{FE0F}z\r\na\u{200D}bz\r\n👩\u{200D}🔬q".as_bytes());
     let cluster_snap = cluster_screen.snapshot_visible_rows();
     let r0_full = TerminalSelection::extract_selected_text(&cluster_snap, ((0, 0), (0, 24)));
-    assert!(r0_full.ends_with('z') && r0_full.contains('👍'), "row0={r0_full:?}");
+    assert!(
+        r0_full.ends_with('z') && r0_full.contains('👍'),
+        "row0={r0_full:?}"
+    );
     let r1_full = TerminalSelection::extract_selected_text(&cluster_snap, ((1, 0), (1, 24)));
     assert!(r1_full.ends_with('z'), "row1={r1_full:?}");
     let r2_full = TerminalSelection::extract_selected_text(&cluster_snap, ((2, 0), (2, 24)));

@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use lsp_types::{
-    CodeActionOrCommand, CompletionItem, CompletionItemKind,
-    CompletionResponse, CompletionTextEdit, DocumentChangeOperation, DocumentChanges,
-    DocumentSymbol, DocumentSymbolResponse, Documentation, Hover, HoverContents, Location,
-    MarkupContent, MarkedString, OneOf, PrepareRenameResponse, Range, ResourceOp,
-    SymbolInformation, SymbolKind, TextDocumentEdit, TextEdit, WorkspaceEdit,
+    CodeActionOrCommand, CompletionItem, CompletionItemKind, CompletionResponse,
+    CompletionTextEdit, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
+    DocumentSymbolResponse, Documentation, Hover, HoverContents, Location, MarkedString,
+    MarkupContent, OneOf, PrepareRenameResponse, Range, ResourceOp, SymbolInformation, SymbolKind,
+    TextDocumentEdit, TextEdit, WorkspaceEdit,
 };
 
 use lumen_core::{
@@ -73,9 +73,7 @@ pub fn completion_kind_tag(kind: Option<CompletionItemKind>) -> (&'static str, &
     };
     if kind == CompletionItemKind::FUNCTION {
         ("fn", "function")
-    } else if kind == CompletionItemKind::METHOD {
-        ("mt", "function")
-    } else if kind == CompletionItemKind::CONSTRUCTOR {
+    } else if kind == CompletionItemKind::METHOD || kind == CompletionItemKind::CONSTRUCTOR {
         ("mt", "function")
     } else if kind == CompletionItemKind::STRUCT {
         ("st", "type")
@@ -130,16 +128,11 @@ fn normalize_completion_item(item: CompletionItem) -> CompletionCandidate {
     let is_snippet = item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET);
 
     let (insert_text, text_edit_range) = match item.text_edit {
-        Some(CompletionTextEdit::Edit(edit)) => {
-            (edit.new_text, Some(RangeDto::from(edit.range)))
-        }
+        Some(CompletionTextEdit::Edit(edit)) => (edit.new_text, Some(RangeDto::from(edit.range))),
         Some(CompletionTextEdit::InsertAndReplace(edit)) => {
             (edit.new_text, Some(RangeDto::from(edit.replace)))
         }
-        None => (
-            item.insert_text.unwrap_or_else(|| label.clone()),
-            None,
-        ),
+        None => (item.insert_text.unwrap_or_else(|| label.clone()), None),
     };
 
     CompletionCandidate {
@@ -309,8 +302,8 @@ pub fn parse_prepare_rename_response_value(
     if value.is_null() {
         return Ok(None);
     }
-    let parsed: PrepareRenameResponse =
-        serde_json::from_value(value).map_err(|err| format!("invalid prepareRename response: {err}"))?;
+    let parsed: PrepareRenameResponse = serde_json::from_value(value)
+        .map_err(|err| format!("invalid prepareRename response: {err}"))?;
     parse_prepare_rename_response(Some(parsed))
 }
 
@@ -399,9 +392,7 @@ pub fn parse_workspace_edit(edit: &WorkspaceEdit) -> Result<ParsedWorkspaceEdit,
     })
 }
 
-pub fn parse_workspace_edit_value(
-    value: serde_json::Value,
-) -> Result<ParsedWorkspaceEdit, String> {
+pub fn parse_workspace_edit_value(value: serde_json::Value) -> Result<ParsedWorkspaceEdit, String> {
     if value.is_null() {
         return Ok(ParsedWorkspaceEdit::default());
     }
@@ -473,9 +464,7 @@ fn doc_symbol_to_node(sym: &DocumentSymbol, container: &str) -> OutlineSymbolNod
     OutlineSymbolNode::new(document_symbol_to_outline(sym, container), children)
 }
 
-pub fn parse_document_symbols_response(
-    resp: Option<DocumentSymbolResponse>,
-) -> Vec<OutlineSymbol> {
+pub fn parse_document_symbols_response(resp: Option<DocumentSymbolResponse>) -> Vec<OutlineSymbol> {
     match resp {
         None => Vec::new(),
         Some(DocumentSymbolResponse::Nested(symbols)) => {
@@ -488,26 +477,28 @@ pub fn parse_document_symbols_response(
         Some(DocumentSymbolResponse::Flat(symbols)) => {
             let mut out: Vec<OutlineSymbol> = symbols
                 .into_iter()
-                .map(|SymbolInformation {
-                     name,
-                     kind,
-                     location,
-                     container_name,
-                     ..
-                 }| {
-                    let (kind_tag, kind_group) = symbol_kind_tag(kind);
-                    OutlineSymbol {
-                        name,
-                        container_name: container_name.unwrap_or_default(),
-                        kind_tag: kind_tag.to_string(),
-                        kind_group: kind_group.to_string(),
-                        line: location.range.start.line as usize,
-                        utf16_col: location.range.start.character,
-                        end_line: location.range.end.line as usize,
-                        end_utf16_col: location.range.end.character,
-                        depth: 0,
-                    }
-                })
+                .map(
+                    |SymbolInformation {
+                         name,
+                         kind,
+                         location,
+                         container_name,
+                         ..
+                     }| {
+                        let (kind_tag, kind_group) = symbol_kind_tag(kind);
+                        OutlineSymbol {
+                            name,
+                            container_name: container_name.unwrap_or_default(),
+                            kind_tag: kind_tag.to_string(),
+                            kind_group: kind_group.to_string(),
+                            line: location.range.start.line as usize,
+                            utf16_col: location.range.start.character,
+                            end_line: location.range.end.line as usize,
+                            end_utf16_col: location.range.end.character,
+                            depth: 0,
+                        }
+                    },
+                )
                 .collect();
             sort_outline_symbols(&mut out);
             out
@@ -521,8 +512,8 @@ pub fn parse_document_symbols_response_value(
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let resp: DocumentSymbolResponse =
-        serde_json::from_value(value).map_err(|err| format!("invalid documentSymbol response: {err}"))?;
+    let resp: DocumentSymbolResponse = serde_json::from_value(value)
+        .map_err(|err| format!("invalid documentSymbol response: {err}"))?;
     Ok(parse_document_symbols_response(Some(resp)))
 }
 
@@ -574,8 +565,8 @@ fn code_action_item_from_value(
     if value.is_null() {
         return Ok(None);
     }
-    let parsed: CodeActionOrCommand = serde_json::from_value(value)
-        .map_err(|err| format!("invalid codeAction item: {err}"))?;
+    let parsed: CodeActionOrCommand =
+        serde_json::from_value(value).map_err(|err| format!("invalid codeAction item: {err}"))?;
     match parsed {
         CodeActionOrCommand::Command(command) => {
             let title = command.title.clone();
@@ -677,8 +668,8 @@ pub fn parse_formatting_response_value(
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let edits: Vec<TextEdit> =
-        serde_json::from_value(value).map_err(|err| format!("invalid formatting response: {err}"))?;
+    let edits: Vec<TextEdit> = serde_json::from_value(value)
+        .map_err(|err| format!("invalid formatting response: {err}"))?;
     Ok(edits.iter().map(text_edit_to_utf16).collect())
 }
 
@@ -686,9 +677,7 @@ pub fn parse_formatting_response_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsp_types::{
-        CompletionList, InsertReplaceEdit, InsertTextFormat, Position, TextEdit,
-    };
+    use lsp_types::{CompletionList, InsertReplaceEdit, InsertTextFormat, Position, TextEdit};
 
     #[test]
     fn completion_array_and_list_parsing_caps_and_sorts() {
@@ -861,10 +850,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(r3.range, None);
-        assert!(parse_prepare_rename_response(Some(PrepareRenameResponse::DefaultBehavior {
-            default_behavior: false
-        }))
-        .is_err());
+        assert!(
+            parse_prepare_rename_response(Some(PrepareRenameResponse::DefaultBehavior {
+                default_behavior: false
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -872,8 +863,20 @@ mod tests {
         assert!(parse_references_response(None).is_empty());
         let uri = crate::path_to_uri(std::path::Path::new("/tmp/a.rs")).unwrap();
         let locs = vec![
-            Location::new(uri.clone(), lsp_types::Range::new(lsp_types::Position::new(2, 4), lsp_types::Position::new(2, 8))),
-            Location::new(uri, lsp_types::Range::new(lsp_types::Position::new(5, 1), lsp_types::Position::new(5, 2))),
+            Location::new(
+                uri.clone(),
+                lsp_types::Range::new(
+                    lsp_types::Position::new(2, 4),
+                    lsp_types::Position::new(2, 8),
+                ),
+            ),
+            Location::new(
+                uri,
+                lsp_types::Range::new(
+                    lsp_types::Position::new(5, 1),
+                    lsp_types::Position::new(5, 2),
+                ),
+            ),
         ];
         let parsed = parse_references_response(Some(locs));
         assert_eq!(parsed.len(), 2);
@@ -892,6 +895,7 @@ mod tests {
             range: Range::new(Position::new(0, 1), Position::new(0, 2)),
             new_text: "x".to_string(),
         };
+        #[allow(clippy::mutable_key_type)]
         let mut changes = std::collections::HashMap::new();
         changes.insert(uri.clone(), vec![text_edit.clone()]);
         let edit = WorkspaceEdit {
@@ -932,9 +936,7 @@ mod tests {
 
     #[test]
     fn document_symbol_nested_and_flat_parsing() {
-        use lsp_types::{
-            DocumentSymbol, Location, Position, Range, SymbolInformation, SymbolKind,
-        };
+        use lsp_types::{DocumentSymbol, Location, Position, Range, SymbolInformation, SymbolKind};
         let range = Range::new(Position::new(1, 0), Position::new(3, 0));
         let sel = Range::new(Position::new(1, 4), Position::new(1, 7));
         let nested = DocumentSymbol {
@@ -956,7 +958,8 @@ mod tests {
                 children: None,
             }]),
         };
-        let parsed = parse_document_symbols_response(Some(DocumentSymbolResponse::Nested(vec![nested])));
+        let parsed =
+            parse_document_symbols_response(Some(DocumentSymbolResponse::Nested(vec![nested])));
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].kind_tag, "st");
         assert_eq!(parsed[1].container_name, "Type");
@@ -973,7 +976,10 @@ mod tests {
                 kind: SymbolKind::FUNCTION,
                 tags: None,
                 deprecated: None,
-                location: Location::new(uri.clone(), Range::new(Position::new(5, 0), Position::new(5, 2))),
+                location: Location::new(
+                    uri.clone(),
+                    Range::new(Position::new(5, 0), Position::new(5, 2)),
+                ),
                 container_name: Some("Mod".to_string()),
             },
             SymbolInformation {
@@ -1038,8 +1044,16 @@ mod tests {
 
     #[test]
     fn formatting_response_null_empty_multi_edit_and_error() {
-        assert!(parse_formatting_response_value(serde_json::Value::Null).unwrap().is_empty());
-        assert!(parse_formatting_response_value(serde_json::json!([])).unwrap().is_empty());
+        assert!(
+            parse_formatting_response_value(serde_json::Value::Null)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_formatting_response_value(serde_json::json!([]))
+                .unwrap()
+                .is_empty()
+        );
         let edits = parse_formatting_response_value(serde_json::json!([
             { "range": { "start": { "line": 0, "character": 1 }, "end": { "line": 0, "character": 2 } }, "newText": "a" },
             { "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 3 } }, "newText": "b" }
@@ -1050,5 +1064,4 @@ mod tests {
         assert_eq!(edits[1].end_utf16, 3);
         assert!(parse_formatting_response_value(serde_json::json!({"bad": true})).is_err());
     }
-
 }

@@ -94,10 +94,7 @@ where
     F: FnMut() -> bool,
     P: FnMut(&[FileSearchGroup], bool),
 {
-    if options.query.is_empty()
-        || options.max_total_matches == 0
-        || options.max_per_file == 0
-    {
+    if options.query.is_empty() || options.max_total_matches == 0 || options.max_per_file == 0 {
         return Ok(SearchReport::default());
     }
 
@@ -247,11 +244,7 @@ where
 {
     type Error = io::Error;
 
-    fn matched(
-        &mut self,
-        _searcher: &Searcher,
-        mat: &SinkMatch<'_>,
-    ) -> Result<bool, Self::Error> {
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         if (self.cancel_check)() {
             *self.cancelled = true;
             return Ok(false);

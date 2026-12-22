@@ -2,8 +2,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 use lumen_core::{
-    CommandId, CommandMatch, CommandMatcher, OutlineSymbol, SearchMatch, WorkspaceIndex,
-    parse_line_col_target,
+    CommandId, CommandMatch, CommandMatcher, OutlineSymbol, SearchMatch, ThemePresetInfo,
+    WorkspaceIndex, list_theme_presets, parse_line_col_target,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -27,6 +27,7 @@ pub enum PaletteMode {
     Commands,
     GoToLine,
     Symbols,
+    Themes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,14 +36,11 @@ pub enum PaletteAction {
     Redraw,
     OpenFile(PathBuf),
     ExecuteCommand(CommandId),
-    GoToLine {
-        line: usize,
-        col: Option<usize>,
-    },
-    OpenSymbol {
-        line: usize,
-        col_utf16: u32,
-    },
+    GoToLine { line: usize, col: Option<usize> },
+    OpenSymbol { line: usize, col_utf16: u32 },
+    PreviewTheme(&'static str),
+    CommitTheme(&'static str),
+    RevertTheme,
     Closed,
 }
 
@@ -69,6 +67,7 @@ pub struct PaletteState {
     allow_gt_mode_switch: bool,
     file_matches: Vec<SearchMatch>,
     command_matches: Vec<CommandMatch>,
+    theme_matches: Vec<&'static ThemePresetInfo>,
     symbols: Vec<OutlineSymbol>,
     symbol_matches: Vec<usize>,
     symbols_loading: bool,
@@ -86,11 +85,18 @@ impl fmt::Debug for PaletteState {
             .field("mode", &self.mode)
             .field("query", &self.query)
             .field("entered_commands_via_gt", &self.entered_commands_via_gt)
-            .field("entered_goto_line_via_colon", &self.entered_goto_line_via_colon)
+            .field(
+                "entered_goto_line_via_colon",
+                &self.entered_goto_line_via_colon,
+            )
             .field("entered_symbols_via_at", &self.entered_symbols_via_at)
             .field("allow_gt_mode_switch", &self.allow_gt_mode_switch)
             .field("file_matches", &self.file_matches)
             .field("command_matches", &self.command_matches)
+            .field(
+                "theme_matches",
+                &self.theme_matches.iter().map(|t| t.id).collect::<Vec<_>>(),
+            )
             .field("symbol_matches", &self.symbol_matches)
             .field("selected", &self.selected)
             .field("scroll_offset", &self.scroll_offset)
@@ -111,6 +117,7 @@ impl Clone for PaletteState {
             allow_gt_mode_switch: self.allow_gt_mode_switch,
             file_matches: self.file_matches.clone(),
             command_matches: self.command_matches.clone(),
+            theme_matches: self.theme_matches.clone(),
             symbols: self.symbols.clone(),
             symbol_matches: self.symbol_matches.clone(),
             symbols_loading: self.symbols_loading,
@@ -141,6 +148,7 @@ impl PaletteState {
             allow_gt_mode_switch: true,
             file_matches: Vec::new(),
             command_matches: Vec::new(),
+            theme_matches: Vec::new(),
             symbols: Vec::new(),
             symbol_matches: Vec::new(),
             symbols_loading: false,
@@ -180,6 +188,14 @@ impl PaletteState {
 
     pub fn command_matches(&self) -> &[CommandMatch] {
         &self.command_matches
+    }
+
+    pub fn theme_matches(&self) -> &[&'static ThemePresetInfo] {
+        &self.theme_matches
+    }
+
+    pub fn selected_theme(&self) -> Option<&'static ThemePresetInfo> {
+        self.theme_matches.get(self.selected).copied()
     }
 
     pub fn symbol_matches(&self) -> &[usize] {
@@ -234,7 +250,7 @@ impl PaletteState {
             PaletteMode::Commands => self.entered_commands_via_gt,
             PaletteMode::GoToLine => self.entered_goto_line_via_colon,
             PaletteMode::Symbols => self.entered_symbols_via_at,
-            PaletteMode::Files => false,
+            PaletteMode::Files | PaletteMode::Themes => false,
         }
     }
 
@@ -245,7 +261,8 @@ impl PaletteState {
     pub fn goto_line_hint(&self, total_lines: usize) -> (String, bool) {
         let bounds = total_lines.max(1);
         let text = format!("Lines: 1..{bounds}  (line or line:col)");
-        let is_invalid = !self.query.trim().is_empty() && parse_line_col_target(&self.query).is_err();
+        let is_invalid =
+            !self.query.trim().is_empty() && parse_line_col_target(&self.query).is_err();
         (text, is_invalid)
     }
 
@@ -255,6 +272,7 @@ impl PaletteState {
             PaletteMode::Commands => self.command_matches.len(),
             PaletteMode::GoToLine => 0,
             PaletteMode::Symbols => self.symbol_matches.len(),
+            PaletteMode::Themes => self.theme_matches.len(),
         }
     }
 
@@ -292,6 +310,10 @@ impl PaletteState {
         self.entered_goto_line_via_colon = false;
         self.entered_symbols_via_at = false;
         self.symbols_loading = false;
+        self.file_matches = Vec::new();
+        self.command_matches = Vec::new();
+        self.theme_matches = Vec::new();
+        self.symbol_matches = Vec::new();
     }
 
     pub fn toggle_mode(
@@ -358,9 +380,22 @@ impl PaletteState {
         (start, &self.symbol_matches[start..end])
     }
 
+    pub fn visible_theme_window(&self, max_rows: usize) -> (usize, &[&'static ThemePresetInfo]) {
+        if self.theme_matches.is_empty() {
+            return (0, &[]);
+        }
+        let (start, end) = self.window_range(self.theme_matches.len(), max_rows);
+        (start, &self.theme_matches[start..end])
+    }
+
     pub fn handle_escape(&mut self) -> PaletteAction {
+        let was_themes = self.mode == PaletteMode::Themes;
         self.close();
-        PaletteAction::Closed
+        if was_themes {
+            PaletteAction::RevertTheme
+        } else {
+            PaletteAction::Closed
+        }
     }
 
     pub fn handle_move_up(&mut self) -> PaletteAction {
@@ -370,6 +405,11 @@ impl PaletteState {
         if self.selected > 0 {
             self.selected -= 1;
             self.ensure_selected_in_view(self.visible_rows_limit);
+        }
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
         }
         PaletteAction::Redraw
     }
@@ -382,6 +422,11 @@ impl PaletteState {
         if self.selected + 1 < count {
             self.selected += 1;
             self.ensure_selected_in_view(self.visible_rows_limit);
+        }
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
         }
         PaletteAction::Redraw
     }
@@ -415,6 +460,10 @@ impl PaletteState {
                 }
                 None => return PaletteAction::None,
             },
+            PaletteMode::Themes => self
+                .selected_theme()
+                .map(|preset| PaletteAction::CommitTheme(preset.id))
+                .unwrap_or(PaletteAction::RevertTheme),
         };
         self.close();
         action
@@ -439,6 +488,11 @@ impl PaletteState {
             return PaletteAction::None;
         }
         self.refresh_matches(index);
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
+        }
         PaletteAction::Redraw
     }
 
@@ -491,6 +545,11 @@ impl PaletteState {
 
         self.query.push_str(&filtered);
         self.refresh_matches(index);
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
+        }
         PaletteAction::Redraw
     }
 
@@ -529,8 +588,7 @@ impl PaletteState {
         } else {
             count.min(max_rows).max(1)
         };
-        let panel_h_logical =
-            PALETTE_CHROME_LOGICAL + displayed_rows as f32 * LINE_HEIGHT_LOGICAL;
+        let panel_h_logical = PALETTE_CHROME_LOGICAL + displayed_rows as f32 * LINE_HEIGHT_LOGICAL;
 
         let panel_x_px = (x_logical * scale).round();
         let panel_y_px = (y_logical * scale).round();
@@ -607,8 +665,7 @@ impl PaletteState {
                 if query.is_empty() {
                     self.symbol_matches = (0..self.symbols.len()).collect();
                 } else {
-                    let pattern =
-                        Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+                    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
                     let mut matcher = Matcher::new(Config::DEFAULT);
                     let mut haystack = Vec::new();
                     let mut scored: Vec<(usize, u32)> = Vec::new();
@@ -625,6 +682,28 @@ impl PaletteState {
                     }
                     scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     self.symbol_matches = scored.into_iter().map(|(idx, _)| idx).collect();
+                }
+            }
+            PaletteMode::Themes => {
+                let query = self.query.trim();
+                let presets = list_theme_presets();
+                if query.is_empty() {
+                    self.theme_matches = presets.iter().collect();
+                } else {
+                    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+                    let mut matcher = Matcher::new(Config::DEFAULT);
+                    let mut haystack = Vec::new();
+                    let mut scored: Vec<(&'static ThemePresetInfo, u32)> = Vec::new();
+                    for preset in presets {
+                        let tag = if preset.is_light { "light" } else { "dark" };
+                        let label = format!("{} {} {}", preset.display_name, preset.id, tag);
+                        let hay = Utf32Str::new(&label, &mut haystack);
+                        if let Some(score) = pattern.score(hay, &mut matcher) {
+                            scored.push((preset, score));
+                        }
+                    }
+                    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(b.0.id)));
+                    self.theme_matches = scored.into_iter().map(|(p, _)| p).collect();
                 }
             }
         }
@@ -674,5 +753,46 @@ fn sanitize_scale(scale_factor: f32) -> f32 {
         1.0
     } else {
         scale_factor.clamp(0.1, 16.0)
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn close_clears_match_vectors() {
+        let mut p = PaletteState::new();
+        p.symbol_matches = vec![0, 1, 2];
+        p.theme_matches = list_theme_presets().iter().collect();
+        p.open = true;
+        p.close();
+        assert!(!p.open);
+        assert!(p.symbol_matches.is_empty());
+        assert!(p.theme_matches.is_empty());
+        assert!(p.file_matches.is_empty());
+        assert!(p.command_matches.is_empty());
+    }
+
+    #[test]
+    fn themes_mode_preview_commit_revert() {
+        let mut index = WorkspaceIndex::new(PathBuf::from("."));
+        let mut p = PaletteState::new();
+        p.open(PaletteMode::Themes, &mut index);
+        assert_eq!(p.theme_matches().len(), 15);
+        assert_eq!(p.selected_theme().unwrap().id, "lumen-amber");
+
+        let act = p.handle_move_down();
+        assert_eq!(act, PaletteAction::PreviewTheme("lumen-slate"));
+
+        let act = p.handle_escape();
+        assert_eq!(act, PaletteAction::RevertTheme);
+        assert!(!p.is_open());
+
+        p.open(PaletteMode::Themes, &mut index);
+        p.handle_move_down();
+        let act = p.handle_enter();
+        assert_eq!(act, PaletteAction::CommitTheme("lumen-slate"));
+        assert!(!p.is_open());
     }
 }

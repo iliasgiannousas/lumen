@@ -37,6 +37,76 @@ pub enum FocusTarget {
     Search,
     Palette,
     Terminal,
+    WorkspaceTerminal,
+    PaneChooser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChooserLayout {
+    pub pane_rect_px: [f32; 4],
+    pub card_rect_px: [f32; 4],
+    pub title_rect_px: [f32; 4],
+    pub options: [[f32; 4]; 2],
+    pub hint_rect_px: [f32; 4],
+}
+
+impl ChooserLayout {
+    pub fn compute(pane_rect_px: [f32; 4], scale_factor: f32) -> Self {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let [px, py, pw, ph] = pane_rect_px;
+        let pw = pw.max(0.0);
+        let ph = ph.max(0.0);
+
+        let max_card_w = (pw - 24.0 * scale).max(0.0);
+        let max_card_h = (ph - 24.0 * scale).max(0.0);
+        let card_w = (320.0 * scale).min(max_card_w);
+        let card_h = (176.0 * scale).min(max_card_h);
+        let card_x = px + ((pw - card_w) * 0.5).max(0.0);
+        let card_y = py + ((ph - card_h) * 0.5).max(0.0);
+
+        let pad_x = (16.0 * scale).min(card_w * 0.1);
+        let pad_y = (14.0 * scale).min(card_h * 0.1);
+        let inner_x = card_x + pad_x;
+        let inner_w = (card_w - 2.0 * pad_x).max(0.0);
+
+        let title_h = (22.0 * scale).min(card_h * 0.2);
+        let hint_h = (18.0 * scale).min(card_h * 0.16);
+        let gap = (8.0 * scale).min(card_h * 0.06);
+
+        let title_rect_px = [inner_x, card_y + pad_y, inner_w, title_h];
+        let options_top = title_rect_px[1] + title_h + gap;
+        let hint_y = (card_y + card_h - pad_y - hint_h).max(options_top);
+        let hint_rect_px = [inner_x, hint_y, inner_w, (card_y + card_h - pad_y - hint_y).max(0.0)];
+
+        let avail_opt_h = (hint_y - options_top - gap * 2.0).max(0.0);
+        let opt_h = (avail_opt_h * 0.5).max(0.0);
+        let opt0_rect = [inner_x, options_top, inner_w, opt_h];
+        let opt1_rect = [inner_x, options_top + opt_h + gap, inner_w, opt_h];
+
+        Self {
+            pane_rect_px: [px, py, pw, ph],
+            card_rect_px: [card_x, card_y, card_w, card_h],
+            title_rect_px,
+            options: [opt0_rect, opt1_rect],
+            hint_rect_px,
+        }
+    }
+
+    pub fn hit_test_option(&self, x_px: f32, y_px: f32) -> Option<usize> {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return None;
+        }
+        for (idx, &rect) in self.options.iter().enumerate() {
+            if rect_contains(rect, x_px, y_px) {
+                return Some(idx);
+            }
+        }
+        None
+    }
 }
 
 pub const SIDEBAR_DEFAULT_WIDTH_LOGICAL: f32 = 240.0;
@@ -185,7 +255,8 @@ impl LayoutMetrics {
         if !x_px.is_finite() || !y_px.is_finite() {
             return None;
         }
-        (0..self.pane_count.min(2)).find(|&idx| rect_contains(self.panes[idx].pane_rect_px, x_px, y_px))
+        (0..self.pane_count.min(2))
+            .find(|&idx| rect_contains(self.panes[idx].pane_rect_px, x_px, y_px))
     }
 
     pub fn pane_editor_contains(&self, pane_idx: usize, x_px: f32, y_px: f32) -> bool {
@@ -356,12 +427,11 @@ impl EditorView {
 
     pub fn set_terminal(&mut self, visible: bool, height_logical: f32) {
         self.terminal_visible = visible;
-        self.terminal_height_logical =
-            if !height_logical.is_finite() || height_logical <= 0.0 {
-                TERMINAL_DEFAULT_HEIGHT_LOGICAL
-            } else {
-                height_logical.clamp(TERMINAL_MIN_HEIGHT_LOGICAL, 800.0)
-            };
+        self.terminal_height_logical = if !height_logical.is_finite() || height_logical <= 0.0 {
+            TERMINAL_DEFAULT_HEIGHT_LOGICAL
+        } else {
+            height_logical.clamp(TERMINAL_MIN_HEIGHT_LOGICAL, 800.0)
+        };
     }
 
     pub fn set_font_metrics(&mut self, font_size: f32, line_height: f32, total_lines: usize) {
@@ -471,9 +541,18 @@ impl EditorView {
             .min((terminal_h_px - term_border_h).max(0.0));
         let term_body_h_px = (terminal_h_px - term_border_h - term_header_h_px).max(0.0);
 
-        let terminal_rect_px = [editor_left_x_px, panes_bottom_y_px, term_avail_w, terminal_h_px];
-        let terminal_border_rect_px =
-            [editor_left_x_px, panes_bottom_y_px, term_avail_w, term_border_h];
+        let terminal_rect_px = [
+            editor_left_x_px,
+            panes_bottom_y_px,
+            term_avail_w,
+            terminal_h_px,
+        ];
+        let terminal_border_rect_px = [
+            editor_left_x_px,
+            panes_bottom_y_px,
+            term_avail_w,
+            term_border_h,
+        ];
         let terminal_header_rect_px = [
             editor_left_x_px,
             panes_bottom_y_px + term_border_h,
@@ -547,7 +626,12 @@ impl EditorView {
             } else {
                 0.0
             };
-            let gutter_border = [gutter_border_x, pane_editor_top, gutter_border_w, pane_editor_h];
+            let gutter_border = [
+                gutter_border_x,
+                pane_editor_top,
+                gutter_border_w,
+                pane_editor_h,
+            ];
             let canvas_x = gutter_border_x + gutter_border_w;
             let canvas_w = ((px + pw) - canvas_x).max(0.0);
             let editor = [canvas_x, pane_editor_top, canvas_w, pane_editor_h];
@@ -721,6 +805,101 @@ impl EditorView {
         }
     }
 
+    pub fn workspace_area_rect(&self) -> [f32; 4] {
+        let base = self.metrics(1);
+        let avail_x = if base.sidebar_visible {
+            base.sidebar_w_px + base.sidebar_border_rect_px[2]
+        } else {
+            0.0
+        };
+        let avail_w = (base.screen_w_px - avail_x).max(0.0);
+        let avail_h = base.panes_bottom_y_px.max(0.0);
+        [avail_x, 0.0, avail_w, avail_h]
+    }
+
+    pub fn build_pane_rect(
+        &self,
+        pane_rect_px: [f32; 4],
+        pane_total_lines: usize,
+        tab_bar_override: Option<[f32; 4]>,
+    ) -> PaneRect {
+        let scale = self.scale_factor_f32();
+        let tab_bar_h_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round();
+        let cell_w = self.mono_cell_width_logical();
+        let [px, py, pw, ph] = pane_rect_px;
+        let pw = pw.max(0.0);
+        let ph = ph.max(0.0);
+        let pane_tab_h = tab_bar_h_px.min(ph);
+        let tab_bar = tab_bar_override.unwrap_or([px, py, pw, pane_tab_h]);
+        let border_h = if tab_bar[3] >= 1.0 {
+            1.0
+        } else {
+            tab_bar[3].max(0.0)
+        };
+        let tab_bar_border = [
+            tab_bar[0],
+            tab_bar[1] + (tab_bar[3] - border_h).max(0.0),
+            tab_bar[2],
+            border_h,
+        ];
+        let pane_editor_top = py + pane_tab_h;
+        let pane_editor_bottom = py + ph;
+        let pane_editor_h = (pane_editor_bottom - pane_editor_top).max(0.0);
+        let gutter_w_px = if self.show_line_numbers {
+            (Self::gutter_width_logical_for_cell(pane_total_lines, cell_w) * scale)
+                .round()
+                .min(pw)
+        } else {
+            0.0
+        };
+        let gutter = [px, pane_editor_top, gutter_w_px, pane_editor_h];
+        let diff_strip = if self.show_line_numbers && gutter_w_px > 0.0 {
+            let strip_w_px = (GUTTER_DIFF_STRIP_W_LOGICAL * scale)
+                .round()
+                .min(gutter_w_px);
+            [
+                px + gutter_w_px - strip_w_px,
+                pane_editor_top,
+                strip_w_px,
+                pane_editor_h,
+            ]
+        } else {
+            [0.0; 4]
+        };
+        let gutter_border_x = px + gutter_w_px;
+        let gutter_border_w = if self.show_line_numbers && gutter_border_x < px + pw {
+            1.0
+        } else {
+            0.0
+        };
+        let gutter_border = [
+            gutter_border_x,
+            pane_editor_top,
+            gutter_border_w,
+            pane_editor_h,
+        ];
+        let canvas_x = gutter_border_x + gutter_border_w;
+        let canvas_w = ((px + pw) - canvas_x).max(0.0);
+        let editor = [canvas_x, pane_editor_top, canvas_w, pane_editor_h];
+        let text_origin_x_px = canvas_x + (TEXT_PAD_X_LOGICAL * scale).round();
+        let status_hint = [px, pane_editor_bottom, pw, 0.0];
+
+        PaneRect {
+            pane_rect_px: [px, py, pw, ph],
+            tab_bar,
+            tab_bar_border,
+            gutter,
+            diff_strip,
+            gutter_border,
+            editor,
+            status_hint,
+            text_origin_x_px,
+            editor_top_y_px: pane_editor_top,
+            editor_bottom_y_px: pane_editor_bottom,
+            gutter_w_px,
+        }
+    }
+
     pub fn editor_height_logical_for_pane(&self, pane: &PaneRect) -> f32 {
         let scale = self.scale_factor_f32();
         ((pane.editor_bottom_y_px - pane.editor_top_y_px).max(0.0)) / scale
@@ -733,12 +912,7 @@ impl EditorView {
         (content_height - editor_h_logical.max(0.0)).max(0.0)
     }
 
-    pub fn clamp_scroll_for_pane(
-        &self,
-        scroll_y: f32,
-        pane: &PaneRect,
-        total_lines: usize,
-    ) -> f32 {
+    pub fn clamp_scroll_for_pane(&self, scroll_y: f32, pane: &PaneRect, total_lines: usize) -> f32 {
         let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         let max_scroll = self
             .max_scroll_logical_for_height(self.editor_height_logical_for_pane(pane), total_lines);
@@ -800,13 +974,9 @@ impl EditorView {
             return 0..0;
         }
 
-        let first = (top_content / self.line_height_logical)
-            .floor()
-            .max(0.0) as usize;
+        let first = (top_content / self.line_height_logical).floor().max(0.0) as usize;
         let first = first.min(total);
-        let last = (bottom_content / self.line_height_logical)
-            .ceil()
-            .max(0.0) as usize;
+        let last = (bottom_content / self.line_height_logical).ceil().max(0.0) as usize;
         let last = last.clamp(first, total);
         first..last
     }
@@ -837,16 +1007,10 @@ impl EditorView {
         self.clamp_scroll_for_pane(sy, pane, total_lines)
     }
 
-    pub fn center_on_line_in_pane(
-        &self,
-        pane: &PaneRect,
-        line: usize,
-        total_lines: usize,
-    ) -> f32 {
+    pub fn center_on_line_in_pane(&self, pane: &PaneRect, line: usize, total_lines: usize) -> f32 {
         let clamped_line = line.min(total_lines.saturating_sub(1));
         let visible_h = self.editor_height_logical_for_pane(pane);
-        let sy = TOP_PAD_LOGICAL
-            + (clamped_line as f32 + 0.5) * self.line_height_logical
+        let sy = TOP_PAD_LOGICAL + (clamped_line as f32 + 0.5) * self.line_height_logical
             - visible_h * 0.5;
         self.clamp_scroll_for_pane(sy, pane, total_lines)
     }
@@ -860,8 +1024,7 @@ impl EditorView {
         let scale = self.scale_factor_f32();
         let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         pane.editor_top_y_px
-            + (TOP_PAD_LOGICAL + first_visible_line as f32 * self.line_height_logical - sy)
-                * scale
+            + (TOP_PAD_LOGICAL + first_visible_line as f32 * self.line_height_logical - sy) * scale
     }
 
     pub fn caret_rect_px_in_pane(
@@ -987,10 +1150,7 @@ impl EditorView {
     }
 
     pub fn scroll_wheel_lines(&mut self, lines_delta_y: f32, total_lines: usize) {
-        self.scroll_by_logical(
-            -lines_delta_y * 3.0 * self.line_height_logical,
-            total_lines,
-        );
+        self.scroll_by_logical(-lines_delta_y * 3.0 * self.line_height_logical, total_lines);
     }
 
     pub fn scroll_wheel_pixels(&mut self, pixel_delta_y: f64, total_lines: usize) {
@@ -1039,13 +1199,9 @@ impl EditorView {
             return 0..0;
         }
 
-        let first = (top_content / self.line_height_logical)
-            .floor()
-            .max(0.0) as usize;
+        let first = (top_content / self.line_height_logical).floor().max(0.0) as usize;
         let first = first.min(total);
-        let last = (bottom_content / self.line_height_logical)
-            .ceil()
-            .max(0.0) as usize;
+        let last = (bottom_content / self.line_height_logical).ceil().max(0.0) as usize;
         let last = last.clamp(first, total);
         first..last
     }
@@ -1116,8 +1272,8 @@ impl EditorView {
         let total_lines = doc.len_lines().max(1);
         let metrics = self.metrics(total_lines);
         let scale = metrics.scale_factor.max(0.1);
-        let rel_y_logical =
-            (y_px as f32 - metrics.editor_top_y_px) / scale + self.scroll_y_logical - TOP_PAD_LOGICAL;
+        let rel_y_logical = (y_px as f32 - metrics.editor_top_y_px) / scale + self.scroll_y_logical
+            - TOP_PAD_LOGICAL;
         let line = if rel_y_logical <= 0.0 {
             0
         } else {
@@ -1152,8 +1308,7 @@ impl EditorView {
         } else {
             0.0
         };
-        let rel_y_logical =
-            (y_px as f32 - pane.editor_top_y_px) / scale + sy - TOP_PAD_LOGICAL;
+        let rel_y_logical = (y_px as f32 - pane.editor_top_y_px) / scale + sy - TOP_PAD_LOGICAL;
         let line = if rel_y_logical <= 0.0 {
             0
         } else {
@@ -1223,6 +1378,29 @@ pub fn build_visible_rich_spans(
     range: Range<usize>,
     highlighter: &mut SyntaxHighlighter,
 ) -> (String, String, Vec<(Range<usize>, HighlightKind)>) {
+    build_visible_rich_spans_capped(doc, range, highlighter, usize::MAX)
+}
+
+/// Clamp for how many columns of each line are shaped/highlighted.
+pub fn max_shaped_cols(editor_logical_w: f32, cell_w_logical: f32) -> usize {
+    let half_cell = (cell_w_logical * 0.5).max(0.01);
+    let cols = (editor_logical_w.max(0.0) / half_cell).ceil();
+    let cols = if cols.is_finite() {
+        cols as usize
+    } else {
+        2048
+    };
+    cols.saturating_add(64).clamp(256, 2048)
+}
+
+/// Like [`build_visible_rich_spans`], but only the first `max_cols` characters of
+/// each line are emitted/highlighted (guards against ultra-long lines).
+pub fn build_visible_rich_spans_capped(
+    doc: &Document,
+    range: Range<usize>,
+    highlighter: &mut SyntaxHighlighter,
+    max_cols: usize,
+) -> (String, String, Vec<(Range<usize>, HighlightKind)>) {
     let total_lines = doc.len_lines();
     let start_line = range.start.min(total_lines);
     let end_line = range.end.min(total_lines);
@@ -1243,19 +1421,16 @@ pub fn build_visible_rich_spans(
         }
         use std::fmt::Write as _;
         let _ = write!(gutter, "{:>width$}", line_idx + 1, width = digits);
-        if let Some(line) = doc.line_str(line_idx) {
-            line_lengths.push(line.len());
-            body.push_str(&line);
-        } else {
-            line_lengths.push(0);
-        }
+        let before = body.len();
+        doc.append_line_prefix(line_idx, max_cols, &mut body);
+        line_lengths.push(body.len() - before);
     }
 
     if body.is_empty() {
         return (gutter, body, Vec::new());
     }
 
-    let per_line = highlighter.highlight_line_spans(doc, start_line..end_line);
+    let per_line = highlighter.highlight_line_spans_capped(doc, start_line..end_line, max_cols);
     let mut spans = Vec::with_capacity(line_count * 4);
     let mut offset = 0usize;
 
@@ -1537,8 +1712,8 @@ pub fn compute_underline_rect_px_in_pane(
     let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
     let line_height = view.line_height_logical();
     let cell_w = view.mono_cell_width_logical();
-    let line_top_px = pane.editor_top_y_px
-        + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
+    let line_top_px =
+        pane.editor_top_y_px + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
     let h_px = (2.0 * scale).max(2.0).round();
     let y_unclipped = line_top_px + line_height * scale - h_px;
 
@@ -1582,8 +1757,8 @@ pub fn compute_highlight_rect_px_in_pane(
     let scale = view.scale_factor_f32();
     let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
     let line_height = view.line_height_logical();
-    let y_unclipped = pane.editor_top_y_px
-        + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
+    let y_unclipped =
+        pane.editor_top_y_px + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
     let h_unclipped = line_height * scale;
 
     let y_start = y_unclipped.max(pane.editor_top_y_px);
@@ -1939,7 +2114,12 @@ mod tests {
             "LUMEN | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: err"
         );
         assert_eq!(
-            format_status_bar_full(&doc, Some("main"), &LspStatus::Ready { error_count: 0 }, None),
+            format_status_bar_full(
+                &doc,
+                Some("main"),
+                &LspStatus::Ready { error_count: 0 },
+                None
+            ),
             "LUMEN | main | untitled | Plain Text | Ln 1, Col 1 | UTF-8 | LSP: ready"
         );
         assert_eq!(
@@ -2013,17 +2193,18 @@ mod tests {
 
     #[test]
     fn resolve_workspace_root_walks_ancestors_correctly() {
-        let base = std::env::temp_dir().join(format!(
-            "lumen_ui_ws_root_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lumen_ui_ws_root_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ws_root = base.join("ws");
         let crate_dir = ws_root.join("crates/sub");
         let src_dir = crate_dir.join("src");
         std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(ws_root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/sub\"]\n")
-            .unwrap();
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sub\"]\n",
+        )
+        .unwrap();
         std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"sub\"\n").unwrap();
         let file = src_dir.join("lib.rs");
         std::fs::write(&file, "").unwrap();

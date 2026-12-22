@@ -2,13 +2,17 @@
 set -euo pipefail
 
 INSTALL=false
+TAR=false
 for arg in "$@"; do
     case "$arg" in
         --install)
             INSTALL=true
             ;;
+        --tar)
+            TAR=true
+            ;;
         -h|--help)
-            echo "Usage: $0 [--install]"
+            echo "Usage: $0 [--install] [--tar]"
             exit 0
             ;;
         *)
@@ -59,21 +63,25 @@ Exec=lumen %F
 Icon=lumen
 Terminal=false
 Categories=Development;TextEditor;IDE;
+StartupWMClass=lumen
 EOF
 
 if [[ "$INSTALL" == true ]]; then
     BIN_DIR="$HOME/.local/bin"
     ICON_DIR="$HOME/.local/share/icons"
+    HICOLOR_PNG_DIR="$ICON_DIR/hicolor/256x256/apps"
+    HICOLOR_SVG_DIR="$ICON_DIR/hicolor/scalable/apps"
     APP_DIR="$HOME/.local/share/applications"
-    mkdir -p "$BIN_DIR" "$ICON_DIR" "$APP_DIR"
+    mkdir -p "$BIN_DIR" "$ICON_DIR" "$HICOLOR_PNG_DIR" "$HICOLOR_SVG_DIR" "$APP_DIR"
 
-    cp "$STAGE_DIR/lumen" "$BIN_DIR/lumen"
-    chmod +x "$BIN_DIR/lumen"
+    install -m 755 "$STAGE_DIR/lumen" "$BIN_DIR/lumen"
 
-    ICON_TARGET="lumen"
     if [[ -f "$STAGE_DIR/assets/lumen.png" ]]; then
         cp "$STAGE_DIR/assets/lumen.png" "$ICON_DIR/lumen.png"
-        ICON_TARGET="$ICON_DIR/lumen.png"
+        cp "$STAGE_DIR/assets/lumen.png" "$HICOLOR_PNG_DIR/lumen.png"
+    fi
+    if [[ -f "$SVG_ICON" ]]; then
+        cp "$SVG_ICON" "$HICOLOR_SVG_DIR/lumen.svg"
     fi
 
     cat > "$APP_DIR/lumen.desktop" <<EOF
@@ -82,12 +90,26 @@ Type=Application
 Name=Lumen
 Comment=Minimal, GPU-accelerated code editor
 Exec=$BIN_DIR/lumen %F
-Icon=$ICON_TARGET
+Icon=lumen
 Terminal=false
 Categories=Development;TextEditor;IDE;
+StartupWMClass=lumen
 EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$ICON_DIR/hicolor" >/dev/null 2>&1 || true
+    fi
     echo "==> Installed to $BIN_DIR/lumen and $APP_DIR/lumen.desktop"
 fi
 
 BIN_SIZE=$(du -h "$STAGE_DIR/lumen" | cut -f1)
 echo "==> Staged package in $STAGE_DIR (binary size: $BIN_SIZE)"
+
+if [[ "$TAR" == true ]]; then
+    TAR_PATH="$ROOT_DIR/dist/lumen-linux-x64.tar.gz"
+    tar -C "$ROOT_DIR/dist" -czf "$TAR_PATH" linux
+    TAR_SIZE=$(du -h "$TAR_PATH" | cut -f1)
+    echo "==> Created archive $TAR_PATH (size: $TAR_SIZE)"
+fi

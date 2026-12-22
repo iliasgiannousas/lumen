@@ -15,6 +15,14 @@ impl ThemeColor {
         Self { r, g, b, a }
     }
 
+    pub const fn from_core_rgb(rgb: lumen_core::Rgb) -> Self {
+        Self::rgb(rgb.r, rgb.g, rgb.b)
+    }
+
+    pub const fn from_core_rgba(rgba: lumen_core::Rgba) -> Self {
+        Self::rgba(rgba.r, rgba.g, rgba.b, rgba.a)
+    }
+
     pub const fn to_srgb_bytes(self) -> [u8; 3] {
         [self.r, self.g, self.b]
     }
@@ -85,6 +93,9 @@ pub const TEXT_SECONDARY: ThemeColor = ThemeColor::rgb(0x94, 0xA3, 0xB8); // #94
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedTheme {
+    pub preset_id: &'static str,
+    pub is_light: bool,
+    // UI chrome
     pub canvas_bg: ThemeColor,
     pub surface: ThemeColor,
     pub border: ThemeColor,
@@ -93,52 +104,121 @@ pub struct ResolvedTheme {
     pub text_secondary: ThemeColor,
     pub accent: ThemeColor,
     pub accent_soft: ThemeColor,
+    // Selection & search
+    pub selection_active_bg: ThemeColor,
+    pub selection_inactive_bg: ThemeColor,
+    pub search_match_bg: ThemeColor,
+    pub search_active_match_bg: ThemeColor,
+    // Syntax
+    pub syntax_keyword: ThemeColor,
+    pub syntax_string: ThemeColor,
+    pub syntax_comment: ThemeColor,
+    pub syntax_function: ThemeColor,
+    pub syntax_type: ThemeColor,
+    pub syntax_number: ThemeColor,
+    pub syntax_variable: ThemeColor,
+    pub syntax_punctuation: ThemeColor,
+    // Diagnostics & git
+    pub diag_error: ThemeColor,
+    pub diag_warning: ThemeColor,
+    pub diag_info: ThemeColor,
+    pub diag_virtual_error: ThemeColor,
+    pub diag_virtual_warning: ThemeColor,
+    pub diff_added: ThemeColor,
+    pub diff_modified: ThemeColor,
+    pub diff_deleted: ThemeColor,
+    // Terminal
+    pub terminal_bg: ThemeColor,
+    pub terminal_fg: ThemeColor,
+    pub ansi_16: [ThemeColor; 16],
 }
 
 impl Default for ResolvedTheme {
     fn default() -> Self {
-        Self {
-            canvas_bg: CANVAS_BG,
-            surface: SURFACE,
-            border: BORDER,
-            text_primary: TEXT_PRIMARY,
-            text_muted: TEXT_MUTED,
-            text_secondary: TEXT_SECONDARY,
-            accent: ACCENT,
-            accent_soft: ACCENT_SOFT,
-        }
+        Self::from_preset_id("lumen-amber")
     }
 }
 
 impl ResolvedTheme {
-    pub fn from_config(cfg: &lumen_core::ThemeConfig) -> Self {
-        let parse = |hex: &str, fallback: ThemeColor| -> ThemeColor {
-            let [r, g, b] = fallback.to_srgb_bytes();
-            let (rr, gg, bb) = lumen_core::parse_hex_color_or(hex, (r, g, b));
-            ThemeColor::rgb(rr, gg, bb)
-        };
-        Self {
-            canvas_bg: parse(&cfg.canvas_bg, CANVAS_BG),
-            surface: parse(&cfg.surface, SURFACE),
-            border: parse(&cfg.border, BORDER),
-            text_primary: parse(&cfg.text_primary, TEXT_PRIMARY),
-            text_muted: parse(&cfg.text_muted, TEXT_MUTED),
-            text_secondary: TEXT_SECONDARY,
-            accent: parse(&cfg.accent, ACCENT),
-            accent_soft: parse(&cfg.accent_soft, ACCENT_SOFT),
+    fn from_core(preset: lumen_core::ThemePresetInfo, colors: lumen_core::ThemeColors) -> Self {
+        let mut ansi_16 = [ThemeColor::rgb(0, 0, 0); 16];
+        for (idx, c) in colors.ansi.iter().enumerate() {
+            ansi_16[idx] = ThemeColor::from_core_rgb(*c);
         }
+        Self {
+            preset_id: preset.id,
+            is_light: preset.is_light,
+            canvas_bg: ThemeColor::from_core_rgb(colors.canvas_bg),
+            surface: ThemeColor::from_core_rgb(colors.surface),
+            border: ThemeColor::from_core_rgb(colors.border),
+            text_primary: ThemeColor::from_core_rgb(colors.text_primary),
+            text_muted: ThemeColor::from_core_rgb(colors.text_muted),
+            text_secondary: ThemeColor::from_core_rgb(colors.text_secondary),
+            accent: ThemeColor::from_core_rgb(colors.accent),
+            accent_soft: ThemeColor::from_core_rgb(colors.accent_soft),
+            selection_active_bg: ThemeColor::from_core_rgba(colors.selection_bg),
+            selection_inactive_bg: ThemeColor::from_core_rgba(colors.selection_inactive_bg),
+            search_match_bg: ThemeColor::from_core_rgba(colors.search_match_bg),
+            search_active_match_bg: ThemeColor::from_core_rgba(colors.search_active_bg),
+            syntax_keyword: ThemeColor::from_core_rgb(colors.keyword),
+            syntax_string: ThemeColor::from_core_rgb(colors.string),
+            syntax_comment: ThemeColor::from_core_rgb(colors.comment),
+            syntax_function: ThemeColor::from_core_rgb(colors.function),
+            syntax_type: ThemeColor::from_core_rgb(colors.type_name),
+            syntax_number: ThemeColor::from_core_rgb(colors.number),
+            syntax_variable: ThemeColor::from_core_rgb(colors.variable),
+            syntax_punctuation: ThemeColor::from_core_rgb(colors.punctuation),
+            diag_error: ThemeColor::from_core_rgb(colors.error),
+            diag_warning: ThemeColor::from_core_rgb(colors.warning),
+            diag_info: ThemeColor::from_core_rgb(colors.info),
+            diag_virtual_error: ThemeColor::from_core_rgb(colors.virtual_error),
+            diag_virtual_warning: ThemeColor::from_core_rgb(colors.virtual_warning),
+            diff_added: ThemeColor::from_core_rgb(colors.diff_added),
+            diff_modified: ThemeColor::from_core_rgb(colors.diff_modified),
+            diff_deleted: ThemeColor::from_core_rgb(colors.diff_deleted),
+            terminal_bg: ThemeColor::from_core_rgb(colors.terminal_bg),
+            terminal_fg: ThemeColor::from_core_rgb(colors.terminal_fg),
+            ansi_16,
+        }
+    }
+
+    pub fn from_config(cfg: &lumen_core::ThemeConfig) -> Self {
+        Self::from_config_with_warnings(cfg).0
+    }
+
+    pub fn from_config_with_warnings(cfg: &lumen_core::ThemeConfig) -> (Self, Vec<String>) {
+        let (preset, colors, warnings) = lumen_core::resolve_theme_colors(&cfg.preset, cfg);
+        (Self::from_core(preset, colors), warnings)
+    }
+
+    pub fn from_preset_id(preset_id: &str) -> Self {
+        let (preset, colors, _warnings) =
+            lumen_core::resolve_theme_colors(preset_id, &lumen_core::ThemeConfig::default());
+        Self::from_core(preset, colors)
     }
 
     pub const fn highlight_color(&self, kind: lumen_core::HighlightKind) -> ThemeColor {
         match kind {
-            lumen_core::HighlightKind::Keyword => self.accent,
-            lumen_core::HighlightKind::String => SYNTAX_STRING,
-            lumen_core::HighlightKind::Comment => self.text_muted,
-            lumen_core::HighlightKind::Function => SYNTAX_FUNCTION,
-            lumen_core::HighlightKind::Type => self.accent_soft,
-            lumen_core::HighlightKind::NumberConstant => SYNTAX_NUMBER,
-            lumen_core::HighlightKind::Variable => self.text_primary,
-            lumen_core::HighlightKind::Punctuation => SYNTAX_PUNCTUATION,
+            lumen_core::HighlightKind::Keyword => self.syntax_keyword,
+            lumen_core::HighlightKind::String => self.syntax_string,
+            lumen_core::HighlightKind::Comment => self.syntax_comment,
+            lumen_core::HighlightKind::Function => self.syntax_function,
+            lumen_core::HighlightKind::Type => self.syntax_type,
+            lumen_core::HighlightKind::NumberConstant => self.syntax_number,
+            lumen_core::HighlightKind::Variable => self.syntax_variable,
+            lumen_core::HighlightKind::Punctuation => self.syntax_punctuation,
+        }
+    }
+
+    pub fn terminal_palette(&self) -> lumen_term::TerminalPalette {
+        let mut ansi_16 = [[0u8; 3]; 16];
+        for (idx, c) in self.ansi_16.iter().enumerate() {
+            ansi_16[idx] = c.to_srgb_bytes();
+        }
+        lumen_term::TerminalPalette {
+            default_fg: self.terminal_fg.to_srgb_bytes(),
+            default_bg: self.terminal_bg.to_srgb_bytes(),
+            ansi_16,
         }
     }
 }
@@ -253,8 +333,52 @@ mod tests {
     #[test]
     fn search_highlight_tokens_match_alpha_spec() {
         assert_eq!(SEARCH_MATCH_BG, ThemeColor::rgba(0xF5, 0x9E, 0x0B, 51));
-        assert_eq!(SEARCH_ACTIVE_MATCH_BG, ThemeColor::rgba(0xF5, 0x9E, 0x0B, 115));
+        assert_eq!(
+            SEARCH_ACTIVE_MATCH_BG,
+            ThemeColor::rgba(0xF5, 0x9E, 0x0B, 115)
+        );
         assert!((SEARCH_MATCH_BG.to_gpu_rgba(true)[3] - 51.0 / 255.0).abs() < 1e-6);
         assert!((SEARCH_ACTIVE_MATCH_BG.to_gpu_rgba(true)[3] - 115.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolved_theme_all_presets_and_override() {
+        let presets = lumen_core::list_theme_presets();
+        assert_eq!(presets.len(), 15);
+        for p in presets {
+            let cfg = lumen_core::ThemeConfig {
+                preset: p.id.to_string(),
+                ..Default::default()
+            };
+            let (theme, warnings) = ResolvedTheme::from_config_with_warnings(&cfg);
+            assert!(
+                warnings.is_empty(),
+                "unexpected warnings for {}: {:?}",
+                p.id,
+                warnings
+            );
+            assert_eq!(theme.preset_id, p.id);
+            assert_eq!(theme.is_light, p.is_light);
+            assert_eq!(
+                theme.terminal_palette().default_bg,
+                theme.terminal_bg.to_srgb_bytes()
+            );
+            assert_eq!(
+                theme.terminal_palette().default_fg,
+                theme.terminal_fg.to_srgb_bytes()
+            );
+        }
+
+        let cfg = lumen_core::ThemeConfig {
+            preset: "lumen-light".to_string(),
+            accent: Some("#123456".to_string()),
+            ..Default::default()
+        };
+        let (theme, warnings) = ResolvedTheme::from_config_with_warnings(&cfg);
+        assert!(warnings.is_empty());
+        assert_eq!(theme.preset_id, "lumen-light");
+        assert!(theme.is_light);
+        assert_eq!(theme.accent, ThemeColor::rgb(0x12, 0x34, 0x56));
+        assert_eq!(theme.syntax_keyword, ThemeColor::rgb(0x12, 0x34, 0x56));
     }
 }

@@ -1,0 +1,20 @@
+    Finished `release` profile [optimized] target(s) in 0.09s
+     Running `target/release/examples/bench_core`
+### Lumen Core Micro-Benchmarks (release, completed in 1.05s)
+
+| Benchmark | Metric / Result |
+| --- | --- |
+| `Document` load (100011 lines, 2.85 MiB `ropey`) | 2.60 ms |
+| `Document` 1000 sequential + pseudo-random edits (100011 lines) | 1.76 ms total (1.76 µs/edit) |
+| Tree-sitter `Rust` (3207 lines): full vs incremental re-parse | full 11.05 ms | incr 713.2 µs (15.5x faster) |
+| `SyntaxHighlighter::highlight_line_spans` `Rust` (60-line viewport) | 357.6 µs / viewport |
+| Tree-sitter `PHP` (3209 lines): full vs incremental re-parse | full 12.23 ms | incr 175.3 µs (69.7x faster) |
+| `SyntaxHighlighter::highlight_line_spans` `PHP` (60-line viewport) | 283.5 µs / viewport |
+| Tree-sitter `Python` (3207 lines): full vs incremental re-parse | full 14.13 ms | incr 374.2 µs (37.8x faster) |
+| `SyntaxHighlighter::highlight_line_spans` `Python` (60-line viewport) | 375.1 µs / viewport |
+| Tree-sitter `TSX` (3204 lines): full vs incremental re-parse | full 9.81 ms | incr 215.6 µs (45.5x faster) |
+| `SyntaxHighlighter::highlight_line_spans` `TSX` (60-line viewport) | 432.5 µs / viewport |
+| Multi-cursor (100 cursors on 5008 lines): type / smart-paste+del / undo / redo | type 92.0 µs | paste+del 96.5 µs | undo 28.6 µs | redo 28.3 µs |
+| `WorkspaceIndex::scan` + `search` (2000 files across nested dirs) | scan 2.67 ms | fuzzy query 156.0 µs/query |
+| `project_search` (`run_project_search`) across 2000 files (80 matches) | literal 13.34 ms | regex 14.34 ms |
+| `compute_line_diff` (5000 lines: +166 / ~83 / -168) | 1.40 ms |

@@ -239,7 +239,8 @@ fn movement_with_selection_and_select_all() {
 
 #[test]
 fn tree_sitter_stays_in_sync_across_undo_redo_cut_and_paste() {
-    let mut doc = Document::from_text_with_language("fn main() {\n    let x = 1;\n}\n", Language::Rust);
+    let mut doc =
+        Document::from_text_with_language("fn main() {\n    let x = 1;\n}\n", Language::Rust);
     let initial_parses = doc.parse_stats().incremental_parses;
 
     doc.set_cursor_line_col(1, 12);
@@ -247,19 +248,31 @@ fn tree_sitter_stays_in_sync_across_undo_redo_cut_and_paste() {
     doc.paste_str("42\r\n");
     assert!(doc.parse_stats().incremental_parses > initial_parses);
     assert_eq!(
-        doc.tree().unwrap().root_node().utf8_text(doc.text().as_bytes()).unwrap(),
+        doc.tree()
+            .unwrap()
+            .root_node()
+            .utf8_text(doc.text().as_bytes())
+            .unwrap(),
         doc.text()
     );
 
     assert!(doc.undo());
     assert_eq!(
-        doc.tree().unwrap().root_node().utf8_text(doc.text().as_bytes()).unwrap(),
+        doc.tree()
+            .unwrap()
+            .root_node()
+            .utf8_text(doc.text().as_bytes())
+            .unwrap(),
         doc.text()
     );
 
     assert!(doc.redo());
     assert_eq!(
-        doc.tree().unwrap().root_node().utf8_text(doc.text().as_bytes()).unwrap(),
+        doc.tree()
+            .unwrap()
+            .root_node()
+            .utf8_text(doc.text().as_bytes())
+            .unwrap(),
         doc.text()
     );
 }

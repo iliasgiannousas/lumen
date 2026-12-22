@@ -102,15 +102,22 @@ pub fn language_from_fence(lang: Option<&str>) -> Option<Language> {
         "tsx" => Some(Language::Tsx),
         "json" => Some(Language::Json),
         "toml" => Some(Language::Toml),
+        "go" | "golang" => Some(Language::Go),
+        "sh" | "bash" | "zsh" | "shell" => Some(Language::Bash),
+        "c" | "h" => Some(Language::C),
+        "cpp" | "cc" | "cxx" | "hpp" | "c++" => Some(Language::Cpp),
+        "java" => Some(Language::Java),
+        "cs" | "csharp" | "c#" => Some(Language::CSharp),
+        "rb" | "ruby" => Some(Language::Ruby),
+        "html" | "htm" => Some(Language::Html),
+        "css" => Some(Language::Css),
+        "yaml" | "yml" => Some(Language::Yaml),
+        "md" | "markdown" => Some(Language::Markdown),
         _ => None,
     }
 }
 
-fn push_wrapped_span_lines(
-    spans: &[HoverSpan],
-    max_chars: usize,
-    out: &mut Vec<HoverDisplayLine>,
-) {
+fn push_wrapped_span_lines(spans: &[HoverSpan], max_chars: usize, out: &mut Vec<HoverDisplayLine>) {
     let max_chars = max_chars.max(8);
     let mut current: Vec<HoverLineSpan> = Vec::new();
     let mut current_len = 0usize;
@@ -340,7 +347,11 @@ impl HoverTooltipState {
         pane_editor_rect_px: [f32; 4],
         scale: f32,
     ) -> HoverTooltipLayout {
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let pane_left = pane_editor_rect_px[0];
         let pane_top = pane_editor_rect_px[1];
         let pane_right = pane_editor_rect_px[0] + pane_editor_rect_px[2];
@@ -391,12 +402,7 @@ impl HoverTooltipState {
         }
         .round();
         let panel_rect_px = [x, y, w_px.round().max(1.0), h_px.max(1.0)];
-        let accent_rect_px = [
-            x,
-            y,
-            TOOLTIP_ACCENT_W_LOGICAL * scale,
-            panel_rect_px[3],
-        ];
+        let accent_rect_px = [x, y, TOOLTIP_ACCENT_W_LOGICAL * scale, panel_rect_px[3]];
         let content_x = x + (TOOLTIP_ACCENT_W_LOGICAL + 8.0) * scale;
         let content_y = y + pad_y_px;
         let content_w = (panel_rect_px[2] - (TOOLTIP_ACCENT_W_LOGICAL + 16.0) * scale).max(1.0);
@@ -466,12 +472,16 @@ mod tests {
         );
         let lines = tip.display_lines(20);
         assert_eq!(lines[0].diagnostic, Some(DiagnosticSeverity::Error));
-        assert!(lines.iter().any(|l| l.is_code_block && l.code_language == Some(Language::Rust)));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.is_code_block && l.code_language == Some(Language::Rust))
+        );
         assert!(lines.iter().any(|l| l.is_divider));
         assert!(lines.iter().any(|l| {
-            l.spans.iter().any(|s| {
-                s.style == HoverInlineStyle::InlineCode && s.text.contains("code")
-            })
+            l.spans
+                .iter()
+                .any(|s| s.style == HoverInlineStyle::InlineCode && s.text.contains("code"))
         }));
     }
 
@@ -484,7 +494,9 @@ mod tests {
             BufferId(1),
             0,
             (10, 4),
-            vec![HoverBlock::Paragraph(vec![HoverSpan::Plain(long_paragraph)])],
+            vec![HoverBlock::Paragraph(vec![HoverSpan::Plain(
+                long_paragraph,
+            )])],
             None,
         );
         let pane_editor = [0.0, 0.0, 1000.0, 600.0];

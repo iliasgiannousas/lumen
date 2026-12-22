@@ -193,8 +193,7 @@ impl PaneState {
                 view.primary_index = view.primary_index.min(view.selections.len() - 1);
                 if let Some(primary) = view.selections.get(view.primary_index).copied() {
                     view.cursor = primary.head;
-                    view.selection_anchor =
-                        (!primary.is_empty()).then_some(primary.anchor);
+                    view.selection_anchor = (!primary.is_empty()).then_some(primary.anchor);
                 }
             }
             view.scroll_y = sanitize_scroll_y(view.scroll_y);
@@ -312,11 +311,7 @@ impl WorkspaceLayoutState {
             unreachable!()
         };
         let [p0, p1] = panes;
-        let (closing, mut surviving) = if active_pane == 0 {
-            (p0, p1)
-        } else {
-            (p1, p0)
-        };
+        let (closing, mut surviving) = if active_pane == 0 { (p0, p1) } else { (p1, p0) };
         surviving.id = 0;
 
         let mut unreferenced_clean = Vec::new();
@@ -409,6 +404,267 @@ impl WorkspaceLayoutState {
             Self::Split { panes, .. } => {
                 panes[0].clamp_view_for_buffer(buffer_id, doc);
                 panes[1].clamp_view_for_buffer(buffer_id, doc);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkspaceLeafLayout {
+    pub pane_id: u64,
+    pub rect_px: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceDividerLayout {
+    pub path: Vec<bool>,
+    pub axis: SplitAxis,
+    pub line_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+    pub container_rect_px: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkspaceSplitNode {
+    Leaf(u64),
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<WorkspaceSplitNode>,
+        second: Box<WorkspaceSplitNode>,
+    },
+}
+
+impl WorkspaceSplitNode {
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Split { .. })
+    }
+
+    pub fn split_leaf(&mut self, target_id: u64, axis: SplitAxis, new_id: u64) -> bool {
+        match self {
+            Self::Leaf(id) if *id == target_id => {
+                let existing = *id;
+                *self = Self::Split {
+                    axis,
+                    ratio: DEFAULT_SPLIT_RATIO,
+                    first: Box::new(Self::Leaf(existing)),
+                    second: Box::new(Self::Leaf(new_id)),
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split_leaf(target_id, axis, new_id)
+                    || second.split_leaf(target_id, axis, new_id)
+            }
+        }
+    }
+
+    pub fn remove_leaf(&mut self, target_id: u64) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                if matches!(first.as_ref(), Self::Leaf(id) if *id == target_id) {
+                    let promoted = (**second).clone();
+                    *self = promoted;
+                    return true;
+                }
+                if matches!(second.as_ref(), Self::Leaf(id) if *id == target_id) {
+                    let promoted = (**first).clone();
+                    *self = promoted;
+                    return true;
+                }
+                first.remove_leaf(target_id) || second.remove_leaf(target_id)
+            }
+        }
+    }
+
+    pub fn leaf_ids(&self, out: &mut Vec<u64>) {
+        match self {
+            Self::Leaf(id) => out.push(*id),
+            Self::Split { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    pub fn contains_leaf(&self, target_id: u64) -> bool {
+        match self {
+            Self::Leaf(id) => *id == target_id,
+            Self::Split { first, second, .. } => {
+                first.contains_leaf(target_id) || second.contains_leaf(target_id)
+            }
+        }
+    }
+
+    pub fn switch_orientation_near(&mut self, target_id: u64) -> bool {
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                let direct_child = matches!(first.as_ref(), Self::Leaf(id) if *id == target_id)
+                    || matches!(second.as_ref(), Self::Leaf(id) if *id == target_id);
+                if direct_child {
+                    *axis = match *axis {
+                        SplitAxis::Vertical => SplitAxis::Horizontal,
+                        SplitAxis::Horizontal => SplitAxis::Vertical,
+                    };
+                    true
+                } else {
+                    first.switch_orientation_near(target_id)
+                        || second.switch_orientation_near(target_id)
+                }
+            }
+        }
+    }
+
+    pub fn set_ratio_at_path(&mut self, path: &[bool], ratio: f32) -> bool {
+        let sanitized = sanitize_ratio(ratio);
+        let mut cur = self;
+        for &go_second in path {
+            match cur {
+                Self::Split { first, second, .. } => {
+                    cur = if go_second { second } else { first };
+                }
+                Self::Leaf(_) => return false,
+            }
+        }
+        if let Self::Split { ratio: r, .. } = cur {
+            *r = sanitized;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn layout(
+        &self,
+        rect_px: [f32; 4],
+        scale_factor: f32,
+        out_leaves: &mut Vec<WorkspaceLeafLayout>,
+        out_dividers: &mut Vec<WorkspaceDividerLayout>,
+    ) {
+        let mut path = Vec::new();
+        self.layout_with_path(rect_px, scale_factor, &mut path, out_leaves, out_dividers);
+    }
+
+    fn layout_with_path(
+        &self,
+        rect_px: [f32; 4],
+        scale_factor: f32,
+        path: &mut Vec<bool>,
+        out_leaves: &mut Vec<WorkspaceLeafLayout>,
+        out_dividers: &mut Vec<WorkspaceDividerLayout>,
+    ) {
+        let [x, y, w, h] = rect_px;
+        let w = w.max(0.0);
+        let h = h.max(0.0);
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        match self {
+            Self::Leaf(pane_id) => {
+                out_leaves.push(WorkspaceLeafLayout {
+                    pane_id: *pane_id,
+                    rect_px: [x, y, w, h],
+                });
+            }
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let r = sanitize_ratio(*ratio);
+                match axis {
+                    SplitAxis::Vertical => {
+                        let divider_w = if w >= 3.0 { 1.0 } else { 0.0 };
+                        let usable_w = (w - divider_w).max(0.0);
+                        let first_w = (usable_w * r).round().min(usable_w);
+                        let divider_x = x + first_w;
+                        let second_x = divider_x + divider_w;
+                        let second_w = (x + w - second_x).max(0.0);
+
+                        path.push(false);
+                        first.layout_with_path(
+                            [x, y, first_w, h],
+                            scale,
+                            path,
+                            out_leaves,
+                            out_dividers,
+                        );
+                        path.pop();
+
+                        if divider_w > 0.0 {
+                            let hit_x = (divider_x - 2.0 * scale).max(x);
+                            let hit_right = (divider_x + 2.0 * scale).min(x + w);
+                            out_dividers.push(WorkspaceDividerLayout {
+                                path: path.clone(),
+                                axis: *axis,
+                                line_rect_px: [divider_x, y, divider_w, h],
+                                hit_rect_px: [hit_x, y, (hit_right - hit_x).max(0.0), h],
+                                container_rect_px: [x, y, w, h],
+                            });
+                        }
+
+                        path.push(true);
+                        second.layout_with_path(
+                            [second_x, y, second_w, h],
+                            scale,
+                            path,
+                            out_leaves,
+                            out_dividers,
+                        );
+                        path.pop();
+                    }
+                    SplitAxis::Horizontal => {
+                        let divider_h = if h >= 3.0 { 1.0 } else { 0.0 };
+                        let usable_h = (h - divider_h).max(0.0);
+                        let first_h = (usable_h * r).round().min(usable_h);
+                        let divider_y = y + first_h;
+                        let second_y = divider_y + divider_h;
+                        let second_h = (y + h - second_y).max(0.0);
+
+                        path.push(false);
+                        first.layout_with_path(
+                            [x, y, w, first_h],
+                            scale,
+                            path,
+                            out_leaves,
+                            out_dividers,
+                        );
+                        path.pop();
+
+                        if divider_h > 0.0 {
+                            let hit_y = (divider_y - 2.0 * scale).max(y);
+                            let hit_bottom = (divider_y + 2.0 * scale).min(y + h);
+                            out_dividers.push(WorkspaceDividerLayout {
+                                path: path.clone(),
+                                axis: *axis,
+                                line_rect_px: [x, divider_y, w, divider_h],
+                                hit_rect_px: [x, hit_y, w, (hit_bottom - hit_y).max(0.0)],
+                                container_rect_px: [x, y, w, h],
+                            });
+                        }
+
+                        path.push(true);
+                        second.layout_with_path(
+                            [x, second_y, w, second_h],
+                            scale,
+                            path,
+                            out_leaves,
+                            out_dividers,
+                        );
+                        path.pop();
+                    }
+                }
             }
         }
     }

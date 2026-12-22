@@ -63,9 +63,7 @@ fn sgr_16_256_truecolor_and_inverse_video_parsing() {
     );
     // Row 1: inverse video with default fg/bg, then inverse with explicit fg/bg,
     // then explicit bg equal to DEFAULT_BG (0x0E, 0x10, 0x15) without inverse (filtered out)
-    screen.process_bytes(
-        b"\r\n\x1b[7mX\x1b[31;44mY\x1b[0m\x1b[48;2;14;16;21mZ\x1b[0m",
-    );
+    screen.process_bytes(b"\r\n\x1b[7mX\x1b[31;44mY\x1b[0m\x1b[48;2;14;16;21mZ\x1b[0m");
 
     let snap = screen.snapshot_visible_rows();
     let row0 = &snap.lines[0];
@@ -160,9 +158,9 @@ fn run_merging_trailing_space_trimming_and_wide_chars() {
         }
     );
     assert_eq!(snap.lines[1].text_runs[0].text, "bb");
-    assert_eq!(snap.lines[1].text_runs[1].style.italic, true);
+    assert!(snap.lines[1].text_runs[1].style.italic);
     assert_eq!(snap.lines[1].text_runs[1].text, "ii");
-    assert_eq!(snap.lines[1].text_runs[2].style.underline, true);
+    assert!(snap.lines[1].text_runs[2].style.underline);
     assert_eq!(snap.lines[1].text_runs[2].text, "uu  ");
     assert_eq!(snap.lines[1].text_runs[2].col_start, 4);
     assert_eq!(snap.lines[1].text_runs[2].col_len, 4);
@@ -425,7 +423,10 @@ fn encode_key_table_driven_mappings() {
 
 #[test]
 fn encode_paste_normalizes_and_sanitizes_bracketed_injection() {
-    assert_eq!(encode_paste("echo 1\r\necho 2\n", false), b"echo 1\recho 2\r");
+    assert_eq!(
+        encode_paste("echo 1\r\necho 2\n", false),
+        b"echo 1\recho 2\r"
+    );
     assert_eq!(
         encode_paste("safe\x1b[201~;rm -rf\x1b[200~\n", true),
         b"\x1b[200~safe;rm -rf\r\x1b[201~"

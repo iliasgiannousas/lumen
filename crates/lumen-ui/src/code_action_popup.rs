@@ -119,7 +119,8 @@ impl CodeActionPopupState {
             .actions
             .len()
             .saturating_sub(MAX_VISIBLE_COMPLETION_ROWS) as isize;
-        self.scroll_offset = (self.scroll_offset as isize + delta_rows).clamp(0, max_start) as usize;
+        self.scroll_offset =
+            (self.scroll_offset as isize + delta_rows).clamp(0, max_start) as usize;
     }
 
     pub fn visible_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -147,9 +148,8 @@ impl CodeActionPopupState {
         let mut max_chars = 24usize;
         for idx in self.visible_indices() {
             if let Some(action) = self.actions.get(idx) {
-                max_chars = max_chars.max(
-                    4 + action.title.chars().count() + 2 + action.kind_group.chars().count(),
-                );
+                max_chars = max_chars
+                    .max(4 + action.title.chars().count() + 2 + action.kind_group.chars().count());
             }
         }
         let rows = self

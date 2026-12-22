@@ -27,10 +27,8 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "lumen_ui_m6_{prefix}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("lumen_ui_m6_{prefix}_{}_{id}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -78,8 +76,24 @@ fn layout_metrics_and_editor_view_sidebar_gutter_statusbar_and_dpi() {
     hidpi.set_font_metrics(18.0, 26.0, 100);
     let m = hidpi.metrics(100);
     assert_eq!(m.sidebar_w_px, 360.0);
-    assert_eq!(m.sidebar_rect_px, [0.0, m.editor_top_y_px, 360.0, m.editor_bottom_y_px - m.editor_top_y_px]);
-    assert_eq!(m.sidebar_border_rect_px, [360.0, m.editor_top_y_px, 1.0, m.editor_bottom_y_px - m.editor_top_y_px]);
+    assert_eq!(
+        m.sidebar_rect_px,
+        [
+            0.0,
+            m.editor_top_y_px,
+            360.0,
+            m.editor_bottom_y_px - m.editor_top_y_px
+        ]
+    );
+    assert_eq!(
+        m.sidebar_border_rect_px,
+        [
+            360.0,
+            m.editor_top_y_px,
+            1.0,
+            m.editor_bottom_y_px - m.editor_top_y_px
+        ]
+    );
     assert_eq!(m.gutter_rect_px[0], 361.0);
     assert_eq!(
         m.text_origin_x_px,
@@ -110,7 +124,10 @@ fn layout_metrics_and_editor_view_sidebar_gutter_statusbar_and_dpi() {
     );
     assert_eq!(m_clean.status_h_px, 0.0);
     assert_eq!(m_clean.editor_bottom_y_px, 1080.0);
-    assert!((hidpi.editor_height_logical() - (1080.0 - TAB_BAR_HEIGHT_LOGICAL * 1.5) / 1.5).abs() < 1e-4);
+    assert!(
+        (hidpi.editor_height_logical() - (1080.0 - TAB_BAR_HEIGHT_LOGICAL * 1.5) / 1.5).abs()
+            < 1e-4
+    );
 
     // Dynamic font metrics drive pixel_to_line_col, caret_rect_px, highlight, and underline rects.
     let doc = Document::from_text("abcdef\n012345\nxyz");
@@ -181,7 +198,11 @@ fn sidebar_layout_prefixes_roles_slicing_and_hit_testing() {
     let layout_exp = SidebarLayout::compute(&tree, &metrics, Some(&main_rs)).unwrap();
     assert_eq!(layout_exp.rows[0].prefix, "▾ ");
     assert_eq!(layout_exp.rows[0].role, SidebarRowRole::Directory);
-    let main_row = layout_exp.rows.iter().find(|r| r.name == "main.rs").unwrap();
+    let main_row = layout_exp
+        .rows
+        .iter()
+        .find(|r| r.name == "main.rs")
+        .unwrap();
     assert_eq!(main_row.prefix, "  ");
     assert_eq!(main_row.role, SidebarRowRole::ActiveFile);
     assert!(main_row.is_selected);
@@ -190,19 +211,39 @@ fn sidebar_layout_prefixes_roles_slicing_and_hit_testing() {
     // Hit testing maps y_px accurately at 1.5x DPI.
     let row_h = SIDEBAR_ROW_HEIGHT_LOGICAL * 1.5;
     assert_eq!(
-        SidebarLayout::row_at_y(&metrics, tree.scroll_offset(), tree.rows().len(), metrics.editor_top_y_px + 2.0),
+        SidebarLayout::row_at_y(
+            &metrics,
+            tree.scroll_offset(),
+            tree.rows().len(),
+            metrics.editor_top_y_px + 2.0
+        ),
         Some(0)
     );
     assert_eq!(
-        SidebarLayout::row_at_y(&metrics, tree.scroll_offset(), tree.rows().len(), metrics.editor_top_y_px + row_h + 2.0),
+        SidebarLayout::row_at_y(
+            &metrics,
+            tree.scroll_offset(),
+            tree.rows().len(),
+            metrics.editor_top_y_px + row_h + 2.0
+        ),
         Some(1)
     );
     assert_eq!(
-        SidebarLayout::row_at_y(&metrics, tree.scroll_offset(), tree.rows().len(), metrics.editor_top_y_px - 1.0),
+        SidebarLayout::row_at_y(
+            &metrics,
+            tree.scroll_offset(),
+            tree.rows().len(),
+            metrics.editor_top_y_px - 1.0
+        ),
         None
     );
     assert_eq!(
-        SidebarLayout::row_at_y(&metrics, tree.scroll_offset(), tree.rows().len(), metrics.editor_bottom_y_px),
+        SidebarLayout::row_at_y(
+            &metrics,
+            tree.scroll_offset(),
+            tree.rows().len(),
+            metrics.editor_bottom_y_px
+        ),
         None
     );
 
@@ -222,12 +263,22 @@ fn sidebar_layout_prefixes_roles_slicing_and_hit_testing() {
     assert_eq!(small_layout.rows.len(), 4);
     assert_eq!(small_layout.scroll_offset, 7);
     assert_eq!(
-        SidebarLayout::row_at_y(&small_m, many_tree.scroll_offset(), many_tree.rows().len(), small_m.editor_top_y_px + 1.0),
+        SidebarLayout::row_at_y(
+            &small_m,
+            many_tree.scroll_offset(),
+            many_tree.rows().len(),
+            small_m.editor_top_y_px + 1.0
+        ),
         Some(7)
     );
     // Row 4 is outside max_visible_rows (88px fits 4*22=88px).
     assert_eq!(
-        SidebarLayout::row_at_y(&small_m, many_tree.scroll_offset(), many_tree.rows().len(), small_m.editor_top_y_px + 89.0),
+        SidebarLayout::row_at_y(
+            &small_m,
+            many_tree.scroll_offset(),
+            many_tree.rows().len(),
+            small_m.editor_top_y_px + 89.0
+        ),
         None
     );
     let _ = &mut many_dir;
@@ -244,12 +295,18 @@ fn palette_state_modes_gt_switching_execution_and_quick_open_compat() {
     assert!(!palette.is_open());
 
     // Ctrl+P opens Files mode.
-    assert_eq!(palette.toggle_mode(PaletteMode::Files, &mut index), PaletteAction::Redraw);
+    assert_eq!(
+        palette.toggle_mode(PaletteMode::Files, &mut index),
+        PaletteAction::Redraw
+    );
     assert_eq!(palette.mode(), PaletteMode::Files);
     assert_eq!(palette.file_matches().len(), 2);
 
     // Typing `>` switches seamlessly to Commands mode; typing query filters commands.
-    assert_eq!(palette.handle_text(">zoom in", &mut index), PaletteAction::Redraw);
+    assert_eq!(
+        palette.handle_text(">zoom in", &mut index),
+        PaletteAction::Redraw
+    );
     assert_eq!(palette.mode(), PaletteMode::Commands);
     assert!(palette.entered_commands_via_gt());
     assert_eq!(palette.query(), "zoom in");
@@ -266,15 +323,24 @@ fn palette_state_modes_gt_switching_execution_and_quick_open_compat() {
     assert!(!palette.entered_commands_via_gt());
 
     // Ctrl+Shift+P switches from Files directly to Commands mode; pressing again closes.
-    assert_eq!(palette.toggle_mode(PaletteMode::Commands, &mut index), PaletteAction::Redraw);
+    assert_eq!(
+        palette.toggle_mode(PaletteMode::Commands, &mut index),
+        PaletteAction::Redraw
+    );
     assert_eq!(palette.mode(), PaletteMode::Commands);
-    assert_eq!(palette.command_matches().len(), 52);
-    assert_eq!(palette.toggle_mode(PaletteMode::Commands, &mut index), PaletteAction::Closed);
+    assert_eq!(palette.command_matches().len(), 73);
+    assert_eq!(
+        palette.toggle_mode(PaletteMode::Commands, &mut index),
+        PaletteAction::Closed
+    );
     assert!(!palette.is_open());
 
     // Executing a command via Enter closes palette BEFORE returning ExecuteCommand.
     palette.open(PaletteMode::Commands, &mut index);
-    assert_eq!(palette.handle_text("Quick Open", &mut index), PaletteAction::Redraw);
+    assert_eq!(
+        palette.handle_text("Quick Open", &mut index),
+        PaletteAction::Redraw
+    );
     assert_eq!(
         palette.handle_enter(),
         PaletteAction::ExecuteCommand(CommandId::FileQuickOpen)
@@ -302,13 +368,14 @@ fn resolved_theme_valid_hex_and_partial_invalid_fallback() {
     assert_eq!(default_theme.accent_soft, ACCENT_SOFT);
 
     let custom = ThemeConfig {
-        canvas_bg: "#112233".to_string(),
-        surface: "not-a-hex".to_string(),
-        border: "#AABBCC".to_string(),
-        text_primary: "#FFF".to_string(),      // invalid short hex -> fallback
-        text_muted: "#12345678".to_string(),   // invalid alpha hex -> fallback
-        accent: "#00FFAA".to_string(),
-        accent_soft: "".to_string(),
+        canvas_bg: Some("#112233".to_string()),
+        surface: Some("not-a-hex".to_string()),
+        border: Some("#AABBCC".to_string()),
+        text_primary: Some("#FFF".to_string()), // invalid short hex -> fallback
+        text_muted: Some("#12345678".to_string()), // invalid alpha hex -> fallback
+        accent: Some("#00FFAA".to_string()),
+        accent_soft: Some("".to_string()),
+        ..Default::default()
     };
     let resolved = ResolvedTheme::from_config(&custom);
     assert_eq!(resolved.canvas_bg.to_srgb_bytes(), [0x11, 0x22, 0x33]);

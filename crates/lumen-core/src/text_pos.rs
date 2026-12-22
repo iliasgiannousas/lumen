@@ -128,10 +128,7 @@ fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
 
 /// Applies UTF-16 edits to pure text, preserving the dominant original line ending
 /// (`\r\n` vs `\n`) on output. Validates bounds and overlapping edits before editing.
-pub fn apply_utf16_edits_to_str(
-    content: &str,
-    edits: &[Utf16TextEdit],
-) -> Result<String, String> {
+pub fn apply_utf16_edits_to_str(content: &str, edits: &[Utf16TextEdit]) -> Result<String, String> {
     if edits.is_empty() {
         return Ok(content.to_string());
     }
@@ -243,19 +240,30 @@ mod tests {
         assert_eq!(parse_line_col_target(":42"), Ok((42, None)));
         assert_eq!(parse_line_col_target(":42:8"), Ok((42, Some(8))));
         assert_eq!(parse_line_col_target("  :42:8  "), Ok((42, Some(8))));
-        for bad in ["", " ", "0", "0:2", "1:0", "abc", "1:x", "1:2:3", "1:", ":", "-1"] {
-            assert!(parse_line_col_target(bad).is_err(), "expected error for {bad:?}");
+        for bad in [
+            "", " ", "0", "0:2", "1:0", "abc", "1:x", "1:2:3", "1:", ":", "-1",
+        ] {
+            assert!(
+                parse_line_col_target(bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 
     #[test]
     fn pure_text_batch_edits_preserve_crlf_and_utf16_safety() {
-        let texts = vec![
-            ("αβγ foo baz\nsecond foo line\n", vec![
-                Utf16TextEdit::new(0, 4, 0, 7, "bar"),
-                Utf16TextEdit::new(1, 7, 1, 10, "qux"),
-            ]),
-            ("line1\r\nsecond foo\r\n", vec![Utf16TextEdit::new(1, 7, 1, 10, "bar")]),
+        let texts = [
+            (
+                "αβγ foo baz\nsecond foo line\n",
+                vec![
+                    Utf16TextEdit::new(0, 4, 0, 7, "bar"),
+                    Utf16TextEdit::new(1, 7, 1, 10, "qux"),
+                ],
+            ),
+            (
+                "line1\r\nsecond foo\r\n",
+                vec![Utf16TextEdit::new(1, 7, 1, 10, "bar")],
+            ),
         ];
         let lf = apply_utf16_edits_to_str(texts[0].0, &texts[0].1).unwrap();
         assert_eq!(lf, "αβγ bar baz\nsecond qux line\n");
@@ -269,5 +277,4 @@ mod tests {
         ];
         assert!(apply_utf16_edits_to_str("abcdef", &overlap).is_err());
     }
-
 }

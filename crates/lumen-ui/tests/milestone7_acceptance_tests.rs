@@ -157,17 +157,22 @@ fn headless_project_search_worker_debounce_cancellation_regex_error_and_jump() {
             }
             let search_gen = req.generation;
             let check = || worker_gen.load(Ordering::Acquire) != search_gen;
-            match run_project_search_with_progress(&req.root, &req.options, check, |batch, _done| {
-                if !batch.is_empty() {
-                    let _ = ev_tx.send(Progress {
-                        generation: search_gen,
-                        groups: batch.to_vec(),
-                        done: false,
-                        truncated: false,
-                        error: None,
-                    });
-                }
-            }) {
+            match run_project_search_with_progress(
+                &req.root,
+                &req.options,
+                check,
+                |batch, _done| {
+                    if !batch.is_empty() {
+                        let _ = ev_tx.send(Progress {
+                            generation: search_gen,
+                            groups: batch.to_vec(),
+                            done: false,
+                            truncated: false,
+                            error: None,
+                        });
+                    }
+                },
+            ) {
                 Ok(report) if !report.cancelled => {
                     let _ = ev_tx.send(Progress {
                         generation: search_gen,
@@ -364,7 +369,10 @@ fn headless_split_pane_shared_buffer_and_dirty_preservation() {
     ));
     let shared_id = buffers.buffer_ids()[0];
     let dirty_id = buffers.new_untitled();
-    buffers.get_mut(dirty_id).unwrap().insert_str("unsaved draft");
+    buffers
+        .get_mut(dirty_id)
+        .unwrap()
+        .insert_str("unsaved draft");
 
     let mut layout = WorkspaceLayoutState::new(shared_id);
     let view = EditorView::new(1280, 720, 1.0);
@@ -413,16 +421,17 @@ fn headless_split_pane_shared_buffer_and_dirty_preservation() {
         assert!(doc.tree().is_some());
     }
     layout.clamp_pane_views(shared_id, buffers.get(shared_id).unwrap());
-    let p0_vs = layout
-        .pane(0)
-        .unwrap()
-        .view_states
-        .get(&shared_id)
-        .unwrap();
+    let p0_vs = layout.pane(0).unwrap().view_states.get(&shared_id).unwrap();
     assert!(p0_vs.cursor <= buffers.get(shared_id).unwrap().len_chars());
 
     assert!(buffers.get_mut(shared_id).unwrap().undo());
-    assert!(buffers.get(shared_id).unwrap().text().contains("fn item_75()"));
+    assert!(
+        buffers
+            .get(shared_id)
+            .unwrap()
+            .text()
+            .contains("fn item_75()")
+    );
 
     // Open dirty buffer in pane 1, close pane 1 -> dirty buffer preserved in pane 0.
     layout.pane_mut(1).unwrap().open_or_focus_tab(dirty_id);

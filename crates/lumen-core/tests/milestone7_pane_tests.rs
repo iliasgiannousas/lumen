@@ -61,10 +61,7 @@ fn buffer_id_lifecycle_dedup_iteration_order_and_errors() {
 
     // Path lookup & deduplication via normalized path.
     assert_eq!(bm.find_by_path(&file_a), Some(id_a));
-    assert_eq!(
-        bm.find_by_path(&dir.path().join("sub/../a.rs")),
-        Some(id_a)
-    );
+    assert_eq!(bm.find_by_path(&dir.path().join("sub/../a.rs")), Some(id_a));
     assert_eq!(bm.find_by_path(&missing), None);
 
     let (id_a_again, already_again) = bm
@@ -134,7 +131,6 @@ fn pane_state_tab_operations_and_view_state_save_restore() {
             selection_anchor: Some(6),
             selections: vec![Selection::new(6, 17)],
             primary_index: 0,
-            ..Default::default()
         })
     );
 
@@ -202,7 +198,6 @@ fn split_copies_active_buffer_and_view_state_and_clamps_ratio() {
             selection_anchor: Some(2),
             selections: vec![Selection::new(2, 9)],
             primary_index: 0,
-            ..Default::default()
         })
     );
 
@@ -210,7 +205,9 @@ fn split_copies_active_buffer_and_view_state_and_clamps_ratio() {
     layout.pane_mut(1).unwrap().open_or_focus_tab(buf2);
     layout.split(SplitAxis::Horizontal);
     match &layout {
-        WorkspaceLayoutState::Split { axis, ratio, panes, .. } => {
+        WorkspaceLayoutState::Split {
+            axis, ratio, panes, ..
+        } => {
             assert_eq!(*axis, SplitAxis::Horizontal);
             assert_eq!(*ratio, DEFAULT_SPLIT_RATIO);
             assert_eq!(panes[0].tabs, vec![buf1, buf2]);
@@ -273,7 +270,9 @@ fn close_active_pane_retains_dirty_buffers_and_reports_clean_unreferenced() {
     assert!(!bm.get(clean_closing_only).unwrap().is_dirty());
 
     let mut layout = WorkspaceLayoutState::new(shared_id);
-    layout.active_pane_mut().open_or_focus_tab(clean_surviving_only);
+    layout
+        .active_pane_mut()
+        .open_or_focus_tab(clean_surviving_only);
     layout.active_pane_mut().switch_to(0);
 
     layout.split(SplitAxis::Vertical);
@@ -281,7 +280,11 @@ fn close_active_pane_retains_dirty_buffers_and_reports_clean_unreferenced() {
     {
         let p1 = layout.pane_mut(1).unwrap();
         p1.open_or_focus_tab(dirty_closing_only);
-        p1.save_view_state(dirty_closing_only, bm.get(dirty_closing_only).unwrap(), 77.0);
+        p1.save_view_state(
+            dirty_closing_only,
+            bm.get(dirty_closing_only).unwrap(),
+            77.0,
+        );
         p1.open_or_focus_tab(clean_closing_only);
     }
 
@@ -309,7 +312,6 @@ fn close_active_pane_retains_dirty_buffers_and_reports_clean_unreferenced() {
             selection_anchor: None,
             selections: vec![Selection::caret(12)],
             primary_index: 0,
-            ..Default::default()
         })
     );
 
@@ -407,8 +409,18 @@ fn shared_buffer_edits_sync_and_clamp_pane_views_safely() {
     }
 
     // Both panes reference the exact same live Document in BufferManager.
-    assert_eq!(bm.get(layout.pane(0).unwrap().active_buffer_id()).unwrap().text(), "a\r\nb");
-    assert_eq!(bm.get(layout.pane(1).unwrap().active_buffer_id()).unwrap().text(), "a\r\nb");
+    assert_eq!(
+        bm.get(layout.pane(0).unwrap().active_buffer_id())
+            .unwrap()
+            .text(),
+        "a\r\nb"
+    );
+    assert_eq!(
+        bm.get(layout.pane(1).unwrap().active_buffer_id())
+            .unwrap()
+            .text(),
+        "a\r\nb"
+    );
 
     // Set pane 0's cursor & anchor to index 2 (between '\r' and '\n') and negative/NaN scroll_y.
     layout.pane_mut(0).unwrap().view_states.insert(

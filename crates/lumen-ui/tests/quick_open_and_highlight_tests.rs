@@ -19,10 +19,8 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "lumen_ui_m2_{prefix}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("lumen_ui_m2_{prefix}_{}_{id}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -73,14 +71,14 @@ fn assert_rich_spans_valid(body: &str, spans: &[(Range<usize>, HighlightKind)]) 
 #[test]
 fn theme_highlight_color_warm_amber_parity() {
     let expected: [(HighlightKind, [u8; 3]); 8] = [
-        (HighlightKind::Keyword, [0xF5, 0x9E, 0x0B]),        // #F59E0B
-        (HighlightKind::String, [0xA3, 0xE6, 0x35]),         // #A3E635
-        (HighlightKind::Comment, [0x64, 0x74, 0x8B]),        // #64748B
-        (HighlightKind::Function, [0x38, 0xBD, 0xF8]),       // #38BDF8
-        (HighlightKind::Type, [0xFD, 0xE6, 0x8A]),           // #FDE68A
+        (HighlightKind::Keyword, [0xF5, 0x9E, 0x0B]),  // #F59E0B
+        (HighlightKind::String, [0xA3, 0xE6, 0x35]),   // #A3E635
+        (HighlightKind::Comment, [0x64, 0x74, 0x8B]),  // #64748B
+        (HighlightKind::Function, [0x38, 0xBD, 0xF8]), // #38BDF8
+        (HighlightKind::Type, [0xFD, 0xE6, 0x8A]),     // #FDE68A
         (HighlightKind::NumberConstant, [0xFB, 0x92, 0x3C]), // #FB923C
-        (HighlightKind::Variable, [0xE2, 0xE8, 0xF0]),       // #E2E8F0
-        (HighlightKind::Punctuation, [0x94, 0xA3, 0xB8]),    // #94A3B8
+        (HighlightKind::Variable, [0xE2, 0xE8, 0xF0]), // #E2E8F0
+        (HighlightKind::Punctuation, [0x94, 0xA3, 0xB8]), // #94A3B8
     ];
 
     for (kind, rgb) in expected {
@@ -100,8 +98,14 @@ fn buffered_line_range_and_visible_rich_spans_invariants() {
     assert_eq!(buffered_line_range(0..0, 100, SCROLL_BUFFER_LINES), 0..0);
     assert_eq!(buffered_line_range(0..10, 0, SCROLL_BUFFER_LINES), 0..0);
     assert_eq!(buffered_line_range(3..12, 100, SCROLL_BUFFER_LINES), 0..20);
-    assert_eq!(buffered_line_range(20..40, 100, SCROLL_BUFFER_LINES), 12..48);
-    assert_eq!(buffered_line_range(90..100, 100, SCROLL_BUFFER_LINES), 82..100);
+    assert_eq!(
+        buffered_line_range(20..40, 100, SCROLL_BUFFER_LINES),
+        12..48
+    );
+    assert_eq!(
+        buffered_line_range(90..100, 100, SCROLL_BUFFER_LINES),
+        82..100
+    );
 
     let mut hl = SyntaxHighlighter::new();
 
@@ -119,27 +123,60 @@ fn buffered_line_range_and_visible_rich_spans_invariants() {
         "// café 中 🦀\r\n\r\nfn greet() -> i32 {\r\n    let s = \"é中🦀\";\r\n    42\r\n}\r\n",
         Language::Rust,
     );
-    let (gutter, body, spans) = build_visible_rich_spans(&rust_doc, 0..rust_doc.len_lines(), &mut hl);
+    let (gutter, body, spans) =
+        build_visible_rich_spans(&rust_doc, 0..rust_doc.len_lines(), &mut hl);
     let (legacy_gutter, legacy_body) = slice_visible_strings(&rust_doc, 0..rust_doc.len_lines());
     assert_eq!(gutter, legacy_gutter);
     assert_eq!(body, legacy_body);
     assert_rich_spans_valid(&body, &spans);
-    assert!(spans.iter().any(|(r, k)| &body[r.clone()] == "fn" && *k == HighlightKind::Keyword));
-    assert!(spans.iter().any(|(r, k)| &body[r.clone()] == "\"é中🦀\"" && *k == HighlightKind::String));
-    assert!(spans.iter().any(|(r, k)| &body[r.clone()] == "42" && *k == HighlightKind::NumberConstant));
+    assert!(
+        spans
+            .iter()
+            .any(|(r, k)| &body[r.clone()] == "fn" && *k == HighlightKind::Keyword)
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|(r, k)| &body[r.clone()] == "\"é中🦀\"" && *k == HighlightKind::String)
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|(r, k)| &body[r.clone()] == "42" && *k == HighlightKind::NumberConstant)
+    );
 
     // JSON & TOML rich spans.
-    let json_doc = Document::from_text_with_language("{\"k\": \"é🦀\",\n\"n\": 9}\n", Language::Json);
-    let (_, json_body, json_spans) = build_visible_rich_spans(&json_doc, 0..json_doc.len_lines(), &mut hl);
+    let json_doc =
+        Document::from_text_with_language("{\"k\": \"é🦀\",\n\"n\": 9}\n", Language::Json);
+    let (_, json_body, json_spans) =
+        build_visible_rich_spans(&json_doc, 0..json_doc.len_lines(), &mut hl);
     assert_rich_spans_valid(&json_body, &json_spans);
-    assert!(json_spans.iter().any(|(r, k)| &json_body[r.clone()] == "\"k\"" && *k == HighlightKind::String));
-    assert!(json_spans.iter().any(|(r, k)| &json_body[r.clone()] == "9" && *k == HighlightKind::NumberConstant));
+    assert!(
+        json_spans
+            .iter()
+            .any(|(r, k)| &json_body[r.clone()] == "\"k\"" && *k == HighlightKind::String)
+    );
+    assert!(
+        json_spans
+            .iter()
+            .any(|(r, k)| &json_body[r.clone()] == "9" && *k == HighlightKind::NumberConstant)
+    );
 
-    let toml_doc = Document::from_text_with_language("[pkg]\nname = \"é中\"\ncount = 3\n", Language::Toml);
-    let (_, toml_body, toml_spans) = build_visible_rich_spans(&toml_doc, 0..toml_doc.len_lines(), &mut hl);
+    let toml_doc =
+        Document::from_text_with_language("[pkg]\nname = \"é中\"\ncount = 3\n", Language::Toml);
+    let (_, toml_body, toml_spans) =
+        build_visible_rich_spans(&toml_doc, 0..toml_doc.len_lines(), &mut hl);
     assert_rich_spans_valid(&toml_body, &toml_spans);
-    assert!(toml_spans.iter().any(|(r, k)| &toml_body[r.clone()] == "pkg" && *k == HighlightKind::Type));
-    assert!(toml_spans.iter().any(|(r, k)| &toml_body[r.clone()] == "3" && *k == HighlightKind::NumberConstant));
+    assert!(
+        toml_spans
+            .iter()
+            .any(|(r, k)| &toml_body[r.clone()] == "pkg" && *k == HighlightKind::Type)
+    );
+    assert!(
+        toml_spans
+            .iter()
+            .any(|(r, k)| &toml_body[r.clone()] == "3" && *k == HighlightKind::NumberConstant)
+    );
 
     // Large document viewport + SCROLL_BUFFER_LINES scoping.
     let mut big_src = String::new();
@@ -253,7 +290,10 @@ fn quick_open_state_interactions_and_palette_layout() {
     assert!(qo.scroll_offset() <= 6);
 
     // Non-matching query empties matches and activates empty-match guards.
-    assert_eq!(qo.handle_text("no_such_file_xyz", &mut index), QuickOpenAction::Redraw);
+    assert_eq!(
+        qo.handle_text("no_such_file_xyz", &mut index),
+        QuickOpenAction::Redraw
+    );
     assert!(qo.matches().is_empty());
     assert_eq!(qo.handle_move_up(), QuickOpenAction::None);
     assert_eq!(qo.handle_move_down(), QuickOpenAction::None);
@@ -278,7 +318,10 @@ fn quick_open_state_interactions_and_palette_layout() {
 
     // Backspace filtering + Esc close.
     qo.open(&mut index);
-    assert_eq!(qo.handle_text("mod_12", &mut index), QuickOpenAction::Redraw);
+    assert_eq!(
+        qo.handle_text("mod_12", &mut index),
+        QuickOpenAction::Redraw
+    );
     assert_eq!(qo.matches()[0].relative_path, "src/mod_12.rs");
     assert_eq!(qo.handle_backspace(&mut index), QuickOpenAction::Redraw);
     assert_eq!(qo.query(), "mod_1");

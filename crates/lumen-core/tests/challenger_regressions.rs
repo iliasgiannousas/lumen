@@ -75,7 +75,11 @@ fn search_state_unicode_case_folding_line_breaks_and_active_shrink() {
     assert_eq!(search.match_count(), 0);
     search.set_query("İ", &rope);
     assert_eq!(search.match_count(), 1);
-    assert_eq!(rope.slice(search.matches()[0].char_start..search.matches()[0].char_end).to_string(), "İ");
+    assert_eq!(
+        rope.slice(search.matches()[0].char_start..search.matches()[0].char_end)
+            .to_string(),
+        "İ"
+    );
 
     // 'ẞ' and 'ß' fold together via c.to_lowercase().
     search.set_query("ẞ", &rope);
@@ -88,8 +92,16 @@ fn search_state_unicode_case_folding_line_breaks_and_active_shrink() {
     // Kelvin sign 'K' folds to ASCII 'k' even when query is ASCII "k".
     search.set_query("k", &rope);
     assert_eq!(search.match_count(), 2);
-    assert_eq!(rope.slice(search.matches()[0].char_start..search.matches()[0].char_end).to_string(), "K");
-    assert_eq!(rope.slice(search.matches()[1].char_start..search.matches()[1].char_end).to_string(), "k");
+    assert_eq!(
+        rope.slice(search.matches()[0].char_start..search.matches()[0].char_end)
+            .to_string(),
+        "K"
+    );
+    assert_eq!(
+        rope.slice(search.matches()[1].char_start..search.matches()[1].char_end)
+            .to_string(),
+        "k"
+    );
 
     // Ohm sign 'Ω' folds to 'ω'.
     search.set_query("Ω", &rope);

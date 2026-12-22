@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod file_tree;
 pub mod git;
 pub mod git_diff;
+pub mod keybindings;
 pub mod lsp_ui_helpers;
 pub mod nav_history;
 pub mod pane;
@@ -14,24 +15,33 @@ pub mod selection;
 pub mod session;
 pub mod syntax;
 pub mod text_pos;
+pub mod theme;
+pub mod trust;
 pub mod undo;
 pub mod workspace;
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ropey::{Rope, RopeSlice};
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
 pub use buffers::{BufferId, BufferManager, TabInfo};
-pub use commands::{CommandEntry, CommandId, CommandMatch, CommandMatcher, builtin_commands};
+pub use commands::{
+    CommandEntry, CommandId, CommandMatch, CommandMatcher, all_command_ids, builtin_commands,
+    command_entry,
+};
 pub use config::{
-    EditorConfig, GitConfig, LspConfig, LspServerConfig, LumenConfig, SearchConfig, SessionConfig,
-    TerminalConfig, ThemeConfig, UiConfig, config_path, default_config_toml,
-    ensure_default_config_file, load_config, load_config_from_path, parse_hex_color,
-    parse_hex_color_or, resolve_config_path_with_env, save_config, save_config_to_path,
+    EditorConfig, GitConfig, LspConfig, LspServerConfig, LumenConfig, MergedConfigResult,
+    SearchConfig, SessionConfig, TerminalConfig, ThemeConfig, UiConfig, config_path,
+    default_config_toml, default_workspace_config_toml, ensure_default_config_file,
+    ensure_default_workspace_config_file, load_config, load_config_from_path, load_merged_config,
+    load_merged_config_from_paths, merge_toml_tables, parse_hex_color, parse_hex_color_or,
+    resolve_config_path_with_env, save_config, save_config_to_path,
+    strip_restricted_workspace_keys, workspace_config_path,
 };
 pub use diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticStore, normalize_path};
 pub use file_tree::{FileTree, TreeRow};
@@ -41,13 +51,11 @@ pub use git_diff::{
     MAX_GIT_DIFF_LINES, compute_line_diff, compute_line_diff_guarded, exceeds_diff_caps,
     fetch_git_head_content, to_git_relative_path,
 };
-pub use pane::{
-    ClosePaneTabOutcome, DEFAULT_SPLIT_RATIO, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneState,
-    PaneViewState, SplitAxis, WorkspaceLayoutState,
-};
-pub use project_search::{
-    DEFAULT_MAX_PER_FILE, DEFAULT_MAX_TOTAL_MATCHES, FileSearchGroup, MAX_PREVIEW_CHARS,
-    SearchHit, SearchOptions, SearchReport, run_project_search, run_project_search_with_progress,
+pub use keybindings::{
+    BindingEntry, KeyChord, KeyContext, KeyToken, KeybindingsFile, Keymap, KeymapWarning,
+    default_keybindings_toml, ensure_default_keybindings_file, keybindings_path, load_keybindings,
+    load_keybindings_from_path, resolve_keybindings_path_for_config,
+    resolve_keybindings_path_with_env, save_keybindings, save_keybindings_to_path,
 };
 pub use lsp_ui_helpers::{
     HoverBlock, HoverSpan, OutlineSymbol, OutlineSymbolNode, flatten_outline_nodes,
@@ -55,17 +63,37 @@ pub use lsp_ui_helpers::{
     sort_outline_symbols, strip_lsp_snippet,
 };
 pub use nav_history::{NAV_HISTORY_CAP, NavLocation, NavigationHistory};
+pub use pane::{
+    ClosePaneTabOutcome, DEFAULT_SPLIT_RATIO, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneState,
+    PaneViewState, SplitAxis, WorkspaceDividerLayout, WorkspaceLayoutState, WorkspaceLeafLayout,
+    WorkspaceSplitNode,
+};
+pub use project_search::{
+    DEFAULT_MAX_PER_FILE, DEFAULT_MAX_TOTAL_MATCHES, FileSearchGroup, MAX_PREVIEW_CHARS, SearchHit,
+    SearchOptions, SearchReport, run_project_search, run_project_search_with_progress,
+};
 pub use search::{MatchSpan, SearchState};
 pub use selection::Selection;
 pub use session::{
-    SESSION_SCHEMA_VERSION, SavedLayout, SavedPane, SavedViewState, SessionState, delete_session,
-    load_session, load_session_from_path, resolve_session_dir_with_env, save_session,
-    save_session_to_path, session_file_path, session_state_dir,
+    LAST_WORKSPACE_FILENAME, SESSION_SCHEMA_VERSION, SavedLayout, SavedPane, SavedTerminalNode,
+    SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SessionState, delete_session,
+    last_workspace_path, load_last_workspace, load_last_workspace_from_path, load_session,
+    load_session_from_path, resolve_session_dir_with_env, save_last_workspace,
+    save_last_workspace_to_path, save_session, save_session_to_path, session_file_path,
+    session_state_dir,
 };
 pub use syntax::{HighlightKind, Language, SyntaxHighlighter};
 pub use text_pos::{
     BatchEditMeta, Utf16TextEdit, apply_utf16_edits_to_str, char_col_to_utf16,
     parse_line_col_target, utf16_to_char_col,
+};
+pub use theme::{
+    Rgb, Rgba, ThemeColors, ThemePresetInfo, find_theme_preset, linear_to_srgb_channel,
+    list_theme_presets, resolve_theme_colors, srgb_channel_to_linear,
+};
+pub use trust::{
+    TRUSTED_WORKSPACES_FILENAME, TrustStore, canonicalize_workspace_path,
+    resolve_trusted_workspaces_path_with_env, trusted_workspaces_path,
 };
 pub use undo::{EditOp, Transaction, UndoHistory};
 pub use workspace::{IndexedFile, SearchMatch, WorkspaceIndex};
@@ -101,6 +129,77 @@ enum MoveKind {
 
 pub const MAX_CURSORS: usize = 200;
 
+/// Process-wide unique content-generation tokens. Every Document state gets a value
+/// never handed out before, so equal generations imply identical content/syntax
+/// even across document replacement (reload) at the same buffer id.
+fn next_content_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn write_rope_atomic(path: &Path, rope: &Rope) -> io::Result<()> {
+    static DOC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file path cannot be empty",
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file path must include a file name",
+        )
+    })?;
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent_dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("parent directory does not exist: {}", parent_dir.display()),
+        ));
+    }
+
+    let pid = std::process::id();
+    let file_name_lossy = file_name.to_string_lossy();
+    let (file, tmp_path) = loop {
+        let counter = DOC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".{file_name_lossy}.lumen-tmp.{pid}.{counter}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        let mut writer = BufWriter::new(file);
+        rope.write_to(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 pub struct Document {
     rope: Rope,
     cursor_char: usize,
@@ -116,6 +215,7 @@ pub struct Document {
     syntax_tree: Option<Tree>,
     parser: Option<Parser>,
     parse_stats: ParseStats,
+    content_generation: u64,
 }
 
 impl Default for Document {
@@ -141,6 +241,7 @@ impl Clone for Document {
             syntax_tree: self.syntax_tree.clone(),
             parser: Self::create_parser(self.language),
             parse_stats: self.parse_stats,
+            content_generation: self.content_generation,
         }
     }
 }
@@ -180,6 +281,7 @@ impl Document {
             syntax_tree: None,
             parser: None,
             parse_stats: ParseStats::default(),
+            content_generation: next_content_generation(),
         }
     }
 
@@ -199,6 +301,7 @@ impl Document {
             syntax_tree: None,
             parser: None,
             parse_stats: ParseStats::default(),
+            content_generation: next_content_generation(),
         }
     }
 
@@ -218,6 +321,7 @@ impl Document {
             syntax_tree: None,
             parser: None,
             parse_stats: ParseStats::default(),
+            content_generation: next_content_generation(),
         };
         if language != Language::PlainText {
             doc.full_parse();
@@ -228,7 +332,7 @@ impl Document {
     pub fn open_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path_ref = path.as_ref();
         let content = std::fs::read_to_string(path_ref)?;
-        let language = Language::from_path(Some(path_ref));
+        let language = Language::from_path_and_content(Some(path_ref), &content);
         let mut doc = Self {
             rope: Rope::from_str(&content),
             cursor_char: 0,
@@ -244,6 +348,7 @@ impl Document {
             syntax_tree: None,
             parser: None,
             parse_stats: ParseStats::default(),
+            content_generation: next_content_generation(),
         };
         if language != Language::PlainText {
             doc.full_parse();
@@ -258,10 +363,7 @@ impl Document {
                 "cannot save unnamed document without a path",
             ));
         };
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        self.rope.write_to(&mut writer)?;
-        writer.flush()?;
+        write_rope_atomic(path, &self.rope)?;
         self.undo_history.mark_saved();
         self.dirty = self.undo_history.is_dirty();
         Ok(())
@@ -269,11 +371,8 @@ impl Document {
 
     pub fn save_file_as<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
         let path_buf = path.as_ref().to_path_buf();
-        let file = File::create(&path_buf)?;
-        let mut writer = BufWriter::new(file);
-        self.rope.write_to(&mut writer)?;
-        writer.flush()?;
-        let new_lang = Language::from_path(Some(&path_buf));
+        write_rope_atomic(&path_buf, &self.rope)?;
+        let new_lang = Language::from_path_and_content(Some(&path_buf), &self.text());
         self.path = Some(path_buf);
         self.undo_history.mark_saved();
         self.dirty = self.undo_history.is_dirty();
@@ -283,12 +382,20 @@ impl Document {
         Ok(())
     }
 
+    /// Monotonic counter bumped on every content/syntax mutation (edits, undo/redo,
+    /// language changes). Used by renderers to cache shaped text.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation
+    }
+
     pub fn language(&self) -> Language {
         self.language
     }
 
     pub fn set_language(&mut self, language: Language) {
-        if self.language == language && (language == Language::PlainText || self.syntax_tree.is_some()) {
+        if self.language == language
+            && (language == Language::PlainText || self.syntax_tree.is_some())
+        {
             return;
         }
         self.language = language;
@@ -371,9 +478,7 @@ impl Document {
         {
             first.2 = true;
         }
-        items.sort_by_key(|(sel, _, _)| {
-            (sel.min(), sel.max(), sel.anchor, sel.head)
-        });
+        items.sort_by_key(|(sel, _, _)| (sel.min(), sel.max(), sel.anchor, sel.head));
         let mut merged: Vec<(Selection, Option<usize>, bool)> = Vec::with_capacity(items.len());
         for (sel, pref, is_primary) in items {
             if let Some(last) = merged.last_mut() {
@@ -442,7 +547,11 @@ impl Document {
 
     pub fn selection_anchor(&self) -> Option<usize> {
         let sel = self.primary_selection();
-        if sel.is_empty() { None } else { Some(sel.anchor) }
+        if sel.is_empty() {
+            None
+        } else {
+            Some(sel.anchor)
+        }
     }
 
     pub fn selection_range(&self) -> Option<(usize, usize)> {
@@ -468,13 +577,7 @@ impl Document {
             .selections
             .iter()
             .enumerate()
-            .map(|(idx, sel)| {
-                (
-                    Selection::caret(sel.head),
-                    None,
-                    idx == self.primary_index,
-                )
-            })
+            .map(|(idx, sel)| (Selection::caret(sel.head), None, idx == self.primary_index))
             .collect();
         self.commit_items(items);
         self.undo_history.break_coalesce();
@@ -575,9 +678,8 @@ impl Document {
                 ops.push(ins_op);
             }
         }
-        let allow_coalesce = before_sels.len() == 1
-            && before_sels[0].is_empty()
-            && s.chars().count() == 1;
+        let allow_coalesce =
+            before_sels.len() == 1 && before_sels[0].is_empty() && s.chars().count() == 1;
         self.commit_items(new_items);
         self.undo_history.record_with_selections(
             ops,
@@ -944,10 +1046,7 @@ impl Document {
         } else {
             self.cursor_char = tx.cursor_before.min(len);
             self.selection_anchor = tx.selection_before.map(|a| a.min(len));
-            self.commit_single(
-                self.cursor_char,
-                self.selection_anchor,
-            );
+            self.commit_single(self.cursor_char, self.selection_anchor);
         }
         self.dirty = self.undo_history.is_dirty();
         true
@@ -977,10 +1076,7 @@ impl Document {
         } else {
             self.cursor_char = tx.cursor_after.min(len);
             self.selection_anchor = tx.selection_after.map(|a| a.min(len));
-            self.commit_single(
-                self.cursor_char,
-                self.selection_anchor,
-            );
+            self.commit_single(self.cursor_char, self.selection_anchor);
         }
         self.dirty = self.undo_history.is_dirty();
         true
@@ -1030,10 +1126,7 @@ impl Document {
         if head == 0 {
             return 0;
         }
-        if head >= 2
-            && self.rope.char(head - 2) == '\r'
-            && self.rope.char(head - 1) == '\n'
-        {
+        if head >= 2 && self.rope.char(head - 2) == '\r' && self.rope.char(head - 1) == '\n' {
             head - 2
         } else {
             head - 1
@@ -1045,10 +1138,7 @@ impl Document {
         if head >= len {
             return len;
         }
-        if head + 1 < len
-            && self.rope.char(head) == '\r'
-            && self.rope.char(head + 1) == '\n'
-        {
+        if head + 1 < len && self.rope.char(head) == '\r' && self.rope.char(head + 1) == '\n' {
             head + 2
         } else {
             head + 1
@@ -1066,11 +1156,7 @@ impl Document {
                         (None, sel.min(), None)
                     } else {
                         let head = self.move_left_head(sel.head);
-                        (
-                            extend_selection.then_some(sel.anchor),
-                            head,
-                            None,
-                        )
+                        (extend_selection.then_some(sel.anchor), head, None)
                     }
                 }
                 MoveKind::Right => {
@@ -1078,51 +1164,30 @@ impl Document {
                         (None, sel.max(), None)
                     } else {
                         let head = self.move_right_head(sel.head);
-                        (
-                            extend_selection.then_some(sel.anchor),
-                            head,
-                            None,
-                        )
+                        (extend_selection.then_some(sel.anchor), head, None)
                     }
                 }
                 MoveKind::Home => {
                     let line = self.rope.char_to_line(sel.head);
                     let head = self.rope.line_to_char(line);
-                    (
-                        extend_selection.then_some(sel.anchor),
-                        head,
-                        None,
-                    )
+                    (extend_selection.then_some(sel.anchor), head, None)
                 }
                 MoveKind::End => {
                     let line = self.rope.char_to_line(sel.head);
                     let head = self.rope.line_to_char(line) + self.line_len_chars(line);
-                    (
-                        extend_selection.then_some(sel.anchor),
-                        head,
-                        None,
-                    )
+                    (extend_selection.then_some(sel.anchor), head, None)
                 }
                 MoveKind::Up | MoveKind::Down => {
                     let delta: isize = if matches!(kind, MoveKind::Up) { -1 } else { 1 };
                     let line = self.rope.char_to_line(sel.head);
                     let col = sel.head - self.rope.line_to_char(line);
-                    let pref = before_pref
-                        .get(idx)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(col);
-                    let target_line = (line as isize + delta).clamp(
-                        0,
-                        self.len_lines().saturating_sub(1) as isize,
-                    ) as usize;
+                    let pref = before_pref.get(idx).copied().flatten().unwrap_or(col);
+                    let target_line = (line as isize + delta)
+                        .clamp(0, self.len_lines().saturating_sub(1) as isize)
+                        as usize;
                     let clamped_col = pref.min(self.line_len_chars(target_line));
                     let head = self.rope.line_to_char(target_line) + clamped_col;
-                    (
-                        extend_selection.then_some(sel.anchor),
-                        head,
-                        Some(pref),
-                    )
+                    (extend_selection.then_some(sel.anchor), head, Some(pref))
                 }
             };
             let selection = match anchor {
@@ -1159,7 +1224,8 @@ impl Document {
             let new_primary = if idx < self.primary_index {
                 self.primary_index - 1
             } else {
-                self.primary_index.min(self.selections.len().saturating_sub(1))
+                self.primary_index
+                    .min(self.selections.len().saturating_sub(1))
             };
             self.primary_index = new_primary;
             let mut pref = self.preferred_cols.clone();
@@ -1328,11 +1394,7 @@ impl Document {
                         .iter()
                         .enumerate()
                         .map(|(idx, sel)| {
-                            (
-                                *sel,
-                                self.preferred_cols.get(idx).copied().flatten(),
-                                false,
-                            )
+                            (*sel, self.preferred_cols.get(idx).copied().flatten(), false)
                         })
                         .collect();
                     items.push((Selection::new(abs_start, abs_end), None, true));
@@ -1392,13 +1454,7 @@ impl Document {
         let items: Vec<(Selection, Option<usize>, bool)> = matches
             .iter()
             .enumerate()
-            .map(|(idx, &(s, e))| {
-                (
-                    Selection::new(s, e),
-                    None,
-                    idx == primary_target,
-                )
-            })
+            .map(|(idx, &(s, e))| (Selection::new(s, e), None, idx == primary_target))
             .collect();
         self.commit_items(items);
         self.undo_history.break_coalesce();
@@ -1431,6 +1487,7 @@ impl Document {
     }
 
     fn apply_edit_op(&mut self, op: &EditOp, is_insert: bool) {
+        self.content_generation = next_content_generation();
         if is_insert {
             let pending_edit = if self.syntax_tree.is_some() {
                 let start_byte = self.rope.char_to_byte(op.pos_char);
@@ -1519,6 +1576,28 @@ impl Document {
         }
     }
 
+    /// Appends at most `max_chars` characters of line `line_idx` (excluding the line
+    /// terminator) to `out`. Returns the number of characters appended.
+    pub fn append_line_prefix(&self, line_idx: usize, max_chars: usize, out: &mut String) -> usize {
+        let Some(slice) = self.rope.get_line(line_idx) else {
+            return 0;
+        };
+        let usable = Self::usable_line_len_chars(slice).min(max_chars);
+        for chunk in slice.slice(..usable).chunks() {
+            out.push_str(chunk);
+        }
+        usable
+    }
+
+    /// Byte length of the first `max_chars` characters of the line (clamped to usable length).
+    pub(crate) fn line_prefix_byte_len(&self, line_idx: usize, max_chars: usize) -> usize {
+        let Some(slice) = self.rope.get_line(line_idx) else {
+            return 0;
+        };
+        let usable = Self::usable_line_len_chars(slice).min(max_chars);
+        slice.char_to_byte(usable)
+    }
+
     pub(crate) fn line_usable_byte_len(&self, line_idx: usize) -> usize {
         let Some(slice) = self.rope.get_line(line_idx) else {
             return 0;
@@ -1570,7 +1649,12 @@ impl Document {
 
     /// Applies an LSP-style UTF-16 text edit range as one atomic undo transaction,
     /// updating the incremental tree-sitter tree and cursor.
-    pub fn apply_text_edit_range<L1: TryInto<usize> + Copy, U1: TryInto<usize> + Copy, L2: TryInto<usize> + Copy, U2: TryInto<usize> + Copy>(
+    pub fn apply_text_edit_range<
+        L1: TryInto<usize> + Copy,
+        U1: TryInto<usize> + Copy,
+        L2: TryInto<usize> + Copy,
+        U2: TryInto<usize> + Copy,
+    >(
         &mut self,
         start_line: L1,
         start_utf16: U1,
@@ -1682,10 +1766,7 @@ impl Document {
                 edit.new_text.clone(),
             ));
         }
-        let mut check: Vec<(usize, usize)> = resolved
-            .iter()
-            .map(|(s, e, ..)| (*s, *e))
-            .collect();
+        let mut check: Vec<(usize, usize)> = resolved.iter().map(|(s, e, ..)| (*s, *e)).collect();
         check.sort_by_key(|(s, e)| (*s, *e));
         for pair in check.windows(2) {
             if pair[1].0 < pair[0].1 {
@@ -1694,9 +1775,7 @@ impl Document {
         }
         let edit_count_total = edits.len();
         edits.clear();
-        resolved.sort_by_key(|(s, e, line, col, _)| {
-            std::cmp::Reverse((*e, *line, *col, *s))
-        });
+        resolved.sort_by_key(|(s, e, line, col, _)| std::cmp::Reverse((*e, *line, *col, *s)));
         let mut ops = Vec::with_capacity(resolved.len() * 2);
         for (start_char, end_char, _, _, new_text) in resolved {
             let old_text = self.rope.slice(start_char..end_char).to_string();
@@ -1726,11 +1805,7 @@ impl Document {
             .map(|(idx, sel)| {
                 let a = sel.anchor.min(new_char_len);
                 let h = sel.head.min(new_char_len);
-                (
-                    Selection::new(a, h),
-                    None,
-                    idx == before_primary,
-                )
+                (Selection::new(a, h), None, idx == before_primary)
             })
             .collect();
         self.commit_items(clamped_items);
@@ -1771,6 +1846,7 @@ impl Document {
     }
 
     fn full_parse(&mut self) {
+        self.content_generation = next_content_generation();
         self.parser = Self::create_parser(self.language);
         let Some(parser) = self.parser.as_mut() else {
             self.syntax_tree = None;
@@ -2082,7 +2158,10 @@ mod tests {
         assert!(opened.is_dirty());
         opened.save_file().unwrap();
         assert!(!opened.is_dirty());
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!line1\nline2");
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "!line1\nline2"
+        );
 
         let _ = std::fs::remove_file(&file_path);
         let _ = std::fs::remove_file(&save_as_path);
@@ -2134,10 +2213,8 @@ mod tests {
     #[test]
     fn apply_text_edit_range_uses_utf16_and_is_single_undo_transaction() {
         // Greek comment + emoji + identifier on line 1
-        let mut doc = Document::from_text_with_language(
-            "// Ελληνικά 🦀\nlet x = foo;\n",
-            Language::Rust,
-        );
+        let mut doc =
+            Document::from_text_with_language("// Ελληνικά 🦀\nlet x = foo;\n", Language::Rust);
         // "let x = " is 8 chars -> replace "foo" (UTF-16 cols 8..11) with "bar_baz"
         let meta = doc.apply_text_edit_range(1usize, 8u32, 1usize, 11u32, "bar_baz");
         assert_eq!(meta.start_char, doc.rope().line_to_char(1) + 8);
@@ -2153,7 +2230,13 @@ mod tests {
         let emoji_utf16_end = crate::char_col_to_utf16(&line0, 13);
         assert_eq!(emoji_utf16_start, 12);
         assert_eq!(emoji_utf16_end, 14);
-        let meta2 = doc.apply_text_edit_range(0usize, emoji_utf16_start as usize, 0usize, emoji_utf16_end as usize, "X");
+        let meta2 = doc.apply_text_edit_range(
+            0usize,
+            emoji_utf16_start as usize,
+            0usize,
+            emoji_utf16_end as usize,
+            "X",
+        );
         assert_eq!(meta2.inserted_chars, 1);
         assert_eq!(doc.text(), "// Ελληνικά X\nlet x = bar_baz;\n");
 
@@ -2292,7 +2375,10 @@ mod tests {
         assert!(!doc.select_next_occurrence());
 
         // select_all_occurrences cap.
-        let repeated = (0..300).map(|i| format!("ab{i:03}")).collect::<Vec<_>>().join(" ");
+        let repeated = (0..300)
+            .map(|i| format!("ab{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut big = Document::from_text(&repeated);
         big.set_cursor_char(0, false);
         assert!(big.select_next_occurrence());
@@ -2350,5 +2436,4 @@ mod tests {
         dirty.sanitize();
         assert_eq!(dirty.editor.format_timeout_ms, 60_000);
     }
-
 }

@@ -22,6 +22,9 @@ impl From<PaletteAction> for QuickOpenAction {
             PaletteAction::ExecuteCommand(_)
             | PaletteAction::GoToLine { .. }
             | PaletteAction::OpenSymbol { .. }
+            | PaletteAction::PreviewTheme(_)
+            | PaletteAction::CommitTheme(_)
+            | PaletteAction::RevertTheme
             | PaletteAction::Closed => Self::Closed,
         }
     }
@@ -191,7 +194,10 @@ mod tests {
         assert_eq!(qo.scroll_offset(), 2);
 
         // Filter query narrows results and resets selection.
-        assert_eq!(qo.handle_text("file_07", &mut index), QuickOpenAction::Redraw);
+        assert_eq!(
+            qo.handle_text("file_07", &mut index),
+            QuickOpenAction::Redraw
+        );
         assert_eq!(qo.query(), "file_07");
         assert_eq!(qo.selected(), 0);
         assert_eq!(qo.matches()[0].relative_path, "file_07.rs");
@@ -213,7 +219,10 @@ mod tests {
         qo.open(&mut index);
 
         // Typing a non-matching query leaves empty matches.
-        assert_eq!(qo.handle_text("zzzzzz", &mut index), QuickOpenAction::Redraw);
+        assert_eq!(
+            qo.handle_text("zzzzzz", &mut index),
+            QuickOpenAction::Redraw
+        );
         assert!(qo.matches().is_empty());
         assert_eq!(qo.handle_move_up(), QuickOpenAction::None);
         assert_eq!(qo.handle_move_down(), QuickOpenAction::None);
@@ -245,11 +254,14 @@ mod tests {
         let mut index = WorkspaceIndex::new(&dir.path);
         let mut qo = QuickOpenState::new();
         qo.open(&mut index);
-        assert_eq!(qo.handle_text("\n\t\x7f", &mut index), QuickOpenAction::None);
+        assert_eq!(
+            qo.handle_text("\n\t\x7f", &mut index),
+            QuickOpenAction::None
+        );
 
         // 320x200 logical at 2x scale (640x400 px).
         let max_rows = QuickOpenState::max_visible_rows(400.0, 2.0);
-        assert!(max_rows >= 1 && max_rows < MAX_PALETTE_RESULTS);
+        assert!((1..MAX_PALETTE_RESULTS).contains(&max_rows));
         qo.set_visible_rows_limit(max_rows);
         let layout = qo.layout(640.0, 400.0, 2.0).expect("layout present");
         assert_eq!(layout.list_row_height_px, LINE_HEIGHT_LOGICAL * 2.0);

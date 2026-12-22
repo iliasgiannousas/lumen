@@ -14,7 +14,7 @@ winit = "0.30"
 glyphon = "0.12"
 pollster = "1.0"
 bytemuck = { version = "1.25", features = ["derive"] }
-arboard = "3"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 nucleo-matcher = "0.3"
 
 [target.'cfg(windows)'.build-dependencies]

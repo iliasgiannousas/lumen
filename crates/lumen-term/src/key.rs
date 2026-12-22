@@ -68,7 +68,11 @@ pub fn encode_key(key: TermKey, mods: TermModifiers, mode: TermInputMode) -> Opt
             }
         }
         TermKey::Backspace => {
-            if mods.alt {
+            if mods.ctrl && mods.alt {
+                Some(b"\x1b\x17".to_vec())
+            } else if mods.ctrl {
+                Some(b"\x17".to_vec())
+            } else if mods.alt {
                 Some(b"\x1b\x7f".to_vec())
             } else {
                 Some(b"\x7f".to_vec())
@@ -161,9 +165,7 @@ pub fn encode_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
 
     let mut sanitized = normalized;
     loop {
-        let next = sanitized
-            .replace("\x1b[200~", "")
-            .replace("\x1b[201~", "");
+        let next = sanitized.replace("\x1b[200~", "").replace("\x1b[201~", "");
         if next.len() == sanitized.len() {
             break;
         }
@@ -235,10 +237,19 @@ mod tests {
         };
         let none = TermModifiers::default();
 
-        assert_eq!(encode_key(TermKey::Up, none, normal), Some(b"\x1b[A".to_vec()));
+        assert_eq!(
+            encode_key(TermKey::Up, none, normal),
+            Some(b"\x1b[A".to_vec())
+        );
         assert_eq!(encode_key(TermKey::Up, none, app), Some(b"\x1bOA".to_vec()));
-        assert_eq!(encode_key(TermKey::Home, none, normal), Some(b"\x1b[H".to_vec()));
-        assert_eq!(encode_key(TermKey::Home, none, app), Some(b"\x1bOH".to_vec()));
+        assert_eq!(
+            encode_key(TermKey::Home, none, normal),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            encode_key(TermKey::Home, none, app),
+            Some(b"\x1bOH".to_vec())
+        );
 
         let ctrl_shift = TermModifiers {
             shift: true,
@@ -249,8 +260,14 @@ mod tests {
             encode_key(TermKey::Right, ctrl_shift, app),
             Some(b"\x1b[1;6C".to_vec())
         );
-        assert_eq!(encode_key(TermKey::F(1), none, normal), Some(b"\x1bOP".to_vec()));
-        assert_eq!(encode_key(TermKey::F(12), none, normal), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(
+            encode_key(TermKey::F(1), none, normal),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            encode_key(TermKey::F(12), none, normal),
+            Some(b"\x1b[24~".to_vec())
+        );
         assert_eq!(encode_key(TermKey::F(13), none, normal), None);
     }
 

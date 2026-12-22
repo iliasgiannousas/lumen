@@ -111,10 +111,22 @@ fn literal_search_case_sensitivity_and_multi_match_per_line() {
     assert_eq!(ci.groups[0].relative_path, "src/sample.rs");
     let hits = &ci.groups[0].matches;
     assert_eq!(hits.len(), 4);
-    assert_eq!((hits[0].line, hits[0].col_start, hits[0].col_end), (0, 8, 11));
-    assert_eq!((hits[1].line, hits[1].col_start, hits[1].col_end), (0, 14, 17));
-    assert_eq!((hits[2].line, hits[2].col_start, hits[2].col_end), (0, 20, 23));
-    assert_eq!((hits[3].line, hits[3].col_start, hits[3].col_end), (1, 20, 23));
+    assert_eq!(
+        (hits[0].line, hits[0].col_start, hits[0].col_end),
+        (0, 8, 11)
+    );
+    assert_eq!(
+        (hits[1].line, hits[1].col_start, hits[1].col_end),
+        (0, 14, 17)
+    );
+    assert_eq!(
+        (hits[2].line, hits[2].col_start, hits[2].col_end),
+        (0, 20, 23)
+    );
+    assert_eq!(
+        (hits[3].line, hits[3].col_start, hits[3].col_end),
+        (1, 20, 23)
+    );
     assert_eq!(hits[0].byte_line_preview, "let foo = Foo + foo;");
     assert_eq!(
         &hits[0].byte_line_preview[hits[0].preview_match_range.clone()],
@@ -223,7 +235,11 @@ fn skips_binary_files_gitignore_and_standard_dirs() {
     fs::write(root.join("target/debug/out.txt"), "needle in target\n").unwrap();
     fs::write(root.join("node_modules/pkg/index.js"), "needle in nm\n").unwrap();
     fs::write(root.join("src/binary.dat"), b"needle\x00binary_data\n").unwrap();
-    fs::write(root.join("src/non_utf8.txt"), b"prefix \xff\xfe needle suffix\n").unwrap();
+    fs::write(
+        root.join("src/non_utf8.txt"),
+        b"prefix \xff\xfe needle suffix\n",
+    )
+    .unwrap();
 
     let report = run_project_search(
         root,
@@ -257,8 +273,14 @@ fn skips_binary_files_gitignore_and_standard_dirs() {
         .find(|g| g.relative_path == "src/non_utf8.txt")
         .unwrap();
     let hit = &non_utf8_group.matches[0];
-    assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.start));
-    assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.end));
+    assert!(
+        hit.byte_line_preview
+            .is_char_boundary(hit.preview_match_range.start)
+    );
+    assert!(
+        hit.byte_line_preview
+            .is_char_boundary(hit.preview_match_range.end)
+    );
     assert_eq!(
         &hit.byte_line_preview[hit.preview_match_range.clone()],
         "needle"
@@ -298,8 +320,14 @@ fn utf8_multibyte_preview_truncation_and_long_single_match_clamp() {
     assert_eq!(hit.col_start, 3 + 140);
     assert_eq!(hit.col_end, 3 + 146);
     assert!(hit.byte_line_preview.chars().count() <= MAX_PREVIEW_CHARS);
-    assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.start));
-    assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.end));
+    assert!(
+        hit.byte_line_preview
+            .is_char_boundary(hit.preview_match_range.start)
+    );
+    assert!(
+        hit.byte_line_preview
+            .is_char_boundary(hit.preview_match_range.end)
+    );
     assert_eq!(
         &hit.byte_line_preview[hit.preview_match_range.clone()],
         "TARGET"
@@ -328,8 +356,14 @@ fn utf8_multibyte_preview_truncation_and_long_single_match_clamp() {
         );
         assert!(hit.preview_match_range.start <= hit.preview_match_range.end);
         assert!(hit.preview_match_range.end <= hit.byte_line_preview.len());
-        assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.start));
-        assert!(hit.byte_line_preview.is_char_boundary(hit.preview_match_range.end));
+        assert!(
+            hit.byte_line_preview
+                .is_char_boundary(hit.preview_match_range.start)
+        );
+        assert!(
+            hit.byte_line_preview
+                .is_char_boundary(hit.preview_match_range.end)
+        );
     }
 }
 
@@ -466,7 +500,7 @@ case_sensitive = true
 
     // New 6 commands are present and searchable
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 52);
+    assert_eq!(cmds.len(), 73);
     let ids: Vec<CommandId> = cmds.iter().map(|c| c.id).collect();
     for expected in [
         CommandId::SearchFindInProject,
@@ -480,8 +514,16 @@ case_sensitive = true
     }
     let mut matcher = CommandMatcher::new();
     let split_hits = matcher.search("split");
-    assert!(split_hits.iter().any(|m| m.entry.id == CommandId::ViewSplitRight));
-    assert!(split_hits.iter().any(|m| m.entry.id == CommandId::ViewSplitDown));
+    assert!(
+        split_hits
+            .iter()
+            .any(|m| m.entry.id == CommandId::ViewSplitRight)
+    );
+    assert!(
+        split_hits
+            .iter()
+            .any(|m| m.entry.id == CommandId::ViewSplitDown)
+    );
     assert!(
         matcher
             .search("find in project")

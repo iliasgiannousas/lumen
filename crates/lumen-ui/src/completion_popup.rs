@@ -52,14 +52,17 @@ pub fn compute_popup_layout(
     pane_editor_rect_px: [f32; 4],
     scale: f32,
 ) -> CompletionPopupLayout {
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let rows = row_count.clamp(1, MAX_VISIBLE_COMPLETION_ROWS);
-    let max_w_logical = POPUP_MAX_W_LOGICAL.min(
-        ((pane_editor_rect_px[2] - 8.0 * scale) / scale).max(POPUP_MIN_W_LOGICAL),
-    );
-    let width_logical =
-        ((max_chars.max(16) as f32 * MONO_CELL_WIDTH_LOGICAL) + POPUP_PAD_X_LOGICAL * 2.0)
-            .clamp(POPUP_MIN_W_LOGICAL, max_w_logical);
+    let max_w_logical = POPUP_MAX_W_LOGICAL
+        .min(((pane_editor_rect_px[2] - 8.0 * scale) / scale).max(POPUP_MIN_W_LOGICAL));
+    let width_logical = ((max_chars.max(16) as f32 * MONO_CELL_WIDTH_LOGICAL)
+        + POPUP_PAD_X_LOGICAL * 2.0)
+        .clamp(POPUP_MIN_W_LOGICAL, max_w_logical);
     let height_logical = rows as f32 * POPUP_ROW_HEIGHT_LOGICAL + POPUP_PAD_Y_LOGICAL * 2.0;
     let w = width_logical * scale;
     let h = height_logical * scale;
@@ -130,6 +133,7 @@ impl CompletionPopupState {
         self.visible
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         generation: u64,
@@ -243,7 +247,8 @@ impl CompletionPopupState {
     pub fn scroll_by(&mut self, delta_rows: isize) {
         let len = self.filtered_indices.len();
         let max_start = len.saturating_sub(MAX_VISIBLE_COMPLETION_ROWS) as isize;
-        self.scroll_offset = (self.scroll_offset as isize + delta_rows).clamp(0, max_start) as usize;
+        self.scroll_offset =
+            (self.scroll_offset as isize + delta_rows).clamp(0, max_start) as usize;
     }
 
     pub fn window_start(&self) -> usize {
@@ -288,15 +293,14 @@ impl CompletionPopupState {
             if let Some(item) = self.raw_items.get(*raw_idx) {
                 let label_len = item.label.chars().count();
                 let detail_len = item.detail.chars().count();
-                max_chars = max_chars.max(
-                    2 + 1
-                        + label_len
-                        + if detail_len > 0 { 2 + detail_len } else { 0 },
-                );
+                max_chars = max_chars
+                    .max(2 + 1 + label_len + if detail_len > 0 { 2 + detail_len } else { 0 });
             }
         }
         compute_popup_layout(
-            self.visible_indices().len().clamp(1, MAX_VISIBLE_COMPLETION_ROWS),
+            self.visible_indices()
+                .len()
+                .clamp(1, MAX_VISIBLE_COMPLETION_ROWS),
             max_chars,
             (self.selected_index >= self.window_start())
                 .then_some(self.selected_index - self.window_start()),
@@ -307,7 +311,12 @@ impl CompletionPopupState {
         )
     }
 
-    pub fn hit_test_row(&self, layout: &CompletionPopupLayout, x_px: f32, y_px: f32) -> Option<usize> {
+    pub fn hit_test_row(
+        &self,
+        layout: &CompletionPopupLayout,
+        x_px: f32,
+        y_px: f32,
+    ) -> Option<usize> {
         if x_px < layout.panel_rect_px[0]
             || x_px >= layout.panel_rect_px[0] + layout.panel_rect_px[2]
             || y_px < layout.panel_rect_px[1]
@@ -352,15 +361,7 @@ mod tests {
         let items: Vec<CompletionCandidate> = (0..12)
             .map(|i| item(&format!("item_{i:02}"), "fn", "fn()"))
             .collect();
-        popup.open(
-            7,
-            BufferId(1),
-            0,
-            (2, 4),
-            items,
-            true,
-            "",
-        );
+        popup.open(7, BufferId(1), 0, (2, 4), items, true, "");
         assert!(popup.visible);
         assert_eq!(popup.visible_indices().len(), 10);
         assert_eq!(popup.selected_index, 0);
@@ -390,7 +391,11 @@ mod tests {
             BufferId(1),
             0,
             (0, 0),
-            vec![item("very_long_completion_identifier_name", "fn", "some detail")],
+            vec![item(
+                "very_long_completion_identifier_name",
+                "fn",
+                "some detail",
+            )],
             false,
             "",
         );

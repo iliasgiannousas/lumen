@@ -2,9 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumen_core::{
-    Document, FileSearchGroup, FileTree, SearchHit, SplitAxis, TabInfo,
-};
+use lumen_core::{Document, FileSearchGroup, FileTree, SearchHit, SplitAxis, TabInfo};
 use lumen_ui::editor_view::{
     EditorView, FocusTarget, compute_highlight_rect_px_in_pane,
     compute_selection_line_segments_for_range, compute_underline_rect_px_in_pane,
@@ -14,9 +12,7 @@ use lumen_ui::project_search_ui::{
     ProjectSearchAction, ProjectSearchHitTarget, ProjectSearchLayout, ProjectSearchPanelState,
     SearchResultRow, SidebarMode, SidebarModeSwitcherLayout,
 };
-use lumen_ui::sidebar::{
-    SIDEBAR_HEADER_HEIGHT_LOGICAL, SIDEBAR_ROW_HEIGHT_LOGICAL, SidebarLayout,
-};
+use lumen_ui::sidebar::{SIDEBAR_HEADER_HEIGHT_LOGICAL, SIDEBAR_ROW_HEIGHT_LOGICAL, SidebarLayout};
 use lumen_ui::tabs::TabBarLayout;
 
 struct TempDirGuard {
@@ -133,7 +129,10 @@ fn layout_metrics_single_and_split_vertical_horizontal_dpi_and_extremes() {
     assert_eq!(hdiv.axis, SplitAxis::Horizontal);
     assert_eq!(hp0.pane_rect_px[1], 0.0);
     assert_eq!(hp0.editor_bottom_y_px, hdiv.line_rect_px[1]);
-    assert_eq!(hdiv.line_rect_px[1] + hdiv.line_rect_px[3], hp1.pane_rect_px[1]);
+    assert_eq!(
+        hdiv.line_rect_px[1] + hdiv.line_rect_px[3],
+        hp1.pane_rect_px[1]
+    );
     assert_eq!(hp1.tab_bar[1], hp1.pane_rect_px[1]);
     assert_eq!(hp1.editor_bottom_y_px, m_horiz.editor_bottom_y_px);
     // Sidebar still spans full editor height regardless of horizontal split.
@@ -197,9 +196,15 @@ fn pane_scoped_scroll_clipping_hit_test_and_selection_segments() {
     let s1_px = view.scroll_wheel_pixels_for_pane(s1, 30.0, p1, 100);
     assert!(s1_px < s1);
     let centered = view.center_on_line_in_pane(p1, 50, 100);
-    assert!(view.visible_line_range_for_pane(centered, p1, 100).contains(&50));
+    assert!(
+        view.visible_line_range_for_pane(centered, p1, 100)
+            .contains(&50)
+    );
     let ensured = view.ensure_cursor_visible_in_pane(0.0, 80, p0, 100);
-    assert!(view.visible_line_range_for_pane(ensured, p0, 100).contains(&80));
+    assert!(
+        view.visible_line_range_for_pane(ensured, p0, 100)
+            .contains(&80)
+    );
 
     // Vertical split clipping: highlights, underlines, carets, and virtual text never bleed into pane 1.
     let vm = view.metrics_for_panes(Some((SplitAxis::Vertical, 0.5, 0)), [20, 20]);
@@ -216,7 +221,10 @@ fn pane_scoped_scroll_clipping_hit_test_and_selection_segments() {
     assert!(wide_ul[0] + wide_ul[2] <= vp0_right);
 
     // Offscreen caret to the right of pane 0 returns None instead of bleeding into pane 1.
-    assert!(view.caret_rect_px_in_pane(0.0, vp0, 0, 5000.0, 2.0).is_none());
+    assert!(
+        view.caret_rect_px_in_pane(0.0, vp0, 0, 5000.0, 2.0)
+            .is_none()
+    );
     let inactive_caret = view.caret_rect_px_in_pane(0.0, vp1, 1, 0.0, 1.0).unwrap();
     let active_caret = view.caret_rect_px_in_pane(0.0, vp1, 1, 0.0, 2.0).unwrap();
     assert!(active_caret[2] > inactive_caret[2]);
@@ -328,8 +336,14 @@ fn sidebar_mode_switcher_and_sidebar_below_y_layout() {
         sw_files.bar_rect_px[3],
         (SIDEBAR_HEADER_HEIGHT_LOGICAL * 1.5).round()
     );
-    assert_eq!(sw_files.active_underline_rect_px[0], sw_files.files_tab_rect_px[0]);
-    assert_eq!(sw_search.active_underline_rect_px[0], sw_search.search_tab_rect_px[0]);
+    assert_eq!(
+        sw_files.active_underline_rect_px[0],
+        sw_files.files_tab_rect_px[0]
+    );
+    assert_eq!(
+        sw_search.active_underline_rect_px[0],
+        sw_search.search_tab_rect_px[0]
+    );
     assert_bounds_valid(sw_files.bounds_px, "switcher.bounds");
 
     assert_eq!(
@@ -382,7 +396,10 @@ fn sidebar_mode_switcher_and_sidebar_below_y_layout() {
 fn project_search_panel_state_generation_progress_navigation_and_layout() {
     let mut state = ProjectSearchPanelState::new(false, false);
     assert_eq!(state.status_label(), "Type to search");
-    assert_eq!(state.handle_text("foo\n"), ProjectSearchAction::TriggerSearch);
+    assert_eq!(
+        state.handle_text("foo\n"),
+        ProjectSearchAction::TriggerSearch
+    );
     assert_eq!(state.query(), "foo");
 
     let gen1 = state.begin_search();
@@ -423,7 +440,10 @@ fn project_search_panel_state_generation_progress_navigation_and_layout() {
     assert!(!state.is_searching());
     assert_eq!(state.total_matches(), 2);
     assert_eq!(state.rows().len(), 3);
-    assert!(matches!(state.rows()[0], SearchResultRow::FileHeader { .. }));
+    assert!(matches!(
+        state.rows()[0],
+        SearchResultRow::FileHeader { .. }
+    ));
     assert_eq!(state.status_label(), "2 results in 1 file");
 
     // Navigation & activation.
@@ -459,7 +479,10 @@ fn project_search_panel_state_generation_progress_navigation_and_layout() {
     assert_eq!(state.status_label(), "regex error: unclosed `[`");
 
     // Toggles, backspace, clear.
-    assert_eq!(state.toggle_case_sensitive(), ProjectSearchAction::TriggerSearch);
+    assert_eq!(
+        state.toggle_case_sensitive(),
+        ProjectSearchAction::TriggerSearch
+    );
     assert!(state.case_sensitive());
     assert_eq!(state.toggle_regex(), ProjectSearchAction::TriggerSearch);
     assert!(state.use_regex());

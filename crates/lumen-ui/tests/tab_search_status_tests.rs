@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_core::{Document, TabInfo};
 use lumen_ui::editor_view::{
-    EditorView, LINE_HEIGHT_LOGICAL, MONO_CELL_WIDTH_LOGICAL, STATUS_BAR_HEIGHT_LOGICAL,
+    EditorView, LINE_HEIGHT_LOGICAL, LspStatus, MONO_CELL_WIDTH_LOGICAL, STATUS_BAR_HEIGHT_LOGICAL,
     TAB_BAR_HEIGHT_LOGICAL, TOP_PAD_LOGICAL, compute_highlight_rect_px, compute_underline_rect_px,
-    format_status_bar_full, format_status_bar_with_lsp, LspStatus,
+    format_status_bar_full, format_status_bar_with_lsp,
 };
 use lumen_ui::search_overlay::{SearchOverlayAction, SearchOverlayState};
 use lumen_ui::tabs::{MIN_TAB_W_LOGICAL, TabBarLayout};
@@ -22,10 +22,8 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "lumen_ui_m4_{prefix}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("lumen_ui_m4_{prefix}_{}_{id}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -176,7 +174,10 @@ fn editor_view_top_offset_scroll_and_highlight_clipping() {
     assert_eq!(m1.tab_bar_h_px, TAB_BAR_HEIGHT_LOGICAL);
     assert_eq!(m1.editor_top_y_px, 28.0);
     assert_eq!(m1.editor_bottom_y_px, 720.0 - STATUS_BAR_HEIGHT_LOGICAL);
-    assert_eq!(view_1x.editor_bottom_logical(), 720.0 - STATUS_BAR_HEIGHT_LOGICAL);
+    assert_eq!(
+        view_1x.editor_bottom_logical(),
+        720.0 - STATUS_BAR_HEIGHT_LOGICAL
+    );
     assert_eq!(
         view_1x.editor_height_logical(),
         720.0 - TAB_BAR_HEIGHT_LOGICAL - STATUS_BAR_HEIGHT_LOGICAL
@@ -186,7 +187,10 @@ fn editor_view_top_offset_scroll_and_highlight_clipping() {
     let view_2x = EditorView::new(2560, 1440, 2.0);
     let m2 = view_2x.metrics(50);
     assert_eq!(m2.editor_top_y_px, 56.0);
-    assert_eq!(view_2x.editor_bottom_logical(), 720.0 - STATUS_BAR_HEIGHT_LOGICAL);
+    assert_eq!(
+        view_2x.editor_bottom_logical(),
+        720.0 - STATUS_BAR_HEIGHT_LOGICAL
+    );
 
     // set_scroll_y_logical sanitizes NaN / inf / negative / over-max.
     let mut view = EditorView::new(800, 254, 1.0); // 28 tab + 200 editor + 26 status
@@ -198,7 +202,10 @@ fn editor_view_top_offset_scroll_and_highlight_clipping() {
     view.set_scroll_y_logical(-25.0, total_lines);
     assert_eq!(view.scroll_y_logical(), 0.0);
     view.set_scroll_y_logical(99_999.0, total_lines);
-    assert_eq!(view.scroll_y_logical(), view.max_scroll_logical(total_lines));
+    assert_eq!(
+        view.scroll_y_logical(),
+        view.max_scroll_logical(total_lines)
+    );
 
     // Caret and search highlight geometry + clipping against [editor_top_y_px, editor_bottom_y_px]
     // and [text_origin_x_px, screen_w_px].
@@ -249,7 +256,10 @@ fn search_overlay_state_lifecycle_editing_cycling_and_layout() {
 
     assert!(!overlay.is_open());
     assert_eq!(overlay.counter_label(), "0/0");
-    assert_eq!(overlay.layout(&EditorView::new(1280, 720, 1.0).metrics(15)), None);
+    assert_eq!(
+        overlay.layout(&EditorView::new(1280, 720, 1.0).metrics(15)),
+        None
+    );
 
     // Open with empty query.
     assert_eq!(overlay.open(&doc), None);
@@ -362,7 +372,12 @@ fn format_status_bar_full_with_and_without_git_branch() {
         "LUMEN | main | main.rs | Rust | Ln 1, Col 4 | UTF-8 | LSP: ready"
     );
     assert_eq!(
-        format_status_bar_full(&doc, Some("feat/milestone-4"), &err_status, Some("unused\nvar")),
+        format_status_bar_full(
+            &doc,
+            Some("feat/milestone-4"),
+            &err_status,
+            Some("unused\nvar")
+        ),
         "LUMEN | feat/milestone-4 | main.rs | Rust | Ln 1, Col 4 | UTF-8 | LSP: err (2) | unused var"
     );
 

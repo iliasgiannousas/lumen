@@ -32,7 +32,9 @@ impl TempDir {
             id
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        Self { path: normalize_path(&dir) }
+        Self {
+            path: normalize_path(&dir),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -149,10 +151,7 @@ fn recv_event(ev_rx: &mpsc::Receiver<LspEvent>) -> LspEvent {
         .expect("timed out waiting for LspEvent")
 }
 
-fn recv_until<T>(
-    rx: &mpsc::Receiver<LspEvent>,
-    mut pred: impl FnMut(&LspEvent) -> Option<T>,
-) -> T {
+fn recv_until<T>(rx: &mpsc::Receiver<LspEvent>, mut pred: impl FnMut(&LspEvent) -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -236,7 +235,10 @@ fn handshake_negotiates_position_encodings_and_server_capabilities() {
         let advertised = init_req["params"]["capabilities"]["general"]["positionEncodings"]
             .as_array()
             .unwrap();
-        assert_eq!(advertised, &vec![json!("utf-32"), json!("utf-8"), json!("utf-16")]);
+        assert_eq!(
+            advertised,
+            &vec![json!("utf-32"), json!("utf-8"), json!("utf-16")]
+        );
         assert_eq!(
             init_req["params"]["capabilities"]["textDocument"]["synchronization"]["didSave"],
             json!(true)
@@ -498,7 +500,11 @@ fn did_change_debounces_burst_flushes_on_save_and_definition_and_discards_on_clo
         .iter()
         .filter(|m| m.val["method"] == "textDocument/didChange")
         .collect();
-    assert_eq!(did_changes.len(), 3, "expected exactly 3 didChange messages");
+    assert_eq!(
+        did_changes.len(),
+        3,
+        "expected exactly 3 didChange messages"
+    );
 
     // Burst coalesced into version 2 with final text, after >=150ms from last_edit_at.
     assert_eq!(did_changes[0].val["params"]["textDocument"]["version"], 2);
@@ -541,7 +547,10 @@ fn did_change_debounces_burst_flushes_on_save_and_definition_and_discards_on_clo
 
     let def_req = &recorded[idx_of("textDocument/definition", 0)].val;
     assert_eq!(def_req["params"]["position"]["line"], 0);
-    assert_eq!(def_req["params"]["position"]["character"], expected_utf16_col);
+    assert_eq!(
+        def_req["params"]["position"]["character"],
+        expected_utf16_col
+    );
 }
 
 #[test]
@@ -591,19 +600,13 @@ fn publish_diagnostics_converts_columns_for_dirty_buffers_and_disk_files_across_
                                         ..Default::default()
                                     },
                                     Diagnostic {
-                                        range: Range::new(
-                                            Position::new(0, 0),
-                                            Position::new(1, 3),
-                                        ),
+                                        range: Range::new(Position::new(0, 0), Position::new(1, 3)),
                                         severity: None, // defaults to Warning
                                         message: "multiline default warn".to_string(),
                                         ..Default::default()
                                     },
                                     Diagnostic {
-                                        range: Range::new(
-                                            Position::new(1, 0),
-                                            Position::new(1, 6),
-                                        ),
+                                        range: Range::new(Position::new(1, 0), Position::new(1, 6)),
                                         severity: Some(lsp_types::DiagnosticSeverity::INFORMATION),
                                         message: "info msg".to_string(),
                                         ..Default::default()
@@ -891,7 +894,10 @@ fn out_of_order_definition_requests_correlate_all_variants_and_errors() {
 
     let opened_uris: Vec<String> = seen_open_rx.try_iter().collect();
     assert_eq!(opened_uris.len(), 2);
-    assert_eq!(opened_uris[1], path_to_uri(&unopened_file).unwrap().as_str());
+    assert_eq!(
+        opened_uris[1],
+        path_to_uri(&unopened_file).unwrap().as_str()
+    );
 }
 
 #[test]
@@ -901,18 +907,17 @@ fn initialize_error_and_unexpected_server_disconnect_transition_states() {
         let dir = TempDir::new("init_err");
         let file = dir.write_file("src/lib.rs", "fn main() {}\n");
 
-        let (mut client, ev_rx, server_handle) =
-            spawn_client_with_mock(dir.path(), |mut srv| {
-                let init_req = srv.read_next().unwrap();
-                srv.send_error(&init_req["id"], -32600, "workspace rejected");
-                while let Some(msg) = srv.read_next() {
-                    if msg.get("method").and_then(|m| m.as_str()) == Some("shutdown") {
-                        srv.send_result(&msg["id"], Value::Null);
-                    } else if msg.get("method").and_then(|m| m.as_str()) == Some("exit") {
-                        break;
-                    }
+        let (mut client, ev_rx, server_handle) = spawn_client_with_mock(dir.path(), |mut srv| {
+            let init_req = srv.read_next().unwrap();
+            srv.send_error(&init_req["id"], -32600, "workspace rejected");
+            while let Some(msg) = srv.read_next() {
+                if msg.get("method").and_then(|m| m.as_str()) == Some("shutdown") {
+                    srv.send_result(&msg["id"], Value::Null);
+                } else if msg.get("method").and_then(|m| m.as_str()) == Some("exit") {
+                    break;
                 }
-            });
+            }
+        });
 
         assert_eq!(
             recv_event(&ev_rx),
@@ -932,13 +937,12 @@ fn initialize_error_and_unexpected_server_disconnect_transition_states() {
     // Case B: server abruptly drops stdout after initialization -> Exited { clean: false }
     {
         let dir = TempDir::new("abrupt_eof");
-        let (client, ev_rx, server_handle) =
-            spawn_client_with_mock(dir.path(), |mut srv| {
-                let init_req = srv.read_next().unwrap();
-                srv.send_result(&init_req["id"], build_init_result(Some("utf-16")));
-                let _ = srv.read_next(); // initialized
-                // Drop MockServer without waiting for shutdown -> EOF on client reader
-            });
+        let (client, ev_rx, server_handle) = spawn_client_with_mock(dir.path(), |mut srv| {
+            let init_req = srv.read_next().unwrap();
+            srv.send_result(&init_req["id"], build_init_result(Some("utf-16")));
+            let _ = srv.read_next(); // initialized
+            // Drop MockServer without waiting for shutdown -> EOF on client reader
+        });
 
         assert_eq!(
             recv_event(&ev_rx),
@@ -954,13 +958,12 @@ fn initialize_error_and_unexpected_server_disconnect_transition_states() {
     // Case C: server sends invalid JSON frame -> LspEvent::Error + ClientState::Error + Exited { clean: false }
     {
         let dir = TempDir::new("bad_json");
-        let (mut client, ev_rx, server_handle) =
-            spawn_client_with_mock(dir.path(), |mut srv| {
-                let init_req = srv.read_next().unwrap();
-                srv.send_result(&init_req["id"], build_init_result(Some("utf-16")));
-                let _ = srv.read_next(); // initialized
-                write_message(&mut srv.write, b"{not valid json").unwrap();
-            });
+        let (mut client, ev_rx, server_handle) = spawn_client_with_mock(dir.path(), |mut srv| {
+            let init_req = srv.read_next().unwrap();
+            srv.send_result(&init_req["id"], build_init_result(Some("utf-16")));
+            let _ = srv.read_next(); // initialized
+            write_message(&mut srv.write, b"{not valid json").unwrap();
+        });
 
         assert_eq!(
             recv_event(&ev_rx),
@@ -983,12 +986,11 @@ fn initialize_error_and_unexpected_server_disconnect_transition_states() {
 fn wait_for_pid_file(pid_file: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if let Ok(content) = std::fs::read_to_string(pid_file) {
-            if content.ends_with('\n') {
-                if let Ok(pid) = content.trim().parse::<u32>() {
-                    return pid;
-                }
-            }
+        if let Ok(content) = std::fs::read_to_string(pid_file)
+            && content.ends_with('\n')
+            && let Ok(pid) = content.trim().parse::<u32>()
+        {
+            return pid;
         }
         assert!(
             Instant::now() < deadline,

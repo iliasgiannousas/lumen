@@ -10,13 +10,53 @@ use crate::{Document, SplitAxis};
 /// Current on-disk session schema. Bump when the format changes incompatibly.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
+/// Filename stored next to the `sessions/` directory recording the most recently opened workspace.
+pub const LAST_WORKSPACE_FILENAME: &str = "last_workspace.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LastWorkspaceState {
+    schema_version: u32,
+    workspace_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedTerminalSplitAxis {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedTerminalNode {
+    Leaf(usize),
+    Split {
+        axis: SavedTerminalSplitAxis,
+        ratio: f32,
+        first: Box<SavedTerminalNode>,
+        second: Box<SavedTerminalNode>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedTerminalSession {
+    pub visible: bool,
+    pub focused: bool,
+    pub height: f32,
+    pub fullscreen: bool,
+    pub split_tree: Option<SavedTerminalNode>,
+    pub focused_pane: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
     pub schema_version: u32,
     pub workspace_root: PathBuf,
+    #[serde(default)]
+    pub extra_roots: Vec<PathBuf>,
     pub layout: SavedLayout,
     pub sidebar_visible: bool,
     pub sidebar_width: Option<f32>,
+    #[serde(default)]
+    pub terminal: Option<SavedTerminalSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,10 +122,22 @@ impl SessionState {
         Self {
             schema_version: SESSION_SCHEMA_VERSION,
             workspace_root,
+            extra_roots: Vec::new(),
             layout,
             sidebar_visible,
             sidebar_width,
+            terminal: None,
         }
+    }
+
+    pub fn with_extra_roots(mut self, extra_roots: Vec<PathBuf>) -> Self {
+        self.extra_roots = extra_roots;
+        self
+    }
+
+    pub fn with_terminal(mut self, terminal: Option<SavedTerminalSession>) -> Self {
+        self.terminal = terminal;
+        self
     }
 }
 
@@ -170,19 +222,12 @@ pub fn load_session_from_path(path: &Path) -> Result<Option<SessionState>, Strin
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(format!(
-                "Failed to read session {}: {err}",
-                path.display()
-            ));
+            return Err(format!("Failed to read session {}: {err}", path.display()));
         }
     };
 
-    let state: SessionState = serde_json::from_str(&contents).map_err(|err| {
-        format!(
-            "Ignoring corrupt session file {}: {err}",
-            path.display()
-        )
-    })?;
+    let state: SessionState = serde_json::from_str(&contents)
+        .map_err(|err| format!("Ignoring corrupt session file {}: {err}", path.display()))?;
     if state.schema_version != SESSION_SCHEMA_VERSION {
         return Err(format!(
             "Ignoring session {} with unsupported schema_version {} (expected {})",
@@ -214,8 +259,54 @@ pub fn delete_session(workspace_root: &Path) -> Result<(), String> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Failed to delete session {}: {err}", path.display())),
+        Err(err) => Err(format!(
+            "Failed to delete session {}: {err}",
+            path.display()
+        )),
     }
+}
+
+/// Resolves the OS state file path that records the most recently opened workspace folder.
+pub fn last_workspace_path() -> Option<PathBuf> {
+    let sessions_dir = session_state_dir()?;
+    Some(sessions_dir.parent()?.join(LAST_WORKSPACE_FILENAME))
+}
+
+/// Persists `workspace_root` as the most recently opened workspace folder.
+pub fn save_last_workspace(workspace_root: &Path) -> Result<(), String> {
+    let Some(path) = last_workspace_path() else {
+        return Err("Could not resolve last workspace file path".to_string());
+    };
+    save_last_workspace_to_path(workspace_root, &path)
+}
+
+pub fn save_last_workspace_to_path(workspace_root: &Path, path: &Path) -> Result<(), String> {
+    let canonical = crate::trust::canonicalize_workspace_path(workspace_root);
+    let state = LastWorkspaceState {
+        schema_version: SESSION_SCHEMA_VERSION,
+        workspace_root: canonical,
+    };
+    let bytes = serde_json::to_vec_pretty(&state)
+        .map_err(|err| format!("Failed to serialize last workspace: {err}"))?;
+    write_atomic(path, &bytes).map_err(|err| format!("Failed to save last workspace: {err}"))
+}
+
+/// Loads the most recently opened workspace folder if recorded and still a valid directory.
+pub fn load_last_workspace() -> Option<PathBuf> {
+    let path = last_workspace_path()?;
+    load_last_workspace_from_path(&path)
+}
+
+pub fn load_last_workspace_from_path(path: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(path).ok()?;
+    let state: LastWorkspaceState = serde_json::from_str(&contents).ok()?;
+    if state.schema_version != SESSION_SCHEMA_VERSION {
+        return None;
+    }
+    if !state.workspace_root.is_dir() {
+        return None;
+    }
+    Some(state.workspace_root)
 }
 
 #[cfg(test)]
@@ -346,13 +437,8 @@ mod tests {
             linux_dir,
             Some(PathBuf::from("/tmp/xdg_state/lumen/sessions"))
         );
-        let fallback = resolve_session_dir_with_env(
-            false,
-            None,
-            Some(OsStr::new("/tmp/home")),
-            None,
-            None,
-        );
+        let fallback =
+            resolve_session_dir_with_env(false, None, Some(OsStr::new("/tmp/home")), None, None);
         assert_eq!(
             fallback,
             Some(PathBuf::from("/tmp/home/.local/state/lumen/sessions"))
@@ -368,13 +454,8 @@ mod tests {
             win_local,
             Some(PathBuf::from("C:\\Local").join("lumen").join("sessions"))
         );
-        let win_fallback = resolve_session_dir_with_env(
-            true,
-            None,
-            None,
-            None,
-            Some(OsStr::new("C:\\Roaming")),
-        );
+        let win_fallback =
+            resolve_session_dir_with_env(true, None, None, None, Some(OsStr::new("C:\\Roaming")));
         assert_eq!(
             win_fallback,
             Some(PathBuf::from("C:\\Roaming").join("lumen").join("sessions"))
@@ -396,7 +477,10 @@ mod tests {
         assert_eq!(clamped.line, 1);
         assert_eq!(clamped.col, 2);
         assert_eq!(clamped.scroll_y, 0.0);
-        assert_eq!(shrunk.clamped_char_index(&doc), doc.rope().line_to_char(1) + 2);
+        assert_eq!(
+            shrunk.clamped_char_index(&doc),
+            doc.rope().line_to_char(1) + 2
+        );
 
         let negative = SavedViewState {
             path: PathBuf::from("/tmp/shrink.rs"),
@@ -405,5 +489,39 @@ mod tests {
             scroll_y: -12.0,
         };
         assert_eq!(negative.clamped_to_document(&doc).scroll_y, 0.0);
+    }
+
+    #[test]
+    fn last_workspace_round_trip_and_missing_or_corrupt_fallback() {
+        let base = std::env::temp_dir().join(format!("lumen_last_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("my_project");
+        fs::create_dir_all(&ws).unwrap();
+        let file = base.join(LAST_WORKSPACE_FILENAME);
+
+        assert_eq!(load_last_workspace_from_path(&file), None);
+
+        save_last_workspace_to_path(&ws, &file).unwrap();
+        let expected = fs::canonicalize(&ws).unwrap();
+        assert_eq!(load_last_workspace_from_path(&file), Some(expected));
+
+        // Corrupt JSON returns None.
+        fs::write(&file, "{broken").unwrap();
+        assert_eq!(load_last_workspace_from_path(&file), None);
+
+        // Unsupported schema version returns None.
+        let bad_schema = serde_json::json!({
+            "schema_version": 999,
+            "workspace_root": ws,
+        });
+        fs::write(&file, bad_schema.to_string()).unwrap();
+        assert_eq!(load_last_workspace_from_path(&file), None);
+
+        // Deleted workspace directory returns None.
+        save_last_workspace_to_path(&ws, &file).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+        assert_eq!(load_last_workspace_from_path(&file), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

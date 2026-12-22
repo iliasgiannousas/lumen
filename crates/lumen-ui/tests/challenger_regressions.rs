@@ -68,10 +68,22 @@ fn tab_bar_layout_0_1_50_tabs_tiny_dims_and_bad_scales() {
 
     for scale in [0.0_f32, f32::NAN, -2.0, 1.0, 2.0] {
         for width in [0.0_f32, 10.0, 20.0, 320.0, 1280.0, f32::NAN] {
-            for tabs in [vec![], make_tabs(1, 0), make_tabs(50, 25), make_tabs(50, 49)] {
+            for tabs in [
+                vec![],
+                make_tabs(1, 0),
+                make_tabs(50, 25),
+                make_tabs(50, 49),
+            ] {
                 let layout = TabBarLayout::compute(&tabs, width, scale);
-                for v in layout.bar_rect_px.iter().chain(layout.bottom_border_rect_px.iter()) {
-                    assert!(v.is_finite(), "non-finite bar/border rect at w={width}, scale={scale}");
+                for v in layout
+                    .bar_rect_px
+                    .iter()
+                    .chain(layout.bottom_border_rect_px.iter())
+                {
+                    assert!(
+                        v.is_finite(),
+                        "non-finite bar/border rect at w={width}, scale={scale}"
+                    );
                 }
                 if tabs.is_empty() || !width.is_finite() || width <= 0.0 {
                     assert!(layout.items.is_empty());

@@ -12,14 +12,32 @@ pub enum LspServerKind {
     Php,
     Python,
     TypeScript,
+    Go,
+    Bash,
+    CCpp,
+    Java,
+    CSharp,
+    Ruby,
+    Html,
+    Css,
+    Yaml,
 }
 
 impl LspServerKind {
-    pub const ALL: [LspServerKind; 4] = [
+    pub const ALL: [LspServerKind; 13] = [
         LspServerKind::Rust,
         LspServerKind::Php,
         LspServerKind::Python,
         LspServerKind::TypeScript,
+        LspServerKind::Go,
+        LspServerKind::Bash,
+        LspServerKind::CCpp,
+        LspServerKind::Java,
+        LspServerKind::CSharp,
+        LspServerKind::Ruby,
+        LspServerKind::Html,
+        LspServerKind::Css,
+        LspServerKind::Yaml,
     ];
 
     pub fn key(self) -> &'static str {
@@ -28,6 +46,15 @@ impl LspServerKind {
             Self::Php => "php",
             Self::Python => "python",
             Self::TypeScript => "typescript",
+            Self::Go => "go",
+            Self::Bash => "bash",
+            Self::CCpp => "clangd",
+            Self::Java => "java",
+            Self::CSharp => "csharp",
+            Self::Ruby => "ruby",
+            Self::Html => "html",
+            Self::Css => "css",
+            Self::Yaml => "yaml",
         }
     }
 
@@ -37,6 +64,15 @@ impl LspServerKind {
             Self::Php => "intelephense",
             Self::Python => "pyright-langserver",
             Self::TypeScript => "typescript-language-server",
+            Self::Go => "gopls",
+            Self::Bash => "bash-language-server",
+            Self::CCpp => "clangd",
+            Self::Java => "jdtls",
+            Self::CSharp => "csharp-ls",
+            Self::Ruby => "solargraph",
+            Self::Html => "vscode-html-language-server",
+            Self::Css => "vscode-css-language-server",
+            Self::Yaml => "yaml-language-server",
         }
     }
 
@@ -46,6 +82,15 @@ impl LspServerKind {
             Self::Php => &["--stdio"],
             Self::Python => &["--stdio"],
             Self::TypeScript => &["--stdio"],
+            Self::Go => &[],
+            Self::Bash => &["start"],
+            Self::CCpp => &[],
+            Self::Java => &[],
+            Self::CSharp => &[],
+            Self::Ruby => &["stdio"],
+            Self::Html => &["--stdio"],
+            Self::Css => &["--stdio"],
+            Self::Yaml => &["--stdio"],
         }
     }
 }
@@ -87,12 +132,42 @@ pub fn server_kind_for_language(lang: Language) -> Option<LspServerKind> {
         Language::JavaScript | Language::TypeScript | Language::Tsx => {
             Some(LspServerKind::TypeScript)
         }
-        Language::Json | Language::Toml | Language::PlainText => None,
+        Language::Go => Some(LspServerKind::Go),
+        Language::Bash => Some(LspServerKind::Bash),
+        Language::C | Language::Cpp => Some(LspServerKind::CCpp),
+        Language::Java => Some(LspServerKind::Java),
+        Language::CSharp => Some(LspServerKind::CSharp),
+        Language::Ruby => Some(LspServerKind::Ruby),
+        Language::Html => Some(LspServerKind::Html),
+        Language::Css => Some(LspServerKind::Css),
+        Language::Yaml => Some(LspServerKind::Yaml),
+        Language::Json | Language::Toml | Language::Markdown | Language::PlainText => None,
     }
 }
 
 pub fn server_kind_for_path(path: &Path) -> Option<LspServerKind> {
     server_kind_for_language(Language::from_path(Some(path)))
+}
+
+fn server_kind_for_language_id(language_id: &str) -> Option<LspServerKind> {
+    match language_id {
+        "rust" => Some(LspServerKind::Rust),
+        "php" => Some(LspServerKind::Php),
+        "python" => Some(LspServerKind::Python),
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => {
+            Some(LspServerKind::TypeScript)
+        }
+        "go" => Some(LspServerKind::Go),
+        "shellscript" => Some(LspServerKind::Bash),
+        "c" | "cpp" => Some(LspServerKind::CCpp),
+        "java" => Some(LspServerKind::Java),
+        "csharp" => Some(LspServerKind::CSharp),
+        "ruby" => Some(LspServerKind::Ruby),
+        "html" => Some(LspServerKind::Html),
+        "css" => Some(LspServerKind::Css),
+        "yaml" => Some(LspServerKind::Yaml),
+        _ => None,
+    }
 }
 
 pub fn language_id_for_language(lang: Language) -> &'static str {
@@ -105,6 +180,17 @@ pub fn language_id_for_language(lang: Language) -> &'static str {
         Language::Tsx => "typescriptreact",
         Language::Json => "json",
         Language::Toml => "toml",
+        Language::Go => "go",
+        Language::Bash => "shellscript",
+        Language::C => "c",
+        Language::Cpp => "cpp",
+        Language::Java => "java",
+        Language::CSharp => "csharp",
+        Language::Ruby => "ruby",
+        Language::Html => "html",
+        Language::Css => "css",
+        Language::Yaml => "yaml",
+        Language::Markdown => "markdown",
         Language::PlainText => "plaintext",
     }
 }
@@ -124,6 +210,16 @@ pub fn language_id_for_path(path: &Path) -> &'static str {
         "tsx" => "typescriptreact",
         "json" => "json",
         "toml" => "toml",
+        "go" => "go",
+        "sh" | "bash" | "zsh" => "shellscript",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "java" => "java",
+        "cs" => "csharp",
+        "rb" | "rake" | "gemspec" => "ruby",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "yaml" | "yml" => "yaml",
         "md" | "markdown" => "markdown",
         _ => "plaintext",
     }
@@ -419,18 +515,17 @@ impl LspManager {
             resolved.spawn_config(),
             resolved.initialization_options.clone(),
             move |event| {
-                let is_current = sessions
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&kind).copied())
+                let is_current = sessions.lock().ok().and_then(|map| map.get(&kind).copied())
                     == Some(session_id);
                 if is_current && let Ok(mut map) = statuses.lock() {
                     let next = match &event {
                         LspEvent::Initialized { .. } => Some(LspStatus::Ready { error_count: 0 }),
                         LspEvent::Error { .. } => Some(LspStatus::Error),
-                        LspEvent::Exited { clean } => {
-                            Some(if *clean { LspStatus::Off } else { LspStatus::Error })
-                        }
+                        LspEvent::Exited { clean } => Some(if *clean {
+                            LspStatus::Off
+                        } else {
+                            LspStatus::Error
+                        }),
                         LspEvent::Diagnostics { .. }
                         | LspEvent::DefinitionResult { .. }
                         | LspEvent::CompletionResult { .. }
@@ -448,10 +543,11 @@ impl LspManager {
                         map.insert(kind, next);
                     }
                 }
-                if is_current && let Some(handler) = &handler {
-                    if let Ok(mut f) = handler.lock() {
-                        f(kind, session_id, event);
-                    }
+                if is_current
+                    && let Some(handler) = &handler
+                    && let Ok(mut f) = handler.lock()
+                {
+                    f(kind, session_id, event);
                 }
             },
         );
@@ -473,7 +569,10 @@ impl LspManager {
         self.clients.insert(kind, client);
         if let Some(client) = self.clients.get_mut(&kind) {
             for doc in open_docs {
-                if server_kind_for_path(&doc.path) == Some(kind) {
+                if server_kind_for_path(&doc.path)
+                    .or_else(|| server_kind_for_language_id(&doc.language_id))
+                    == Some(kind)
+                {
                     client.did_open(&doc.path, &doc.language_id, &doc.text);
                 }
             }
@@ -513,7 +612,9 @@ impl LspManager {
     }
 
     pub fn route_did_open(&mut self, path: &Path, language_id: &str, text: &str) {
-        let Some(kind) = server_kind_for_path(path) else {
+        let Some(kind) = server_kind_for_path(path)
+            .or_else(|| server_kind_for_language_id(language_id))
+        else {
             return;
         };
         if let Some(client) = self.clients.get_mut(&kind) {
@@ -614,14 +715,7 @@ impl LspManager {
     ) -> Option<u64> {
         let kind = server_kind_for_path(path)?;
         let client = self.clients.get_mut(&kind)?;
-        client.request_code_actions(
-            path,
-            start_line,
-            start_col,
-            end_line,
-            end_col,
-            diagnostics,
-        )
+        client.request_code_actions(path, start_line, start_col, end_line, end_col, diagnostics)
     }
 
     pub fn route_resolve_code_action(
@@ -699,7 +793,10 @@ mod tests {
     #[test]
     fn presets_overrides_and_legacy_rust_path_precedence() {
         let mut lsp = LspConfig::default();
-        assert_eq!(resolve_lsp_server_config(&lsp, LspServerKind::Php).program, "intelephense");
+        assert_eq!(
+            resolve_lsp_server_config(&lsp, LspServerKind::Php).program,
+            "intelephense"
+        );
         assert_eq!(
             resolve_lsp_server_config(&lsp, LspServerKind::Php).args,
             vec!["--stdio".to_string()]
@@ -757,7 +854,10 @@ mod tests {
         assert_eq!(rust.program, "/custom/ra");
         assert_eq!(rust.args, vec!["--flag".to_string()]);
         assert!(!rust.auto_start);
-        assert_eq!(rust.initialization_options, Some(json!({"checkOnSave": true})));
+        assert_eq!(
+            rust.initialization_options,
+            Some(json!({"checkOnSave": true}))
+        );
 
         let php = resolve_lsp_server_config(&lsp, LspServerKind::Php);
         assert_eq!(php.program, "phpactor");
@@ -799,15 +899,16 @@ mod tests {
             .label(),
             "LSP: intelephense not found"
         );
-        assert!(manager.clients.get(&LspServerKind::Python).is_none());
+        assert!(!manager.clients.contains_key(&LspServerKind::Python));
         assert!(!manager.is_running(LspServerKind::Python));
 
         // Disabled servers are skipped cleanly.
         lsp.servers.get_mut("python").unwrap().enabled = Some(false);
         manager.set_config(lsp);
-        assert_eq!(
-            manager.toggle_for(LspServerKind::Python, &root, &[]).unwrap(),
-            false
+        assert!(
+            !manager
+                .toggle_for(LspServerKind::Python, &root, &[])
+                .unwrap()
         );
         assert_eq!(manager.status(LspServerKind::Python), LspStatus::Off);
     }
@@ -820,21 +921,19 @@ mod tests {
         manager.route_did_open(Path::new("notes.txt"), "plaintext", "hello");
         manager.route_did_change(Path::new("main.js"), "const a = 1;");
         manager.route_did_save(Path::new("main.ts"), Some("const a: number = 1;"));
-        assert!(manager.route_definition(Path::new("main.tsx"), 0, 0).is_none());
+        assert!(
+            manager
+                .route_definition(Path::new("main.tsx"), 0, 0)
+                .is_none()
+        );
         assert_eq!(manager.status(LspServerKind::TypeScript), LspStatus::Off);
 
         assert_eq!(
             server_kind_for_path(Path::new("a.js")),
             server_kind_for_path(Path::new("a.ts"))
         );
-        assert_eq!(
-            language_id_for_path(Path::new("a.jsx")),
-            "javascriptreact"
-        );
-        assert_eq!(
-            language_id_for_path(Path::new("a.tsx")),
-            "typescriptreact"
-        );
+        assert_eq!(language_id_for_path(Path::new("a.jsx")), "javascriptreact");
+        assert_eq!(language_id_for_path(Path::new("a.tsx")), "typescriptreact");
     }
 
     #[test]
@@ -845,22 +944,15 @@ mod tests {
             ("intelephense".to_string(), args.clone())
         );
 
-        let temp = std::env::temp_dir().join(format!(
-            "lumen_lsp_win_resolve_{}",
-            std::process::id()
-        ));
+        let temp =
+            std::env::temp_dir().join(format!("lumen_lsp_win_resolve_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(&temp).unwrap();
         let cmd = temp.join("intelephense.cmd");
         std::fs::write(&cmd, "@echo off\r\n").unwrap();
         let path_env = std::ffi::OsString::from(temp.to_string_lossy().into_owned());
-        let (program, wrapped) = resolve_program_for_spawn(
-            "intelephense",
-            &args,
-            true,
-            Some(&path_env),
-            None,
-        );
+        let (program, wrapped) =
+            resolve_program_for_spawn("intelephense", &args, true, Some(&path_env), None);
         assert_eq!(program, "cmd.exe");
         assert_eq!(wrapped[0], "/C");
         assert_eq!(PathBuf::from(&wrapped[1]), cmd);
@@ -869,13 +961,8 @@ mod tests {
         // .exe is invoked directly, without cmd.exe.
         let exe = temp.join("tool.exe");
         std::fs::write(&exe, "stub").unwrap();
-        let (program_exe, direct_args) = resolve_program_for_spawn(
-            "tool",
-            &args,
-            true,
-            Some(&path_env),
-            None,
-        );
+        let (program_exe, direct_args) =
+            resolve_program_for_spawn("tool", &args, true, Some(&path_env), None);
         assert_eq!(PathBuf::from(program_exe), exe);
         assert_eq!(direct_args, args);
 

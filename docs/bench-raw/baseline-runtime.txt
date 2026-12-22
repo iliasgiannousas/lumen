@@ -1,0 +1,14 @@
+==> Measuring frame-1 startup latency (5 runs)...
+==> Measuring 10s idle RSS & CPU (empty buffer)...
+==> Measuring 10s idle RSS & CPU (50,000-line Rust buffer)...
+
+### Lumen Runtime Benchmarks (Linux)
+
+| Metric | Result |
+| --- | --- |
+| Release binary size (`target/release/lumen-ui`) | 21.77 MiB (22828192 bytes) |
+| Frame-1 `startup_ms` (5 runs: min / median / max) | 124.41 ms / 174.83 ms / 228.80 ms |
+| Empty buffer `VmRSS` / `VmHWM` (after 10s idle) | 79.56 MiB / 83.99 MiB |
+| Empty buffer 10s idle CPU delta | 0.00 ms (0.000%) |
+| 50k-line `.rs` `VmRSS` / `VmHWM` (after 10s idle) | 246.45 MiB / 247.70 MiB |
+| 50k-line `.rs` 10s idle CPU delta | 0.00 ms (0.000%) |

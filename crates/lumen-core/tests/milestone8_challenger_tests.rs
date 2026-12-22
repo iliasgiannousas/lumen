@@ -92,7 +92,10 @@ fn boundary_byte_and_line_caps_pure_and_in_repo() {
     let over_20k_cr = "x\r".repeat(MAX_GIT_DIFF_LINES + 1);
     assert!(exceeds_diff_caps(&over_20k_cr));
 
-    assert!(compute_line_diff_guarded(Some(&exact_20k_trailing), &over_20k_no_trailing, false).is_empty());
+    assert!(
+        compute_line_diff_guarded(Some(&exact_20k_trailing), &over_20k_no_trailing, false)
+            .is_empty()
+    );
     assert!(compute_line_diff_guarded(None, &over_20k_no_trailing, true).is_empty());
 
     if !git_is_available() {
@@ -276,7 +279,13 @@ fn filenames_with_spaces_unicode_nonexistent_and_binary_untracked() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    run(&["add", ".gitignore", "dir spaces 日本語/hello world_αβγ.rs", "tracked_bin.dat", "tracked_latin1.txt"]);
+    run(&[
+        "add",
+        ".gitignore",
+        "dir spaces 日本語/hello world_αβγ.rs",
+        "tracked_bin.dat",
+        "tracked_latin1.txt",
+    ]);
     run(&["commit", "-m", "unicode and spaces"]);
 
     // Modify working copy of unicode/spaced file
@@ -290,7 +299,10 @@ fn filenames_with_spaces_unicode_nonexistent_and_binary_untracked() {
     );
 
     // Tracked binary (NUL and invalid UTF-8)
-    assert_eq!(fetch_git_head_content(&tracked_bin).status, GitHeadStatus::Binary);
+    assert_eq!(
+        fetch_git_head_content(&tracked_bin).status,
+        GitHeadStatus::Binary
+    );
     assert_eq!(
         fetch_git_head_content(&tracked_invalid_utf8).status,
         GitHeadStatus::Binary
@@ -308,7 +320,10 @@ fn filenames_with_spaces_unicode_nonexistent_and_binary_untracked() {
 
     let untracked_nul = repo.join("untracked nul.bin");
     fs::write(&untracked_nul, b"hello\0world").unwrap();
-    assert_eq!(fetch_git_head_content(&untracked_nul).status, GitHeadStatus::Binary);
+    assert_eq!(
+        fetch_git_head_content(&untracked_nul).status,
+        GitHeadStatus::Binary
+    );
 
     let untracked_bad_utf8 = repo.join("untracked bad.bin");
     fs::write(&untracked_bad_utf8, b"\xff\xfe\xfd").unwrap();
@@ -319,7 +334,10 @@ fn filenames_with_spaces_unicode_nonexistent_and_binary_untracked() {
 
     let ignored_space = sub.join("my ignored file.txt");
     fs::write(&ignored_space, "skip\n").unwrap();
-    assert_eq!(fetch_git_head_content(&ignored_space).status, GitHeadStatus::Ignored);
+    assert_eq!(
+        fetch_git_head_content(&ignored_space).status,
+        GitHeadStatus::Ignored
+    );
 
     // Non-existent file paths
     let missing_in_repo = sub.join("does_not_exist.rs");
@@ -354,7 +372,11 @@ fn git_unavailable_empty_path_falls_back_gracefully() {
 
     let exe = std::env::current_exe().expect("current_exe");
     let out = Command::new(exe)
-        .args(["--exact", "git_unavailable_empty_path_falls_back_gracefully", "--nocapture"])
+        .args([
+            "--exact",
+            "git_unavailable_empty_path_falls_back_gracefully",
+            "--nocapture",
+        ])
         .env("LUMEN_CHALLENGER_EMPTY_PATH_CHILD", "1")
         .env("PATH", "")
         .output()

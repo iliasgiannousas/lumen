@@ -188,7 +188,8 @@ fn live_pty_output_sigint_interrupts_sleep_resize_and_natural_exit() {
     session
         .write_bytes(b"echo __LUMEN_BOOT_OK__\n")
         .expect("write boot echo");
-    let boot_snap = wait_for_snapshot_contains(&session, "__LUMEN_BOOT_OK__", Duration::from_secs(5));
+    let boot_snap =
+        wait_for_snapshot_contains(&session, "__LUMEN_BOOT_OK__", Duration::from_secs(5));
     assert_snapshot_invariants(&boot_snap);
     assert!(dirty_count.load(Ordering::Relaxed) > 0);
     assert_eq!(session.exit_code(), None);
@@ -197,15 +198,15 @@ fn live_pty_output_sigint_interrupts_sleep_resize_and_natural_exit() {
     assert!(!session.resize(24, 80).expect("resize same"));
     assert!(session.resize(14, 52).expect("resize changed"));
     assert!(!session.resize(14, 52).expect("resize changed repeat"));
-    session.write_bytes(b"stty size\n").expect("write stty size");
+    session
+        .write_bytes(b"stty size\n")
+        .expect("write stty size");
     let resized_snap = wait_for_snapshot_contains(&session, "14 52", Duration::from_secs(5));
     assert_eq!(resized_snap.rows, 14);
     assert_eq!(resized_snap.cols, 52);
 
     // Start sleep 30 and interrupt it with Ctrl+C (0x03)
-    session
-        .write_bytes(b"sleep 30\n")
-        .expect("write sleep 30");
+    session.write_bytes(b"sleep 30\n").expect("write sleep 30");
     thread::sleep(Duration::from_millis(150));
 
     let ctrl_c = encode_key(
@@ -247,16 +248,8 @@ fn live_pty_output_sigint_interrupts_sleep_resize_and_natural_exit() {
 fn live_pty_kill_and_drop_reap_active_sleep_without_hanging_or_orphans() {
     let dir = TempDirGuard::new("pty_reap");
 
-    let mut session = TerminalSession::spawn(
-        "/bin/sh",
-        &dir.0,
-        24,
-        80,
-        100,
-        || {},
-        |_| {},
-    )
-    .expect("spawn /bin/sh");
+    let mut session = TerminalSession::spawn("/bin/sh", &dir.0, 24, 80, 100, || {}, |_| {})
+        .expect("spawn /bin/sh");
 
     session
         .write_bytes(b"echo SHELL_PID=$$; exec sleep 30\n")
@@ -302,16 +295,8 @@ fn live_pty_kill_and_drop_reap_active_sleep_without_hanging_or_orphans() {
     }
 
     // Also test Drop directly without explicit kill()
-    let session2 = TerminalSession::spawn(
-        "/bin/sh",
-        &dir.0,
-        24,
-        80,
-        100,
-        || {},
-        |_| {},
-    )
-    .expect("spawn second /bin/sh");
+    let session2 = TerminalSession::spawn("/bin/sh", &dir.0, 24, 80, 100, || {}, |_| {})
+        .expect("spawn second /bin/sh");
     session2
         .write_bytes(b"echo DROP_PID=$$; sleep 30\n")
         .expect("write drop pid");
@@ -384,7 +369,9 @@ fn live_pty_high_throughput_and_missing_shell_error() {
     .expect("spawn /bin/sh");
 
     session
-        .write_bytes(b"i=1; while [ $i -le 1500 ]; do echo \"ROW_$i\"; i=$((i+1)); done; echo FLOOD_DONE\n")
+        .write_bytes(
+            b"i=1; while [ $i -le 1500 ]; do echo \"ROW_$i\"; i=$((i+1)); done; echo FLOOD_DONE\n",
+        )
         .expect("write flood loop");
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -396,7 +383,10 @@ fn live_pty_high_throughput_and_missing_shell_error() {
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "high-throughput PTY flood timed out");
+        assert!(
+            Instant::now() < deadline,
+            "high-throughput PTY flood timed out"
+        );
         thread::sleep(Duration::from_millis(10));
     }
 

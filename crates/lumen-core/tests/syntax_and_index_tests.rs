@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumen_core::{Document, HighlightKind, Language, ParseStats, SyntaxHighlighter, WorkspaceIndex};
+use lumen_core::{
+    Document, HighlightKind, Language, ParseStats, SyntaxHighlighter, WorkspaceIndex,
+};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -48,10 +50,7 @@ fn assert_gapless_utf8_spans(
 
     let mut prev_end = expected_range.start;
     for (range, _) in spans {
-        assert!(
-            range.start < range.end,
-            "span must be non-empty: {range:?}"
-        );
+        assert!(range.start < range.end, "span must be non-empty: {range:?}");
         assert_eq!(
             range.start, prev_end,
             "spans must be sorted, non-overlapping, and gapless: expected {prev_end}, got {}",
@@ -144,14 +143,14 @@ fn language_from_path_and_display_name_table() {
 #[test]
 fn highlight_kind_palette_and_capture_mapping() {
     let palette_cases = [
-        (HighlightKind::Keyword, [0xF5, 0x9E, 0x0B]),        // #F59E0B
-        (HighlightKind::String, [0xA3, 0xE6, 0x35]),         // #A3E635
-        (HighlightKind::Comment, [0x64, 0x74, 0x8B]),        // #64748B
-        (HighlightKind::Function, [0x38, 0xBD, 0xF8]),       // #38BDF8
-        (HighlightKind::Type, [0xFD, 0xE6, 0x8A]),           // #FDE68A
+        (HighlightKind::Keyword, [0xF5, 0x9E, 0x0B]),  // #F59E0B
+        (HighlightKind::String, [0xA3, 0xE6, 0x35]),   // #A3E635
+        (HighlightKind::Comment, [0x64, 0x74, 0x8B]),  // #64748B
+        (HighlightKind::Function, [0x38, 0xBD, 0xF8]), // #38BDF8
+        (HighlightKind::Type, [0xFD, 0xE6, 0x8A]),     // #FDE68A
         (HighlightKind::NumberConstant, [0xFB, 0x92, 0x3C]), // #FB923C
-        (HighlightKind::Variable, [0xE2, 0xE8, 0xF0]),       // #E2E8F0
-        (HighlightKind::Punctuation, [0x94, 0xA3, 0xB8]),    // #94A3B8
+        (HighlightKind::Variable, [0xE2, 0xE8, 0xF0]), // #E2E8F0
+        (HighlightKind::Punctuation, [0x94, 0xA3, 0xB8]), // #94A3B8
     ];
 
     for (kind, expected_rgb) in palette_cases {
@@ -376,8 +375,14 @@ fn highlight_edge_cases_empty_crlf_unicode_and_invalid_ranges() {
     let crlf_doc = Document::from_text_with_language(crlf_src, Language::Rust);
     let crlf_lines = hl.highlight_line_spans(&crlf_doc, 0..crlf_doc.len_lines());
     assert_line_spans_match_document(&crlf_doc, 0..crlf_doc.len_lines(), &crlf_lines);
-    assert!(crlf_lines[1].is_empty(), "empty CRLF line must yield empty vec");
-    assert!(crlf_lines[3].is_empty(), "trailing empty line must yield empty vec");
+    assert!(
+        crlf_lines[1].is_empty(),
+        "empty CRLF line must yield empty vec"
+    );
+    assert!(
+        crlf_lines[3].is_empty(),
+        "trailing empty line must yield empty vec"
+    );
     let line2 = crlf_doc.line_str(2).unwrap();
     assert_eq!(
         find_token_kind(&line2, &crlf_lines[2], "\"é🦀\""),
@@ -395,7 +400,7 @@ fn highlight_edge_cases_empty_crlf_unicode_and_invalid_ranges() {
         assert!(utf8_src.is_char_boundary(r.start));
         assert!(utf8_src.is_char_boundary(r.end));
     }
-    assert!(snapped[0].0.start <= crab_byte - 1);
+    assert!(snapped[0].0.start < crab_byte);
     assert!(snapped.last().unwrap().0.end >= crab_byte + 2);
     assert_gapless_utf8_spans(
         utf8_src,
@@ -405,9 +410,12 @@ fn highlight_edge_cases_empty_crlf_unicode_and_invalid_ranges() {
 
     // Inverted / empty / beyond-EOF ranges return empty.
     assert!(hl.highlight_byte_range(&utf8_doc, 5..5).is_empty());
-    assert!(hl.highlight_byte_range(&utf8_doc, 8..3).is_empty());
+    #[allow(clippy::reversed_empty_ranges)]
+    {
+        assert!(hl.highlight_byte_range(&utf8_doc, 8..3).is_empty());
+        assert!(hl.highlight_line_spans(&utf8_doc, 5..2).is_empty());
+    }
     assert!(hl.highlight_byte_range(&utf8_doc, 1000..2000).is_empty());
-    assert!(hl.highlight_line_spans(&utf8_doc, 5..2).is_empty());
     assert!(hl.highlight_line_spans(&utf8_doc, 99..120).is_empty());
 
     // PlainText fallback and set_language / open_file / save_file_as transitions.
@@ -698,4 +706,37 @@ fn workspace_index_gitignore_default_exclusions_and_fuzzy_ranking() {
         after_rescan.first().map(|m| m.relative_path.as_str()),
         Some("crates/core/src/syntax_extra.rs")
     );
+}
+
+#[test]
+fn all_popular_languages_detect_and_highlight() {
+    let cases = [
+        ("main.go", Language::Go, "package main\nfunc main() { println(\"hi\") }\n"),
+        ("build.sh", Language::Bash, "#!/usr/bin/env bash\nset -euo pipefail\necho \"ok\"\n"),
+        ("main.c", Language::C, "#include <stdio.h>\nint main(void) { return 0; }\n"),
+        ("main.cpp", Language::Cpp, "#include <vector>\nint main() { return 0; }\n"),
+        ("Main.java", Language::Java, "class Main { public static void main(String[] args) {} }\n"),
+        ("Program.cs", Language::CSharp, "class Program { static void Main() {} }\n"),
+        ("app.rb", Language::Ruby, "def greet(name)\n  puts \"hi #{name}\"\nend\n"),
+        ("index.html", Language::Html, "<!DOCTYPE html><html><body>hi</body></html>\n"),
+        ("style.css", Language::Css, "body { color: #fff; margin: 0; }\n"),
+        ("config.yaml", Language::Yaml, "name: lumen\nenabled: true\n"),
+        ("README.md", Language::Markdown, "# Title\n\nSome **bold** text.\n"),
+    ];
+
+    let mut hl = SyntaxHighlighter::new();
+    for (filename, expected_lang, src) in cases {
+        let detected = Language::from_path(Some(Path::new(filename)));
+        assert_eq!(detected, expected_lang, "detection failed for {filename}");
+
+        let doc = Document::from_text_with_language(src, expected_lang);
+        assert!(doc.tree().is_some(), "tree missing for {filename}");
+
+        let spans = hl.highlight_line_spans(&doc, 0..doc.len_lines());
+        assert_line_spans_match_document(&doc, 0..doc.len_lines(), &spans);
+        assert!(
+            spans.iter().flatten().any(|(_, k)| *k != HighlightKind::Variable),
+            "expected at least one semantic highlight token for {filename}"
+        );
+    }
 }

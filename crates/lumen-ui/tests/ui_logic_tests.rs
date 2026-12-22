@@ -81,9 +81,18 @@ fn warm_amber_tokens_hex_glyphon_and_iec_conversion() {
         // Non-sRGB surface passes normalized un-gamma-converted channels.
         let lin_gpu = token.to_gpu_rgba(false);
         let lin_wgpu = token.to_wgpu_color(false);
-        assert!((lin_gpu[0] - r as f32 / 255.0).abs() < 1e-6, "{name} linear R");
-        assert!((lin_gpu[1] - g as f32 / 255.0).abs() < 1e-6, "{name} linear G");
-        assert!((lin_gpu[2] - b as f32 / 255.0).abs() < 1e-6, "{name} linear B");
+        assert!(
+            (lin_gpu[0] - r as f32 / 255.0).abs() < 1e-6,
+            "{name} linear R"
+        );
+        assert!(
+            (lin_gpu[1] - g as f32 / 255.0).abs() < 1e-6,
+            "{name} linear G"
+        );
+        assert!(
+            (lin_gpu[2] - b as f32 / 255.0).abs() < 1e-6,
+            "{name} linear B"
+        );
         assert!((lin_gpu[3] - 1.0).abs() < 1e-6, "{name} linear A");
         assert!((lin_wgpu.r as f32 - lin_gpu[0]).abs() < 1e-6);
         assert!((lin_wgpu.g as f32 - lin_gpu[1]).abs() < 1e-6);
@@ -161,7 +170,10 @@ fn visible_line_slicing_and_string_formatting() {
     assert_eq!(body, "line-1\nline-2\nline-3\nline-4\nline-5");
 
     // Empty range returns empty strings.
-    assert_eq!(slice_visible_strings(&doc, 5..5), (String::new(), String::new()));
+    assert_eq!(
+        slice_visible_strings(&doc, 5..5),
+        (String::new(), String::new())
+    );
 
     // Scroll down and verify visible slice advances without trailing CR characters.
     view.scroll_by_logical(100.0, doc.len_lines());
@@ -205,9 +217,15 @@ fn scroll_clamping_wheel_and_resize_behavior() {
 
     // Scrolling to bottom then resizing viewport taller clamps scroll down to new max_scroll.
     hidpi_view.scroll_by_logical(10_000.0, 100);
-    assert_eq!(hidpi_view.scroll_y_logical(), hidpi_view.max_scroll_logical(100));
+    assert_eq!(
+        hidpi_view.scroll_y_logical(),
+        hidpi_view.max_scroll_logical(100)
+    );
     hidpi_view.resize(1600, 1308, 2.0, 100); // editor_height = 600 logical
-    assert_eq!(hidpi_view.scroll_y_logical(), hidpi_view.max_scroll_logical(100));
+    assert_eq!(
+        hidpi_view.scroll_y_logical(),
+        hidpi_view.max_scroll_logical(100)
+    );
 
     // Changing scale factor to invalid values sanitizes to 1.0 without NaN.
     hidpi_view.set_scale_factor(0.0, 100);
@@ -258,7 +276,9 @@ fn caret_rect_bounds_clipping_and_hidpi_scaling() {
 
     // Caret partially scrolled above editor top edge clips y to editor_top_y_px and reduces height.
     view.scroll_by_logical(TOP_PAD_LOGICAL + 5.0, 50);
-    let clipped_top = view.caret_rect_px(0, 0.0, 50).expect("partially visible at top");
+    let clipped_top = view
+        .caret_rect_px(0, 0.0, 50)
+        .expect("partially visible at top");
     assert_eq!(clipped_top[1], metrics.editor_top_y_px);
     assert!((clipped_top[3] - (LINE_HEIGHT_LOGICAL - 5.0) * 1.5).abs() < 1e-4);
 

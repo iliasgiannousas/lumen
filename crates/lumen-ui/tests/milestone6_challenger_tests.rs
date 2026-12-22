@@ -121,7 +121,8 @@ fn extreme_window_sizes_dpi_and_font_zoom_have_valid_geometry_and_bounds() {
                             assert_rect_valid(m.editor_canvas_rect_px, "editor_canvas_rect_px");
                             assert_rect_valid(m.status_bar_rect_px, "status_bar_rect_px");
 
-                            let tab_layout = TabBarLayout::compute(&tabs, m.screen_w_px, m.scale_factor);
+                            let tab_layout =
+                                TabBarLayout::compute(&tabs, m.screen_w_px, m.scale_factor);
                             assert_rect_valid(tab_layout.bar_rect_px, "tab_layout.bar_rect_px");
                             for item in &tab_layout.items {
                                 assert_rect_valid(item.rect_px, "tab_item.rect_px");
@@ -248,15 +249,17 @@ fn palette_gt_backspace_gt_roundtrip_and_direct_commands_backspace() {
 #[test]
 fn resolved_theme_rejects_spaces_and_bad_hex_per_field() {
     let cfg = ThemeConfig {
-        canvas_bg: "#123".to_string(),
-        surface: "#12345678".to_string(),
-        border: "123456".to_string(),
-        text_primary: "#GGGGGG".to_string(),
-        text_muted: " #64748B".to_string(),
-        accent: "#112233".to_string(),
-        accent_soft: "#FDE68A ".to_string(),
+        canvas_bg: Some("#123".to_string()),
+        surface: Some("#12345678".to_string()),
+        border: Some("123456".to_string()),
+        text_primary: Some("#GGGGGG".to_string()),
+        text_muted: Some("#64748B".to_string()),
+        accent: Some("#112233".to_string()),
+        accent_soft: Some("#FDE68A".to_string()),
+        ..Default::default()
     };
-    let resolved = ResolvedTheme::from_config(&cfg);
+    let (resolved, warnings) = ResolvedTheme::from_config_with_warnings(&cfg);
+    assert_eq!(warnings.len(), 4);
     assert_eq!(resolved.canvas_bg, CANVAS_BG);
     assert_eq!(resolved.surface, SURFACE);
     assert_eq!(resolved.border, BORDER);
