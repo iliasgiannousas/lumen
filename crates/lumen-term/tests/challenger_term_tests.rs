@@ -1,14 +1,18 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex, mpsc};
+#[cfg(unix)]
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use lumen_term::{
-    ANSI_16_PALETTE, TermInputMode, TermKey, TermModifiers, TermSnapshot, TerminalScreen,
-    TerminalSession, encode_key,
-};
+use lumen_term::{ANSI_16_PALETTE, TermSnapshot, TerminalScreen, TerminalSession};
+#[cfg(unix)]
+use lumen_term::{TermInputMode, TermKey, TermModifiers, encode_key};
 
 struct TempDirGuard(PathBuf);
 
@@ -49,6 +53,7 @@ fn snapshot_text(snap: &TermSnapshot) -> String {
     out
 }
 
+#[cfg(unix)]
 fn wait_for_snapshot_contains(
     session: &TerminalSession,
     needle: &str,
@@ -159,6 +164,7 @@ fn screen_boundary_wide_chars_zero_resize_and_high_throughput() {
     assert!(snapshot_text(&bottom_snap).contains("line-2999"));
 }
 
+#[cfg(unix)]
 #[test]
 fn live_pty_output_sigint_interrupts_sleep_resize_and_natural_exit() {
     let dir = TempDirGuard::new("pty_sigint");
@@ -244,6 +250,7 @@ fn live_pty_output_sigint_interrupts_sleep_resize_and_natural_exit() {
     assert!(session.write_bytes(b"echo dead\n").is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn live_pty_kill_and_drop_reap_active_sleep_without_hanging_or_orphans() {
     let dir = TempDirGuard::new("pty_reap");
@@ -344,51 +351,54 @@ fn live_pty_high_throughput_and_missing_shell_error() {
     );
     assert!(err.is_err());
 
-    // Coalescing wakeup flag simulation under high-throughput PTY output
-    let wakeup_pending = Arc::new(AtomicBool::new(false));
-    let wakeup_flag = Arc::clone(&wakeup_pending);
-    let wakeups = Arc::new(AtomicUsize::new(0));
-    let wakeups_cb = Arc::clone(&wakeups);
+    #[cfg(unix)]
+    {
+        // Coalescing wakeup flag simulation under high-throughput PTY output
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let wakeup_flag = Arc::clone(&wakeup_pending);
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
 
-    let session = TerminalSession::spawn(
-        "/bin/sh",
-        &dir.0,
-        24,
-        80,
-        500,
-        move || {
-            if wakeup_flag
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                wakeups_cb.fetch_add(1, Ordering::Relaxed);
-            }
-        },
-        |_| {},
-    )
-    .expect("spawn /bin/sh");
-
-    session
-        .write_bytes(
-            b"i=1; while [ $i -le 1500 ]; do echo \"ROW_$i\"; i=$((i+1)); done; echo FLOOD_DONE\n",
+        let session = TerminalSession::spawn(
+            "/bin/sh",
+            &dir.0,
+            24,
+            80,
+            500,
+            move || {
+                if wakeup_flag
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    wakeups_cb.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            |_| {},
         )
-        .expect("write flood loop");
+        .expect("spawn /bin/sh");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if wakeup_pending.swap(false, Ordering::AcqRel) {
-            let snap = session.snapshot_visible_rows();
-            assert_snapshot_invariants(&snap);
-            if snapshot_text(&snap).contains("FLOOD_DONE") {
-                break;
+        session
+            .write_bytes(
+                b"i=1; while [ $i -le 1500 ]; do echo \"ROW_$i\"; i=$((i+1)); done; echo FLOOD_DONE\n",
+            )
+            .expect("write flood loop");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if wakeup_pending.swap(false, Ordering::AcqRel) {
+                let snap = session.snapshot_visible_rows();
+                assert_snapshot_invariants(&snap);
+                if snapshot_text(&snap).contains("FLOOD_DONE") {
+                    break;
+                }
             }
+            assert!(
+                Instant::now() < deadline,
+                "high-throughput PTY flood timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            Instant::now() < deadline,
-            "high-throughput PTY flood timed out"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
 
-    assert!(wakeups.load(Ordering::Relaxed) >= 1);
+        assert!(wakeups.load(Ordering::Relaxed) >= 1);
+    }
 }

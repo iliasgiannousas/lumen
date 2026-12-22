@@ -983,6 +983,7 @@ fn initialize_error_and_unexpected_server_disconnect_transition_states() {
     }
 }
 
+#[cfg(unix)]
 fn wait_for_pid_file(pid_file: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1001,6 +1002,7 @@ fn wait_for_pid_file(pid_file: &Path) -> u32 {
     }
 }
 
+#[cfg(unix)]
 fn assert_pid_gone(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let proc_stat = PathBuf::from(format!("/proc/{pid}/stat"));
@@ -1035,52 +1037,55 @@ fn real_child_process_lifecycle_shutdown_drop_and_missing_binary() {
     assert!(!err.0.is_empty());
     assert_eq!(missing_client.state(), ClientState::Error);
 
-    // 2) Lingering child killed cleanly on explicit shutdown()
-    let pid_file_1 = dir.path().join("child1.pid");
-    let script_1 = format!("echo $$ > '{}'; exec sleep 60", pid_file_1.display());
-    let (ev_tx, ev_rx) = mpsc::channel();
-    let mut client1 = LspClient::new();
-    client1
-        .start(
-            dir.path(),
-            LspServerConfig {
-                program: "/bin/sh".to_string(),
-                args: vec!["-c".to_string(), script_1],
-            },
-            move |ev| {
-                let _ = ev_tx.send(ev);
-            },
-        )
-        .unwrap();
-
-    let pid1 = wait_for_pid_file(&pid_file_1);
-    client1.shutdown();
-    assert_eq!(client1.state(), ClientState::Disconnected);
-    assert_pid_gone(pid1);
-
-    // Unresponsive child didn't answer shutdown, so Exited { clean: false }
-    let exited_ev = recv_until(&ev_rx, |ev| match ev {
-        LspEvent::Exited { clean } => Some(*clean),
-        _ => None,
-    });
-    assert!(!exited_ev);
-
-    // 3) Lingering child killed cleanly on Drop without explicit shutdown()
-    let pid_file_2 = dir.path().join("child2.pid");
-    let script_2 = format!("echo $$ > '{}'; exec sleep 60", pid_file_2.display());
-    let pid2 = {
-        let mut client2 = LspClient::new();
-        client2
+    #[cfg(unix)]
+    {
+        // 2) Lingering child killed cleanly on explicit shutdown()
+        let pid_file_1 = dir.path().join("child1.pid");
+        let script_1 = format!("echo $$ > '{}'; exec sleep 60", pid_file_1.display());
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let mut client1 = LspClient::new();
+        client1
             .start(
                 dir.path(),
                 LspServerConfig {
                     program: "/bin/sh".to_string(),
-                    args: vec!["-c".to_string(), script_2],
+                    args: vec!["-c".to_string(), script_1],
                 },
-                |_| {},
+                move |ev| {
+                    let _ = ev_tx.send(ev);
+                },
             )
             .unwrap();
-        wait_for_pid_file(&pid_file_2)
-    };
-    assert_pid_gone(pid2);
+
+        let pid1 = wait_for_pid_file(&pid_file_1);
+        client1.shutdown();
+        assert_eq!(client1.state(), ClientState::Disconnected);
+        assert_pid_gone(pid1);
+
+        // Unresponsive child didn't answer shutdown, so Exited { clean: false }
+        let exited_ev = recv_until(&ev_rx, |ev| match ev {
+            LspEvent::Exited { clean } => Some(*clean),
+            _ => None,
+        });
+        assert!(!exited_ev);
+
+        // 3) Lingering child killed cleanly on Drop without explicit shutdown()
+        let pid_file_2 = dir.path().join("child2.pid");
+        let script_2 = format!("echo $$ > '{}'; exec sleep 60", pid_file_2.display());
+        let pid2 = {
+            let mut client2 = LspClient::new();
+            client2
+                .start(
+                    dir.path(),
+                    LspServerConfig {
+                        program: "/bin/sh".to_string(),
+                        args: vec!["-c".to_string(), script_2],
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            wait_for_pid_file(&pid_file_2)
+        };
+        assert_pid_gone(pid2);
+    }
 }
