@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use lsp_types::{
     CodeActionOrCommand, CompletionItem, CompletionItemKind, CompletionResponse,
     CompletionTextEdit, DocumentChangeOperation, DocumentChanges, DocumentSymbol,
-    DocumentSymbolResponse, Documentation, Hover, HoverContents, Location, MarkedString,
+    DocumentSymbolResponse, Documentation, Hover, HoverContents, MarkedString,
     MarkupContent, OneOf, PrepareRenameResponse, Range, ResourceOp, SymbolInformation, SymbolKind,
     TextDocumentEdit, TextEdit, WorkspaceEdit,
 };
@@ -228,41 +228,6 @@ pub fn cancel_request_notification(id: u64) -> serde_json::Value {
         "method": "$/cancelRequest",
         "params": { "id": id },
     })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReferenceLocation {
-    pub path: PathBuf,
-    pub line: usize,
-    pub col_start: usize,
-    pub col_end: usize,
-}
-
-/// Parses `textDocument/references` response: `null` -> empty, array -> locations.
-pub fn parse_references_response(resp: Option<Vec<Location>>) -> Vec<ReferenceLocation> {
-    let Some(locs) = resp else {
-        return Vec::new();
-    };
-    locs.into_iter()
-        .filter_map(|loc| {
-            let path = crate::uri_to_path(&loc.uri)?;
-            Some(ReferenceLocation {
-                path,
-                line: loc.range.start.line as usize,
-                col_start: loc.range.start.character as usize,
-                col_end: loc.range.end.character as usize,
-            })
-        })
-        .collect()
-}
-
-pub fn parse_references_response_value(value: serde_json::Value) -> Vec<ReferenceLocation> {
-    if value.is_null() {
-        return Vec::new();
-    }
-    serde_json::from_value::<Vec<Location>>(value)
-        .map(|locs| parse_references_response(Some(locs)))
-        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -856,33 +821,6 @@ mod tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn references_null_and_array_handling() {
-        assert!(parse_references_response(None).is_empty());
-        let uri = crate::path_to_uri(std::path::Path::new("/tmp/a.rs")).unwrap();
-        let locs = vec![
-            Location::new(
-                uri.clone(),
-                lsp_types::Range::new(
-                    lsp_types::Position::new(2, 4),
-                    lsp_types::Position::new(2, 8),
-                ),
-            ),
-            Location::new(
-                uri,
-                lsp_types::Range::new(
-                    lsp_types::Position::new(5, 1),
-                    lsp_types::Position::new(5, 2),
-                ),
-            ),
-        ];
-        let parsed = parse_references_response(Some(locs));
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].line, 2);
-        assert_eq!(parsed[0].col_start, 4);
-        assert_eq!(parsed[0].col_end, 8);
     }
 
     #[test]

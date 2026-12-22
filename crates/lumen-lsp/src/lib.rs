@@ -5,14 +5,13 @@ pub mod transport;
 
 pub use features::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, ParsedCompletion,
-    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto, ReferenceLocation,
+    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto,
     cancel_request_notification, code_action_kind_tag, completion_kind_tag,
     hover_contents_to_markdown, parse_code_action_item_value, parse_code_actions_response_value,
     parse_completion_response, parse_completion_response_value, parse_document_symbols_response,
     parse_document_symbols_response_value, parse_formatting_response_value, parse_hover_response,
     parse_hover_response_value, parse_prepare_rename_response, parse_prepare_rename_response_value,
-    parse_references_response, parse_references_response_value, parse_workspace_edit,
-    parse_workspace_edit_value, symbol_kind_tag,
+    parse_workspace_edit, parse_workspace_edit_value, symbol_kind_tag,
 };
 pub use manager::{
     LspManager, LspServerKind, LspStatus, OpenDocument, ResolvedServerConfig,
@@ -230,11 +229,6 @@ pub enum LspEvent {
         request_id: u64,
         info: Option<crate::HoverInfo>,
     },
-    ReferencesResult {
-        request_id: u64,
-        locations: Vec<crate::ReferenceLocation>,
-        error: Option<String>,
-    },
     PrepareRenameResult {
         request_id: u64,
         range: Option<crate::RangeDto>,
@@ -318,13 +312,6 @@ enum CoordMsg {
         line: usize,
         col_chars: usize,
     },
-    RequestReferences {
-        request_id: u64,
-        path: PathBuf,
-        line: usize,
-        col_chars: usize,
-        include_declaration: bool,
-    },
     RequestPrepareRename {
         request_id: u64,
         path: PathBuf,
@@ -388,7 +375,6 @@ enum PendingRequestKind {
     Definition,
     Completion,
     Hover,
-    References,
     PrepareRename,
     Rename,
     DocumentSymbols,
@@ -461,13 +447,6 @@ impl LspClient {
             .and_then(|provider| provider.trigger_characters.as_ref())
             .map(Vec::as_slice)
             .unwrap_or(&[])
-    }
-
-    pub fn supports_references(&self) -> bool {
-        self.server_capabilities
-            .get()
-            .and_then(|caps| caps.references_provider.as_ref())
-            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
     }
 
     pub fn rename_capabilities(&self) -> (bool, bool) {
@@ -814,33 +793,6 @@ impl LspClient {
                 path: path.to_path_buf(),
                 line,
                 col_chars,
-            })
-            .is_err()
-        {
-            return None;
-        }
-        Some(request_id)
-    }
-
-    pub fn request_references(
-        &mut self,
-        path: &Path,
-        line: usize,
-        col_chars: usize,
-        include_declaration: bool,
-    ) -> Option<u64> {
-        if self.state() != ClientState::Ready {
-            return None;
-        }
-        let tx = self.cmd_tx.as_ref()?;
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        if tx
-            .send(CoordMsg::RequestReferences {
-                request_id,
-                path: path.to_path_buf(),
-                line,
-                col_chars,
-                include_declaration,
             })
             .is_err()
         {
@@ -1524,53 +1476,6 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                     PendingRequestKind::Hover,
                 );
             }
-            CoordMsg::RequestReferences {
-                request_id,
-                path,
-                line,
-                col_chars,
-                include_declaration,
-            } => {
-                let norm = normalize_path(&path);
-                self.flush_pending_for_path(&norm);
-                if !self.ensure_doc_loaded(&norm) {
-                    self.emit(LspEvent::ReferencesResult {
-                        request_id,
-                        locations: Vec::new(),
-                        error: Some("failed to load document for references".to_string()),
-                    });
-                    return;
-                }
-                let Some(doc) = self.docs.get(&norm) else {
-                    return;
-                };
-                let character = match protocol::line_at(&doc.text, line) {
-                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
-                    None => col_chars as u32,
-                };
-                let params = lsp_types::ReferenceParams {
-                    text_document_position: lsp_types::TextDocumentPositionParams {
-                        text_document: lsp_types::TextDocumentIdentifier {
-                            uri: doc.uri.clone(),
-                        },
-                        position: lsp_types::Position {
-                            line: line as u32,
-                            character,
-                        },
-                    },
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                    context: lsp_types::ReferenceContext {
-                        include_declaration,
-                    },
-                };
-                self.send_request(
-                    request_id,
-                    "textDocument/references",
-                    params,
-                    PendingRequestKind::References,
-                );
-            }
             CoordMsg::RequestPrepareRename {
                 request_id,
                 path,
@@ -1879,13 +1784,6 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                                 info: None,
                             });
                         }
-                        PendingRequestKind::References => {
-                            self.emit(LspEvent::ReferencesResult {
-                                request_id: id,
-                                locations: Vec::new(),
-                                error: Some(msg),
-                            });
-                        }
                         PendingRequestKind::PrepareRename => {
                             self.emit(LspEvent::PrepareRenameResult {
                                 request_id: id,
@@ -2029,43 +1927,6 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                         self.emit(LspEvent::HoverResult {
                             request_id: id,
                             info,
-                        });
-                    }
-                    PendingRequestKind::References => {
-                        let raw = crate::features::parse_references_response_value(result);
-                        let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
-                        let locations = raw
-                            .into_iter()
-                            .map(|mut loc| {
-                                loc.path = normalize_path(&loc.path);
-                                let cached = self.docs.get(&loc.path).map(|d| d.text.clone());
-                                let text = cached.or_else(|| {
-                                    file_cache
-                                        .entry(loc.path.clone())
-                                        .or_insert_with(|| std::fs::read_to_string(&loc.path).ok())
-                                        .clone()
-                                });
-                                if let Some(text) = text
-                                    && let Some(line_str) = protocol::line_at(&text, loc.line)
-                                {
-                                    loc.col_start = lsp_col_to_char_col(
-                                        line_str,
-                                        loc.col_start as u32,
-                                        self.encoding,
-                                    );
-                                    loc.col_end = lsp_col_to_char_col(
-                                        line_str,
-                                        loc.col_end as u32,
-                                        self.encoding,
-                                    );
-                                }
-                                loc
-                            })
-                            .collect();
-                        self.emit(LspEvent::ReferencesResult {
-                            request_id: id,
-                            locations,
-                            error: None,
                         });
                     }
                     PendingRequestKind::PrepareRename => {
@@ -3037,7 +2898,6 @@ mod tests {
         std::fs::write(&file, "// Ελληνικά 🦀\nfn main() { foo(); }\n").unwrap();
         std::fs::write(&target, "// Ελληνικά 🦀\nfn foo() {}\n").unwrap();
         let file_uri = path_to_uri(&file).unwrap();
-        let target_uri = path_to_uri(&target).unwrap();
 
         let server_thread = thread::spawn(move || {
             let init_bytes = transport::read_message(&mut server_read).unwrap().unwrap();
@@ -3048,7 +2908,6 @@ mod tests {
                 "result": {
                     "capabilities": {
                         "positionEncoding": "utf-16",
-                        "referencesProvider": true,
                         "renameProvider": { "prepareProvider": true },
                         "documentSymbolProvider": true
                     }
@@ -3059,29 +2918,6 @@ mod tests {
             while let Ok(Some(msg_bytes)) = transport::read_message(&mut server_read) {
                 let val: serde_json::Value = serde_json::from_slice(&msg_bytes).unwrap();
                 match val["method"].as_str() {
-                    Some("textDocument/references") => {
-                        // Outgoing position after Greek + emoji must be UTF-16 col 14.
-                        assert_eq!(val["params"]["position"]["character"], 14);
-                        let resp = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": val["id"],
-                            "result": [
-                                { "uri": target_uri.as_str(), "range": {
-                                    "start": { "line": 1, "character": 3 },
-                                    "end": { "line": 1, "character": 6 }
-                                }},
-                                { "uri": file_uri.as_str(), "range": {
-                                    "start": { "line": 1, "character": 11 },
-                                    "end": { "line": 1, "character": 14 }
-                                }}
-                            ]
-                        });
-                        transport::write_message(
-                            &mut server_write,
-                            &serde_json::to_vec(&resp).unwrap(),
-                        )
-                        .unwrap();
-                    }
                     Some("textDocument/prepareRename") => {
                         let resp = serde_json::json!({
                             "jsonrpc": "2.0",
@@ -3170,29 +3006,11 @@ mod tests {
             ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             LspEvent::Initialized { .. }
         ));
-        assert!(client.supports_references());
         assert!(client.supports_rename());
         assert!(client.supports_prepare_rename());
         assert!(client.supports_document_symbols());
 
         client.did_open(&file, "rust", "// Ελληνικά 🦀\nfn main() { foo(); }\n");
-        let refs_id = client.request_references(&file, 0, 13, true).unwrap();
-        let locations = recv_until(&ev_rx, |ev| match ev {
-            LspEvent::ReferencesResult {
-                request_id,
-                locations,
-                error,
-            } if *request_id == refs_id => {
-                assert!(error.is_none());
-                Some(locations.clone())
-            }
-            _ => None,
-        });
-        assert_eq!(locations.len(), 2);
-        assert_eq!(locations[0].path, normalize_path(&target));
-        assert_eq!(locations[0].line, 1);
-        assert_eq!(locations[0].col_start, 3);
-        assert_eq!(locations[0].col_end, 6);
 
         let prep_id = client.request_prepare_rename(&file, 1, 11).unwrap();
         let (range, placeholder, error) = recv_until(&ev_rx, |ev| match ev {

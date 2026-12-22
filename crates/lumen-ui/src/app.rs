@@ -10,16 +10,16 @@ use lumen_core::{
     Document, FileSearchGroup, FileTree, GitHeadStatus, LumenConfig, MatchSpan, NavLocation,
     NavigationHistory, OutlineSymbol, PaneState, PaneViewState, ProjectStore, SavedLayout,
     SavedPane, SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState,
-    SavedWorkspaceNode, SavedWorkspacePane, SearchHit, SearchOptions, Selection, SessionState,
+    SavedWorkspaceNode, SavedWorkspacePane, SearchOptions, Selection, SessionState,
     SplitAxis, SyntaxHighlighter, TrustStore, Utf16TextEdit, WorkspaceDividerLayout,
     WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str,
     char_col_to_utf16, compute_line_diff_guarded, delete_session, detect_git_branch, load_session,
-    make_line_preview, normalize_path, parse_hover_markdown, run_project_search_with_progress,
+    normalize_path, parse_hover_markdown, run_project_search_with_progress,
     save_last_workspace, save_session, strip_lsp_snippet, utf16_to_char_col,
 };
 use lumen_lsp::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, LspEvent, LspManager,
-    LspServerKind, OpenDocument, RangeDto, ReferenceLocation, language_id_for_language,
+    LspServerKind, OpenDocument, RangeDto, language_id_for_language,
     language_id_for_path, lsp_types, resolve_lsp_server_config, server_kind_for_language,
     server_kind_for_path,
 };
@@ -114,12 +114,6 @@ pub enum LumenEvent {
         groups: Vec<FileSearchGroup>,
         done: bool,
         truncated: bool,
-        error: Option<String>,
-    },
-    ReferencesResult {
-        generation: u64,
-        buffer_id: BufferId,
-        locations: Vec<ReferenceLocation>,
         error: Option<String>,
     },
     PrepareRenameResult {
@@ -501,14 +495,6 @@ struct PendingHoverRequest {
 }
 
 #[derive(Debug, Clone)]
-struct PendingReferencesRequest {
-    kind: LspServerKind,
-    request_id: u64,
-    generation: u64,
-    buffer_id: BufferId,
-}
-
-#[derive(Debug, Clone)]
 struct PendingPrepareRenameRequest {
     kind: LspServerKind,
     request_id: u64,
@@ -599,11 +585,6 @@ enum LspEventAction {
     HoverResult {
         request_id: u64,
         info: Option<HoverInfo>,
-    },
-    ReferencesResult {
-        request_id: u64,
-        locations: Vec<ReferenceLocation>,
-        error: Option<String>,
     },
     PrepareRenameResult {
         request_id: u64,
@@ -772,15 +753,6 @@ impl LspUiState {
             LspEvent::HoverResult { request_id, info } => {
                 LspEventAction::HoverResult { request_id, info }
             }
-            LspEvent::ReferencesResult {
-                request_id,
-                locations,
-                error,
-            } => LspEventAction::ReferencesResult {
-                request_id,
-                locations,
-                error,
-            },
             LspEvent::PrepareRenameResult {
                 request_id,
                 range,
@@ -945,7 +917,6 @@ impl LspUiState {
             }
             LspEvent::CompletionResult { .. }
             | LspEvent::HoverResult { .. }
-            | LspEvent::ReferencesResult { .. }
             | LspEvent::PrepareRenameResult { .. }
             | LspEvent::RenameResult { .. }
             | LspEvent::DocumentSymbolsResult { .. }
@@ -1036,7 +1007,6 @@ pub struct App {
     file_tree: FileTree,
     sidebar_mode: SidebarMode,
     project_search: ProjectSearchPanelState,
-    refs: ProjectSearchPanelState,
     project_store: ProjectStore,
     projects_panel: ProjectsPanelState,
     search_tx: Option<mpsc::Sender<SearchRequest>>,
@@ -1085,7 +1055,6 @@ pub struct App {
     last_hover_target: Option<HoverKey>,
     last_window_title: std::cell::RefCell<String>,
     clipboard_init: bool,
-    references_generation: Arc<AtomicU64>,
     rename_generation: Arc<AtomicU64>,
     symbols_generation: Arc<AtomicU64>,
     code_actions_generation: Arc<AtomicU64>,
@@ -1094,7 +1063,6 @@ pub struct App {
     ui_debounce_tx: Option<mpsc::Sender<UiDebounceMsg>>,
     active_completion_request: Option<PendingCompletionRequest>,
     active_hover_request: Option<PendingHoverRequest>,
-    pending_references: Option<PendingReferencesRequest>,
     pending_prepare_rename: Option<PendingPrepareRenameRequest>,
     pending_rename: Option<PendingRenameRequest>,
     pending_symbols: Option<PendingSymbolsRequest>,
@@ -1281,7 +1249,6 @@ impl App {
         let (keymap, keymap_warnings) = lumen_core::load_keybindings();
         let project_search =
             ProjectSearchPanelState::new(config.search.case_sensitive, config.search.use_regex);
-        let refs = ProjectSearchPanelState::new(false, false);
         let (project_store, _projects_warning) = ProjectStore::load();
         let projects_panel = ProjectsPanelState::new();
         let search_generation = Arc::new(AtomicU64::new(0));
@@ -1324,7 +1291,6 @@ impl App {
             file_tree,
             sidebar_mode: SidebarMode::Files,
             project_search,
-            refs,
             project_store,
             projects_panel,
             search_tx,
@@ -1373,7 +1339,6 @@ impl App {
             last_hover_target: None,
             last_window_title: std::cell::RefCell::new(String::new()),
             clipboard_init: false,
-            references_generation: Arc::new(AtomicU64::new(0)),
             rename_generation: Arc::new(AtomicU64::new(0)),
             symbols_generation: Arc::new(AtomicU64::new(0)),
             code_actions_generation: Arc::new(AtomicU64::new(0)),
@@ -1382,7 +1347,6 @@ impl App {
             ui_debounce_tx,
             active_completion_request: None,
             active_hover_request: None,
-            pending_references: None,
             pending_prepare_rename: None,
             pending_rename: None,
             pending_symbols: None,
@@ -2452,7 +2416,6 @@ impl App {
         match self.sidebar_mode {
             SidebarMode::Files => self.clamp_file_tree_scroll(),
             SidebarMode::Search => self.clamp_project_search_scroll(),
-            SidebarMode::Refs => self.clamp_refs_scroll(),
             SidebarMode::Projects => self.clamp_projects_scroll(),
         }
     }
@@ -4053,10 +4016,6 @@ impl App {
             self.cancel_pending_symbols();
             self.symbols_generation.fetch_add(1, Ordering::AcqRel);
         }
-        if self.pending_references.is_some() {
-            self.cancel_pending_references();
-            self.references_generation.fetch_add(1, Ordering::AcqRel);
-        }
     }
 
     fn select_next_occurrence_action(&mut self) {
@@ -4863,39 +4822,6 @@ impl App {
         self.navigate_history(false);
     }
 
-    fn refs_visible_rows(&mut self) -> usize {
-        let metrics = self.current_layout_metrics();
-        let top = self.sidebar_content_top_y_px(&metrics);
-        ProjectSearchLayout::compute_refs_below_y(&self.refs, &metrics, top)
-            .map_or(0, |l| l.max_visible_rows)
-    }
-
-    fn clamp_refs_scroll(&mut self) {
-        let vis = self.refs_visible_rows();
-        self.refs.clamp_scroll(vis);
-    }
-
-    fn refs_status_label(&self) -> String {
-        if let Some(err) = self.refs.error() {
-            return err.to_string();
-        }
-        if self.refs.is_searching() {
-            return "Finding references...".to_string();
-        }
-        let total = self.refs.total_matches();
-        let files = self.refs.files_matched();
-        if total == 0 {
-            return "No references".to_string();
-        }
-        format!("{total} refs in {files} files")
-    }
-
-    fn cancel_pending_references(&mut self) {
-        if let Some(p) = self.pending_references.take() {
-            self.lsp_manager.cancel_request(p.kind, p.request_id);
-        }
-    }
-
     fn cancel_pending_rename_requests(&mut self) {
         if let Some(p) = self.pending_prepare_rename.take() {
             self.lsp_manager.cancel_request(p.kind, p.request_id);
@@ -4909,170 +4835,6 @@ impl App {
         if let Some(p) = self.pending_symbols.take() {
             self.lsp_manager.cancel_request(p.kind, p.request_id);
         }
-    }
-
-    fn build_reference_groups(&self, locations: Vec<ReferenceLocation>) -> Vec<FileSearchGroup> {
-        let mut by_path: HashMap<PathBuf, Vec<ReferenceLocation>> = HashMap::new();
-        for loc in locations {
-            by_path
-                .entry(normalize_path(&loc.path))
-                .or_default()
-                .push(loc);
-        }
-        let root = self.workspace_index.root();
-        let mut groups: Vec<FileSearchGroup> = by_path
-            .into_iter()
-            .map(|(path, mut locs)| {
-                locs.sort_by_key(|l| (l.line, l.col_start, l.col_end));
-                let relative_path = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
-                let mut matches = Vec::with_capacity(locs.len());
-                for loc in locs {
-                    let line_text = if let Some(id) = self.buffers.find_by_path(&path) {
-                        self.buffers
-                            .get(id)
-                            .and_then(|doc| doc.line_str(loc.line))
-                            .unwrap_or_default()
-                    } else {
-                        lumen_core::read_line_preview(&path, loc.line, usize::MAX)
-                    };
-                    let (preview, range) =
-                        make_line_preview(&line_text, loc.col_start, loc.col_end, 160);
-                    matches.push(SearchHit {
-                        line: loc.line,
-                        col_start: loc.col_start,
-                        col_end: loc.col_end,
-                        byte_line_preview: preview,
-                        preview_match_range: range,
-                    });
-                }
-                FileSearchGroup {
-                    path,
-                    relative_path,
-                    matches,
-                }
-            })
-            .collect();
-        groups.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-        groups
-    }
-
-    fn trigger_find_references(&mut self) {
-        let Some((buffer_id, _pane_id, kind, path)) = self.active_buffer_lsp_context() else {
-            self.set_error_flash("LSP off — press Ctrl+Shift+L", Duration::from_secs(4));
-            return;
-        };
-        if !self.lsp_ready_for_kind(kind) {
-            self.set_error_flash("LSP off — press Ctrl+Shift+L", Duration::from_secs(4));
-            return;
-        }
-        if !self.lsp_manager.supports_references(kind) {
-            self.set_error_flash(
-                "Find references not supported by server",
-                Duration::from_secs(4),
-            );
-            return;
-        }
-        self.dismiss_lsp_popups();
-        let (line, col_chars, query) = {
-            let doc = self.active_doc();
-            let (line, col) = doc.line_col();
-            let line_str = doc.line_str(line).unwrap_or_default();
-            let chars: Vec<char> = line_str.chars().collect();
-            let pos = col.min(chars.len());
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
-            let probe = if pos < chars.len() && is_word(chars[pos]) {
-                pos
-            } else if pos > 0 && is_word(chars[pos - 1]) {
-                pos - 1
-            } else {
-                pos.saturating_sub(1)
-            };
-            let mut start = probe;
-            while start > 0 && is_word(chars[start - 1]) {
-                start -= 1;
-            }
-            let mut end = probe + 1;
-            while end < chars.len() && is_word(chars[end]) {
-                end += 1;
-            }
-            let word: String = if probe < chars.len() && is_word(chars[probe]) {
-                chars[start..end].iter().collect()
-            } else {
-                String::new()
-            };
-            (line, col, word)
-        };
-        self.cancel_pending_references();
-        let generation = self.references_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let query = if query.is_empty() {
-            "references".to_string()
-        } else {
-            query
-        };
-        let _ = self.refs.set_query(&query);
-        let state_generation = self.refs.begin_search();
-        let changed = !self.editor_view.sidebar_visible();
-        self.config.ui.sidebar_visible = true;
-        self.editor_view
-            .set_sidebar(true, self.config.ui.sidebar_width);
-        self.sidebar_mode = SidebarMode::Refs;
-        self.focus_target = FocusTarget::ProjectSearchResults;
-        self.clamp_sidebar_scroll();
-        self.clamp_all_pane_scrolls();
-        self.sync_terminal_pty_size();
-        if changed {
-            self.persist_config_if_safe();
-        }
-        if let Some(request_id) = self
-            .lsp_manager
-            .route_references(&path, line, col_chars, true)
-        {
-            self.pending_references = Some(PendingReferencesRequest {
-                kind,
-                request_id,
-                generation,
-                buffer_id,
-            });
-            self.request_redraw();
-        } else {
-            let _ = self.refs.apply_progress(
-                state_generation,
-                Vec::new(),
-                true,
-                false,
-                Some("Failed to request references".to_string()),
-            );
-            self.request_redraw();
-        }
-    }
-
-    fn apply_references_result(
-        &mut self,
-        generation: u64,
-        _buffer_id: BufferId,
-        locations: Vec<ReferenceLocation>,
-        error: Option<String>,
-    ) {
-        if generation != self.references_generation.load(Ordering::Acquire) {
-            return;
-        }
-        let state_generation = self.refs.generation();
-        if let Some(err) = error {
-            let _ = self
-                .refs
-                .apply_progress(state_generation, Vec::new(), true, false, Some(err));
-            self.set_error_flash("Find references failed", Duration::from_secs(4));
-        } else {
-            let groups = self.build_reference_groups(locations);
-            self.refs
-                .apply_progress(state_generation, groups, true, false, None);
-        }
-        self.clamp_refs_scroll();
-        self.request_redraw();
     }
 
     fn open_goto_line_palette(&mut self) {
@@ -7194,9 +6956,6 @@ impl App {
             CommandId::LspShowHover => {
                 self.trigger_hover_manual();
             }
-            CommandId::LspFindReferences => {
-                self.trigger_find_references();
-            }
             CommandId::LspRenameSymbol => {
                 self.start_rename_symbol();
             }
@@ -8732,44 +8491,6 @@ impl App {
 
         // 7. Project Search Results focus isolation.
         if self.focus_target == FocusTarget::ProjectSearchResults {
-            if self.sidebar_mode == SidebarMode::Refs {
-                if self.modifiers.control_key()
-                    || self.modifiers.alt_key()
-                    || self.modifiers.super_key()
-                {
-                    return false;
-                }
-                match logical_key {
-                    Key::Named(NamedKey::ArrowUp) => {
-                        let vis = self.refs_visible_rows();
-                        self.clamp_refs_scroll();
-                        return matches!(self.refs.move_up(vis), ProjectSearchAction::Redraw);
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        let vis = self.refs_visible_rows();
-                        self.clamp_refs_scroll();
-                        return matches!(self.refs.move_down(vis), ProjectSearchAction::Redraw);
-                    }
-                    Key::Named(NamedKey::Enter) => {
-                        if let ProjectSearchAction::OpenHit {
-                            path,
-                            line,
-                            col_start,
-                            col_end,
-                        } = self.refs.activate_selected()
-                        {
-                            self.jump_to_project_hit(&path, line, col_start, col_end);
-                            return true;
-                        }
-                        return false;
-                    }
-                    Key::Named(NamedKey::Escape) => {
-                        self.focus_target = FocusTarget::Editor;
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
             if self.modifiers.control_key()
                 || self.modifiers.alt_key()
                 || self.modifiers.super_key()
@@ -9045,17 +8766,14 @@ impl App {
             return true;
         }
 
-        // F12 / Shift+F12: Go-to-Definition / Find References.
+        // F12: Go-to-Definition.
         if !self.modifiers.control_key()
             && !self.modifiers.alt_key()
             && !self.modifiers.super_key()
+            && !self.modifiers.shift_key()
             && matches!(logical_key, Key::Named(NamedKey::F12))
         {
-            if self.modifiers.shift_key() {
-                self.execute_command(CommandId::LspFindReferences);
-            } else {
-                self.execute_command(CommandId::LspGoToDefinition);
-            }
+            self.execute_command(CommandId::LspGoToDefinition);
             return false;
         }
 
@@ -9566,7 +9284,6 @@ impl App {
                     self.focus_target = match new_mode {
                         SidebarMode::Files => FocusTarget::SidebarFiles,
                         SidebarMode::Search => FocusTarget::ProjectSearchInput,
-                        SidebarMode::Refs => FocusTarget::ProjectSearchResults,
                         SidebarMode::Projects => FocusTarget::SidebarProjects,
                     };
                     self.clamp_sidebar_scroll();
@@ -9644,25 +9361,6 @@ impl App {
                             }
                         }
                         self.focus_target = FocusTarget::ProjectSearchInput;
-                        return true;
-                    }
-                    SidebarMode::Refs => {
-                        self.focus_target = FocusTarget::ProjectSearchResults;
-                        if let Some(ps) = ProjectSearchLayout::compute_refs_below_y(
-                            &self.refs,
-                            &metrics,
-                            content_top_y,
-                        ) && let Some(row_idx) = ps.row_at_y(y as f32)
-                            && let ProjectSearchAction::OpenHit {
-                                path,
-                                line,
-                                col_start,
-                                col_end,
-                            } = self.refs.activate_row(row_idx)
-                        {
-                            self.clamp_refs_scroll();
-                            self.jump_to_project_hit(&path, line, col_start, col_end);
-                        }
                         return true;
                     }
                     SidebarMode::Projects => {
@@ -10072,10 +9770,6 @@ impl App {
                         let visible_rows = self.project_search_visible_rows();
                         scrolled = self.project_search.scroll_by(lines, visible_rows);
                     }
-                    SidebarMode::Refs => {
-                        let visible_rows = self.refs_visible_rows();
-                        scrolled = self.refs.scroll_by(lines, visible_rows);
-                    }
                     SidebarMode::Projects => {
                         let visible_rows = self.projects_visible_rows();
                         scrolled = self.projects_panel.scroll_by(
@@ -10258,7 +9952,6 @@ impl App {
                 .map(|row| row.path.clone()),
             FocusTarget::ProjectSearchResults => match self.sidebar_mode {
                 SidebarMode::Search => self.project_search.selected_path().map(Path::to_path_buf),
-                SidebarMode::Refs => self.refs.selected_path().map(Path::to_path_buf),
                 SidebarMode::Files | SidebarMode::Projects => self
                     .file_tree
                     .rows()
@@ -10581,7 +10274,6 @@ impl ApplicationHandler<LumenEvent> for App {
                 let focus_target = self.effective_focus();
                 let status_flash = self.status_flash.as_ref().map(|f| f.message.clone());
                 let status_flash_is_error = self.status_flash.as_ref().is_some_and(|f| f.is_error);
-                let refs_status = self.refs_status_label();
                 let metrics = self.current_layout_metrics();
                 let active_buf_id = self.active_buffer_id();
                 let active_code_pane_id = self.active_code_pane_id();
@@ -10925,8 +10617,6 @@ impl ApplicationHandler<LumenEvent> for App {
                     active_file.as_deref(),
                     self.sidebar_mode,
                     &self.project_search,
-                    &self.refs,
-                    &refs_status,
                     self.project_store.projects(),
                     &self.projects_panel,
                     &self.rename_popup,
@@ -11067,24 +10757,6 @@ impl ApplicationHandler<LumenEvent> for App {
                             pending.line,
                             pending.col,
                             info,
-                        );
-                    }
-                }
-                LspEventAction::ReferencesResult {
-                    request_id,
-                    locations,
-                    error,
-                } => {
-                    if let Some(pending) = self.pending_references.clone()
-                        && pending.kind == kind
-                        && pending.request_id == request_id
-                    {
-                        self.pending_references = None;
-                        self.apply_references_result(
-                            pending.generation,
-                            pending.buffer_id,
-                            locations,
-                            error,
                         );
                     }
                 }
@@ -11339,16 +11011,6 @@ impl ApplicationHandler<LumenEvent> for App {
                         .is_some_and(|kind| matches!(kind, WorkspacePaneKind::Code(pane) if pane.active_buffer_id() == buffer_id))
                 {
                     self.request_hover_now(generation, kind, path, buffer_id, pane_id, line, col);
-                }
-            }
-            LumenEvent::ReferencesResult {
-                generation,
-                buffer_id,
-                locations,
-                error,
-            } => {
-                if self.pending_references.take().is_some() {
-                    self.apply_references_result(generation, buffer_id, locations, error);
                 }
             }
             LumenEvent::PrepareRenameResult {
@@ -11907,7 +11569,6 @@ impl App {
         };
         let project_search =
             ProjectSearchPanelState::new(config.search.case_sensitive, config.search.use_regex);
-        let refs = ProjectSearchPanelState::new(false, false);
         let lsp_manager = LspManager::with_config(config.lsp.clone());
         let mut app = Self {
             buffers,
@@ -11925,7 +11586,6 @@ impl App {
             file_tree,
             sidebar_mode: SidebarMode::Files,
             project_search,
-            refs,
             project_store: ProjectStore::new(),
             projects_panel: ProjectsPanelState::new(),
             search_tx: None,
@@ -11972,7 +11632,6 @@ impl App {
             last_hover_target: None,
             last_window_title: std::cell::RefCell::new(String::new()),
             clipboard_init: false,
-            references_generation: Arc::new(AtomicU64::new(0)),
             rename_generation: Arc::new(AtomicU64::new(0)),
             symbols_generation: Arc::new(AtomicU64::new(0)),
             code_actions_generation: Arc::new(AtomicU64::new(0)),
@@ -11981,7 +11640,6 @@ impl App {
             ui_debounce_tx: None,
             active_completion_request: None,
             active_hover_request: None,
-            pending_references: None,
             pending_prepare_rename: None,
             pending_rename: None,
             pending_symbols: None,
@@ -12063,7 +11721,6 @@ impl App {
                 | Ok(LumenEvent::HoverResult { .. })
                 | Ok(LumenEvent::CompletionDwell { .. })
                 | Ok(LumenEvent::HoverDwell { .. })
-                | Ok(LumenEvent::ReferencesResult { .. })
                 | Ok(LumenEvent::PrepareRenameResult { .. })
                 | Ok(LumenEvent::RenameResult { .. })
                 | Ok(LumenEvent::DocumentSymbolsResult { .. })

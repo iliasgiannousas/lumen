@@ -301,7 +301,6 @@ impl Keymap {
             | CommandId::EditAddCursorAbove
             | CommandId::EditAddCursorBelow
             | CommandId::LspGoToDefinition
-            | CommandId::LspFindReferences
             | CommandId::LspRenameSymbol
             | CommandId::LspCodeActions
             | CommandId::LspFormatDocument
@@ -489,11 +488,6 @@ impl Keymap {
                 KeyChord::new(false, false, false, false, KeyToken::F(12)),
                 KeyContext::Editor,
                 CommandId::LspGoToDefinition,
-            ),
-            (
-                KeyChord::new(false, true, false, false, KeyToken::F(12)),
-                KeyContext::Editor,
-                CommandId::LspFindReferences,
             ),
             (
                 KeyChord::new(false, false, false, false, KeyToken::F(2)),

@@ -198,7 +198,7 @@ pub struct GpuRenderer {
     pane_buffers: Vec<PaneRenderBuffers>,
     chooser_buffers: Vec<ChooserRenderBuffers>,
     status_buffer: Buffer,
-    sidebar_switcher_buffers: [Buffer; 4],
+    sidebar_switcher_buffers: [Buffer; 3],
     sidebar_row_buffers: Vec<Buffer>,
     projects_save_btn_buffer: Buffer,
     projects_status_buffer: Buffer,
@@ -347,7 +347,6 @@ impl GpuRenderer {
         let mut status_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut sw_files_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut sw_search_buffer = Buffer::new(&mut font_system, text_metrics);
-        let mut sw_refs_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut sw_projects_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut projects_save_btn_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut projects_status_buffer = Buffer::new(&mut font_system, text_metrics);
@@ -373,7 +372,6 @@ impl GpuRenderer {
         status_buffer.set_wrap(Wrap::None);
         sw_files_buffer.set_wrap(Wrap::None);
         sw_search_buffer.set_wrap(Wrap::None);
-        sw_refs_buffer.set_wrap(Wrap::None);
         sw_projects_buffer.set_wrap(Wrap::None);
         projects_save_btn_buffer.set_wrap(Wrap::None);
         projects_status_buffer.set_wrap(Wrap::None);
@@ -441,7 +439,6 @@ impl GpuRenderer {
             sidebar_switcher_buffers: [
                 sw_files_buffer,
                 sw_search_buffer,
-                sw_refs_buffer,
                 sw_projects_buffer,
             ],
             sidebar_row_buffers: Vec::new(),
@@ -721,8 +718,6 @@ impl GpuRenderer {
         active_file: Option<&Path>,
         sidebar_mode: SidebarMode,
         project_search: &ProjectSearchPanelState,
-        refs: &ProjectSearchPanelState,
-        refs_status: &str,
         projects: &[lumen_core::SavedProject],
         projects_panel: &ProjectsPanelState,
         rename_popup: &RenamePopupState,
@@ -930,9 +925,6 @@ impl GpuRenderer {
                 content_top_y_px,
                 focus_target,
             ),
-            SidebarMode::Refs => {
-                ProjectSearchLayout::compute_refs_below_y(refs, metrics, content_top_y_px)
-            }
             SidebarMode::Files | SidebarMode::Projects => None,
         };
         let projects_layout = if sidebar_mode == SidebarMode::Projects {
@@ -949,12 +941,10 @@ impl GpuRenderer {
         };
         let sidebar_group_state: Option<&ProjectSearchPanelState> = match sidebar_mode {
             SidebarMode::Search => Some(project_search),
-            SidebarMode::Refs => Some(refs),
             SidebarMode::Files | SidebarMode::Projects => None,
         };
         let sidebar_group_status: String = match sidebar_mode {
             SidebarMode::Search => project_search.status_label(),
-            SidebarMode::Refs => refs_status.to_string(),
             SidebarMode::Files | SidebarMode::Projects => String::new(),
         };
 
@@ -1104,11 +1094,6 @@ impl GpuRenderer {
             } else {
                 resolved_theme.text_muted
             };
-            let refs_color = if sidebar_mode == SidebarMode::Refs {
-                resolved_theme.accent_soft
-            } else {
-                resolved_theme.text_muted
-            };
             let projects_color = if sidebar_mode == SidebarMode::Projects {
                 resolved_theme.accent_soft
             } else {
@@ -1116,7 +1101,6 @@ impl GpuRenderer {
             };
             let files_w = ((sw.files_tab_rect_px[2] / scale) - 4.0).max(1.0);
             let search_w = ((sw.search_tab_rect_px[2] / scale) - 4.0).max(1.0);
-            let refs_w = ((sw.refs_tab_rect_px[2] / scale) - 4.0).max(1.0);
             let projects_w = ((sw.projects_tab_rect_px[2] / scale) - 4.0).max(1.0);
 
             self.sidebar_switcher_buffers[0].set_size(Some(files_w), Some(LINE_HEIGHT_LOGICAL));
@@ -1141,19 +1125,8 @@ impl GpuRenderer {
             );
             self.sidebar_switcher_buffers[1].shape_until_scroll(&mut self.font_system, false);
 
-            self.sidebar_switcher_buffers[2].set_size(Some(refs_w), Some(LINE_HEIGHT_LOGICAL));
+            self.sidebar_switcher_buffers[2].set_size(Some(projects_w), Some(LINE_HEIGHT_LOGICAL));
             self.sidebar_switcher_buffers[2].set_text(
-                "Refs",
-                &Attrs::new()
-                    .family(Family::Monospace)
-                    .color(refs_color.to_glyphon()),
-                Shaping::Advanced,
-                None,
-            );
-            self.sidebar_switcher_buffers[2].shape_until_scroll(&mut self.font_system, false);
-
-            self.sidebar_switcher_buffers[3].set_size(Some(projects_w), Some(LINE_HEIGHT_LOGICAL));
-            self.sidebar_switcher_buffers[3].set_text(
                 "Projects",
                 &Attrs::new()
                     .family(Family::Monospace)
@@ -1161,7 +1134,7 @@ impl GpuRenderer {
                 Shaping::Advanced,
                 None,
             );
-            self.sidebar_switcher_buffers[3].shape_until_scroll(&mut self.font_system, false);
+            self.sidebar_switcher_buffers[2].shape_until_scroll(&mut self.font_system, false);
         }
 
         if let Some(ref sb) = sidebar_layout {
@@ -2458,11 +2431,6 @@ impl GpuRenderer {
             } else {
                 resolved_theme.text_muted
             };
-            let refs_color = if sidebar_mode == SidebarMode::Refs {
-                resolved_theme.accent_soft
-            } else {
-                resolved_theme.text_muted
-            };
             let projects_color = if sidebar_mode == SidebarMode::Projects {
                 resolved_theme.accent_soft
             } else {
@@ -2488,15 +2456,6 @@ impl GpuRenderer {
             });
             text_areas.push(TextArea {
                 buffer: &self.sidebar_switcher_buffers[2],
-                left: sw.refs_text_origin_px[0],
-                top: sw.refs_text_origin_px[1],
-                scale,
-                bounds: sw_bounds,
-                default_color: refs_color.to_glyphon(),
-                custom_glyphs: &[],
-            });
-            text_areas.push(TextArea {
-                buffer: &self.sidebar_switcher_buffers[3],
                 left: sw.projects_text_origin_px[0],
                 top: sw.projects_text_origin_px[1],
                 scale,

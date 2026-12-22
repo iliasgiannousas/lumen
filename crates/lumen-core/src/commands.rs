@@ -39,7 +39,6 @@ pub enum CommandId {
     LspGoToDefinition,
     LspTriggerCompletion,
     LspShowHover,
-    LspFindReferences,
     LspRenameSymbol,
     LspDocumentSymbols,
     LspCodeActions,
@@ -116,7 +115,6 @@ impl CommandId {
         Self::LspGoToDefinition,
         Self::LspTriggerCompletion,
         Self::LspShowHover,
-        Self::LspFindReferences,
         Self::LspRenameSymbol,
         Self::LspDocumentSymbols,
         Self::LspCodeActions,
@@ -197,7 +195,6 @@ impl CommandId {
             Self::LspGoToDefinition => "lsp.go_to_definition",
             Self::LspTriggerCompletion => "lsp.trigger_completion",
             Self::LspShowHover => "lsp.show_hover",
-            Self::LspFindReferences => "lsp.find_references",
             Self::LspRenameSymbol => "lsp.rename_symbol",
             Self::LspDocumentSymbols => "lsp.document_symbols",
             Self::LspCodeActions => "lsp.code_actions",
@@ -276,7 +273,6 @@ impl CommandId {
             "lsp.go_to_definition" => Some(Self::LspGoToDefinition),
             "lsp.trigger_completion" => Some(Self::LspTriggerCompletion),
             "lsp.show_hover" => Some(Self::LspShowHover),
-            "lsp.find_references" => Some(Self::LspFindReferences),
             "lsp.rename_symbol" => Some(Self::LspRenameSymbol),
             "lsp.document_symbols" => Some(Self::LspDocumentSymbols),
             "lsp.code_actions" => Some(Self::LspCodeActions),
@@ -329,7 +325,7 @@ pub struct CommandMatch {
     pub score: u32,
 }
 
-const BUILTIN_COMMANDS: [CommandEntry; 73] = [
+const BUILTIN_COMMANDS: [CommandEntry; 72] = [
     CommandEntry {
         id: CommandId::FileSave,
         label: "File: Save",
@@ -499,11 +495,6 @@ const BUILTIN_COMMANDS: [CommandEntry; 73] = [
         id: CommandId::LspShowHover,
         label: "LSP: Show Hover Info",
         shortcut_hint: Some("Ctrl+K"),
-    },
-    CommandEntry {
-        id: CommandId::LspFindReferences,
-        label: "LSP: Find References",
-        shortcut_hint: Some("Shift+F12"),
     },
     CommandEntry {
         id: CommandId::LspRenameSymbol,

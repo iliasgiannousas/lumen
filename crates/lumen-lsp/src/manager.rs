@@ -367,12 +367,6 @@ impl LspManager {
             .unwrap_or(&[])
     }
 
-    pub fn supports_references(&self, kind: LspServerKind) -> bool {
-        self.clients
-            .get(&kind)
-            .is_some_and(|client| client.supports_references())
-    }
-
     pub fn supports_rename(&self, kind: LspServerKind) -> bool {
         self.clients
             .get(&kind)
@@ -530,7 +524,6 @@ impl LspManager {
                         | LspEvent::DefinitionResult { .. }
                         | LspEvent::CompletionResult { .. }
                         | LspEvent::HoverResult { .. }
-                        | LspEvent::ReferencesResult { .. }
                         | LspEvent::PrepareRenameResult { .. }
                         | LspEvent::RenameResult { .. }
                         | LspEvent::DocumentSymbolsResult { .. }
@@ -665,18 +658,6 @@ impl LspManager {
         let kind = server_kind_for_path(path)?;
         let client = self.clients.get_mut(&kind)?;
         client.request_hover(path, line, col)
-    }
-
-    pub fn route_references(
-        &mut self,
-        path: &Path,
-        line: usize,
-        col: usize,
-        include_declaration: bool,
-    ) -> Option<u64> {
-        let kind = server_kind_for_path(path)?;
-        let client = self.clients.get_mut(&kind)?;
-        client.request_references(path, line, col, include_declaration)
     }
 
     pub fn route_prepare_rename(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {

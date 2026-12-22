@@ -23,7 +23,6 @@ pub enum SidebarMode {
     #[default]
     Files,
     Search,
-    Refs,
     Projects,
 }
 
@@ -33,12 +32,10 @@ pub struct SidebarModeSwitcherLayout {
     pub bottom_border_rect_px: [f32; 4],
     pub files_tab_rect_px: [f32; 4],
     pub search_tab_rect_px: [f32; 4],
-    pub refs_tab_rect_px: [f32; 4],
     pub projects_tab_rect_px: [f32; 4],
     pub active_underline_rect_px: [f32; 4],
     pub files_text_origin_px: [f32; 2],
     pub search_text_origin_px: [f32; 2],
-    pub refs_text_origin_px: [f32; 2],
     pub projects_text_origin_px: [f32; 2],
     pub bounds_px: [i32; 4],
 }
@@ -70,33 +67,30 @@ impl SidebarModeSwitcherLayout {
             border_h,
         ];
 
-        // Distribute width proportionally to tab label lengths ("Files", "Search", "Refs", "Projects")
-        // with shared padding so all 4 labels fit cleanly at the default 240px sidebar width.
+        // Distribute width proportionally to tab label lengths ("Files", "Search", "Projects")
+        // with shared padding so all 3 labels fit cleanly at the default 240px sidebar width.
         let cell_w = MONO_CELL_WIDTH_LOGICAL * scale;
-        let label_ws = [5.0 * cell_w, 6.0 * cell_w, 4.0 * cell_w, 8.0 * cell_w];
+        let label_ws = [5.0 * cell_w, 6.0 * cell_w, 8.0 * cell_w];
         let total_label_w: f32 = label_ws.iter().sum();
-        let tab_ws: [f32; 4] = if bar_w >= total_label_w {
-            let extra_per_tab = (bar_w - total_label_w) / 4.0;
+        let tab_ws: [f32; 3] = if bar_w >= total_label_w {
+            let extra_per_tab = (bar_w - total_label_w) / 3.0;
             let w0 = (label_ws[0] + extra_per_tab).round();
             let w1 = (label_ws[1] + extra_per_tab).round();
-            let w2 = (label_ws[2] + extra_per_tab).round();
-            let w3 = (bar_w - w0 - w1 - w2).max(0.0);
-            [w0, w1, w2, w3]
+            let w2 = (bar_w - w0 - w1).max(0.0);
+            [w0, w1, w2]
         } else {
             let w0 = (bar_w * (label_ws[0] / total_label_w)).round();
             let w1 = (bar_w * (label_ws[1] / total_label_w)).round();
-            let w2 = (bar_w * (label_ws[2] / total_label_w)).round();
-            let w3 = (bar_w - w0 - w1 - w2).max(0.0);
-            [w0, w1, w2, w3]
+            let w2 = (bar_w - w0 - w1).max(0.0);
+            [w0, w1, w2]
         };
 
         let files_tab_rect_px = [bar_x, bar_y, tab_ws[0], header_h_px];
         let search_tab_rect_px = [bar_x + tab_ws[0], bar_y, tab_ws[1], header_h_px];
-        let refs_tab_rect_px = [bar_x + tab_ws[0] + tab_ws[1], bar_y, tab_ws[2], header_h_px];
         let projects_tab_rect_px = [
-            bar_x + tab_ws[0] + tab_ws[1] + tab_ws[2],
+            bar_x + tab_ws[0] + tab_ws[1],
             bar_y,
-            tab_ws[3],
+            tab_ws[2],
             header_h_px,
         ];
 
@@ -104,7 +98,6 @@ impl SidebarModeSwitcherLayout {
         let active_tab_rect = match mode {
             SidebarMode::Files => files_tab_rect_px,
             SidebarMode::Search => search_tab_rect_px,
-            SidebarMode::Refs => refs_tab_rect_px,
             SidebarMode::Projects => projects_tab_rect_px,
         };
         let active_underline_rect_px = [
@@ -121,8 +114,7 @@ impl SidebarModeSwitcherLayout {
         };
         let files_text_origin_px = center_origin(files_tab_rect_px, label_ws[0]);
         let search_text_origin_px = center_origin(search_tab_rect_px, label_ws[1]);
-        let refs_text_origin_px = center_origin(refs_tab_rect_px, label_ws[2]);
-        let projects_text_origin_px = center_origin(projects_tab_rect_px, label_ws[3]);
+        let projects_text_origin_px = center_origin(projects_tab_rect_px, label_ws[2]);
 
         let left = bar_x.round() as i32;
         let top = bar_y.round() as i32;
@@ -134,12 +126,10 @@ impl SidebarModeSwitcherLayout {
             bottom_border_rect_px,
             files_tab_rect_px,
             search_tab_rect_px,
-            refs_tab_rect_px,
             projects_tab_rect_px,
             active_underline_rect_px,
             files_text_origin_px,
             search_text_origin_px,
-            refs_text_origin_px,
             projects_text_origin_px,
             bounds_px: [left, top, right, bottom],
         })
@@ -154,8 +144,6 @@ impl SidebarModeSwitcherLayout {
             Some(SidebarMode::Files)
         } else if rect_contains(self.search_tab_rect_px, x_px, y_px) {
             Some(SidebarMode::Search)
-        } else if rect_contains(self.refs_tab_rect_px, x_px, y_px) {
-            Some(SidebarMode::Refs)
         } else if rect_contains(self.projects_tab_rect_px, x_px, y_px) {
             Some(SidebarMode::Projects)
         } else {
@@ -847,117 +835,6 @@ impl ProjectSearchLayout {
             results_focused: focus == FocusTarget::ProjectSearchResults,
             case_sensitive_active: state.case_sensitive(),
             regex_active: state.use_regex(),
-        })
-    }
-
-    /// Compact Refs layout: no input/toggles, just status line + grouped reference rows.
-    pub fn compute_refs_below_y(
-        state: &ProjectSearchPanelState,
-        metrics: &LayoutMetrics,
-        content_top_y_px: f32,
-    ) -> Option<Self> {
-        if !metrics.sidebar_visible
-            || metrics.sidebar_w_px <= 0.0
-            || metrics.sidebar_rect_px[3] <= 0.0
-            || !content_top_y_px.is_finite()
-        {
-            return None;
-        }
-        let scale = sanitize_scale(metrics.scale_factor);
-        let top_y = content_top_y_px
-            .max(metrics.editor_top_y_px)
-            .min(metrics.editor_bottom_y_px);
-        let bottom_y = metrics.editor_bottom_y_px.max(top_y);
-        let sidebar_w = metrics.sidebar_w_px;
-        let panel_rect_px = [0.0, top_y, sidebar_w, (bottom_y - top_y).max(0.0)];
-        let pad_x = (SEARCH_PAD_X_LOGICAL * scale).round().min(sidebar_w * 0.25);
-        let pad_y = (SEARCH_PAD_Y_LOGICAL * scale).round();
-        let gap = (SEARCH_ROW_GAP_LOGICAL * scale).round();
-        let results_top_gap = (SEARCH_RESULTS_TOP_GAP_LOGICAL * scale).round();
-        let inner_w = (sidebar_w - 2.0 * pad_x).max(0.0);
-        let zero = [0.0, 0.0, 0.0, 0.0];
-        let zero_bounds = [0, 0, 0, 0];
-        let status_y = (top_y + pad_y).min(bottom_y);
-        let status_h = (SEARCH_STATUS_HEIGHT_LOGICAL * scale)
-            .round()
-            .min((bottom_y - status_y).max(0.0));
-        let status_rect_px = [pad_x, status_y, inner_w, status_h];
-        let status_text_origin_px = [pad_x, status_y];
-        let status_bounds_px = make_bounds(pad_x, status_y, pad_x + inner_w, status_y + status_h);
-        let results_top_y = (status_y + status_h + gap + results_top_gap).min(bottom_y);
-        let results_h = (bottom_y - results_top_y).max(0.0);
-        let results_rect_px = [0.0, results_top_y, sidebar_w, results_h];
-        let results_bounds_px = make_bounds(0.0, results_top_y, sidebar_w, bottom_y);
-        let row_height_px = SIDEBAR_ROW_HEIGHT_LOGICAL * scale;
-        let max_visible_rows = ((results_h / scale) / SIDEBAR_ROW_HEIGHT_LOGICAL)
-            .floor()
-            .max(0.0) as usize;
-        let text_v_pad_px = ((row_height_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
-        let all_rows = state.rows();
-        let (scroll_offset, end_idx) = if max_visible_rows == 0 || all_rows.is_empty() {
-            (0, 0)
-        } else {
-            let max_scroll = all_rows.len().saturating_sub(max_visible_rows);
-            let start = state.scroll_offset().min(max_scroll);
-            let end = (start + max_visible_rows).min(all_rows.len());
-            (start, end)
-        };
-        let mut rows = Vec::with_capacity(end_idx.saturating_sub(scroll_offset));
-        for (vis_idx, row) in all_rows[scroll_offset..end_idx].iter().enumerate() {
-            let index = scroll_offset + vis_idx;
-            let row_y = results_top_y + vis_idx as f32 * row_height_px;
-            let is_header = matches!(row, SearchResultRow::FileHeader { .. });
-            let indent = if is_header {
-                pad_x
-            } else {
-                pad_x + (10.0 * scale).round()
-            };
-            let rect_px = [0.0, row_y, sidebar_w, row_height_px];
-            let text_x = indent.min(sidebar_w);
-            let text_y = row_y + text_v_pad_px;
-            let row_bounds = make_bounds(
-                text_x,
-                row_y,
-                (sidebar_w - pad_x).max(text_x),
-                (row_y + row_height_px).min(bottom_y),
-            );
-            rows.push(ProjectSearchRowView {
-                index,
-                rect_px,
-                text_origin_px: [text_x, text_y],
-                bounds_px: row_bounds,
-                is_selected: index == state.selected_row(),
-                is_header,
-            });
-        }
-        Some(Self {
-            panel_rect_px,
-            border_rect_px: metrics.sidebar_border_rect_px,
-            input_border_rect_px: zero,
-            input_rect_px: zero,
-            input_text_origin_px: [0.0, 0.0],
-            input_bounds_px: zero_bounds,
-            case_toggle_border_rect_px: zero,
-            case_toggle_rect_px: zero,
-            case_toggle_text_origin_px: [0.0, 0.0],
-            case_toggle_bounds_px: zero_bounds,
-            regex_toggle_border_rect_px: zero,
-            regex_toggle_rect_px: zero,
-            regex_toggle_text_origin_px: [0.0, 0.0],
-            regex_toggle_bounds_px: zero_bounds,
-            status_rect_px,
-            status_text_origin_px,
-            status_bounds_px,
-            results_rect_px,
-            results_bounds_px,
-            row_height_px,
-            max_visible_rows,
-            scroll_offset,
-            rows,
-            input_focused: false,
-            results_focused: true,
-            case_sensitive_active: false,
-            regex_active: false,
         })
     }
 

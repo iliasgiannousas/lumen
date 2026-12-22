@@ -401,14 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn switcher_has_four_non_overlapping_tabs_at_default_width() {
+    fn switcher_has_three_non_overlapping_tabs_at_default_width() {
         use crate::project_search_ui::{SidebarMode, SidebarModeSwitcherLayout};
         let mut view = crate::editor_view::EditorView::new(1280, 720, 1.0);
         view.set_sidebar(true, 240.0);
         let metrics = view.metrics(100);
         let sw = SidebarModeSwitcherLayout::compute(&metrics, SidebarMode::Projects).unwrap();
 
-        // All 4 tabs fit inside 240px and hit-test cleanly.
+        // All 3 tabs fit inside 240px and hit-test cleanly.
         assert_eq!(
             sw.hit_test(sw.files_tab_rect_px[0] + 2.0, sw.files_tab_rect_px[1] + 4.0),
             Some(SidebarMode::Files)
@@ -419,10 +419,6 @@ mod tests {
                 sw.search_tab_rect_px[1] + 4.0
             ),
             Some(SidebarMode::Search)
-        );
-        assert_eq!(
-            sw.hit_test(sw.refs_tab_rect_px[0] + 2.0, sw.refs_tab_rect_px[1] + 4.0),
-            Some(SidebarMode::Refs)
         );
         assert_eq!(
             sw.hit_test(

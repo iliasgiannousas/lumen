@@ -99,7 +99,7 @@ You can also drag and drop files or folders onto the Lumen window to open them.
 | `Esc` | Editor | Collapse multiple cursors back to the primary cursor |
 | `Ctrl+Space` | Editor | Trigger LSP completion popup (also in Command Palette for IME-reserved desktops) |
 | `Ctrl+K` | Editor | Show LSP hover info at the caret immediately |
-| `F12` / `Shift+F12` | Editor | Go to Definition / Find References (when LSP is ready) |
+| `F12` | Editor | Go to Definition (when LSP is ready) |
 | `F2` | Editor | Rename Symbol (inline input; validated workspace edit) |
 | `Ctrl+G` | Global | Go to Line (`42` or `42:8`; live preview, `Esc` restores) |
 | `Ctrl+Shift+O` | Global | Go to Symbol in File (document outline) |
@@ -117,7 +117,7 @@ You can also drag and drop files or folders onto the Lumen window to open them.
 - **File & Workspace:** `File: Save`, `File: Save As...`, `File: Open Folder...`, `File: New Folder...`, `File: New Tab`, `File: Close Tab`, `File: Quick Open`, `File: Copy Full Path` (`Ctrl+L`), `Workspace: Add Folder to Workspace...`, `Workspace: Trust Current Workspace`, `Workspace: Untrust Current Workspace`
 - **Edit & Search:** `Edit: Undo`, `Edit: Redo`, `Edit: Select All`, `Edit: Find in File`, `Edit: Add Cursor to Next Match` (`Ctrl+D`), `Edit: Select All Occurrences`, `Edit: Add Cursor Above` (`Ctrl+Alt+Up`), `Edit: Add Cursor Below` (`Ctrl+Alt+Down`), `Search: Find in Project` (`Ctrl+Shift+F`)
 - **View & Layout:** `View: Toggle File Tree` (`Ctrl+B`), `View: Focus File Tree` (`Ctrl+Shift+E`), `View: Refresh File Tree`, `View: Toggle Line Numbers`, `View: Toggle Status Bar`, `View: Toggle Full Screen` (`F11`), `View: Zoom In`, `View: Zoom Out`, `View: Reset Font Size`, `View: Split Right (Vertical)`, `View: Split Down (Horizontal)`, `View: Focus Other Pane`, `View: Close Split Pane`, `View: Switch Split Orientation`
-- **LSP:** `LSP: Toggle Server for Current Language` (`Ctrl+Shift+L`), `LSP: Restart Current Server`, `LSP: Stop All Servers`, `LSP: Go to Definition` (`F12`), `LSP: Trigger Completion` (`Ctrl+Space`), `LSP: Show Hover Info` (`Ctrl+K`), `LSP: Find References` (`Shift+F12`), `LSP: Rename Symbol` (`F2`), `LSP: Go to Symbol in File...` (`Ctrl+Shift+O`), `LSP: Code Actions / Quick Fix` (`Ctrl+.`), `LSP: Format Document` (`Shift+Alt+F`)
+- **LSP:** `LSP: Toggle Server for Current Language` (`Ctrl+Shift+L`), `LSP: Restart Current Server`, `LSP: Stop All Servers`, `LSP: Go to Definition` (`F12`), `LSP: Trigger Completion` (`Ctrl+Space`), `LSP: Show Hover Info` (`Ctrl+K`), `LSP: Rename Symbol` (`F2`), `LSP: Go to Symbol in File...` (`Ctrl+Shift+O`), `LSP: Code Actions / Quick Fix` (`Ctrl+.`), `LSP: Format Document` (`Shift+Alt+F`)
 - **Navigate & Session:** `Navigate: Go Back` (`Alt+Left`), `Navigate: Go Forward` (`Alt+Right`), `Navigate: Go to Line...` (`Ctrl+G`), `Session: Clear Saved Session`
 - **Terminal:** `Terminal: Toggle Panel` (``Ctrl+` ``), `Terminal: Restart Shell`, `Terminal: Clear Scrollback`, `Terminal: Split Right` (`Ctrl+Shift+R`), `Terminal: Split Down` (`Ctrl+Shift+D`), `Terminal: Close Pane` (`Ctrl+Shift+W`), `Terminal: Focus Next Pane` (`Ctrl+Shift+]`), `Terminal: Focus Previous Pane` (`Ctrl+Shift+[`), `Terminal: Configure Shell Path...`, `Terminal: Reset Shell to System Default`
 - **Git:** `Git: Refresh Diff Markers`, `Git: Toggle Gutter Diff Markers`, `Git: Next Change`, `Git: Previous Change`
@@ -159,10 +159,9 @@ Grammars and highlight queries are initialized lazily on first open of a matchin
 - `Alt+Left` / `Alt+Right` and mouse Back/Forward traverse file navigation history (definitions, project search hits, quick open, Git jumps, and long-distance same-pane clicks). Deleted/unreadable targets are skipped with a brief status bar hint; terminal focus keeps `Alt+Left`/`Alt+Right` routed to the shell.
 - Hover dwell and completion debounce run on a blocking event-driven worker thread (`mpsc::recv_timeout`) and return to blocking `recv()` with zero idle wakeups; `ControlFlow::Wait` is never replaced with polling timers.
 
-## Go-to-Line, References, Rename & Symbols
+## Go-to-Line, Rename & Symbols
 
 - `Ctrl+P` accepts leading prefixes: `>` for Commands, `:` for Go to Line (`42` / `42:8`), and `@` for Symbols. Deleting the prefix returns to file Quick Open.
-- `Shift+F12` finds references using the `Refs` sidebar tab (grouped by file with snippets and highlight ranges). Open unsaved buffers are previewed from their live rope text; unopened files are read with a bounded `BufReader`. Click or press `Enter` to jump; `Alt+Left` returns.
 - `F2` performs a safe workspace rename: all target files are validated before any mutation, open buffers apply edits as one atomic undo transaction (tree-sitter and `is_dirty` stay in sync), and unopened files are written atomically preserving dominant line endings (`\r\n` vs `\n`). Unsupported file resource operations abort safely without partial edits.
 - `Ctrl+Shift+O` / `@` fetches document symbols from the active language server; with LSP off the palette shows an inline hint to enable it with `Ctrl+Shift+L`.
 
