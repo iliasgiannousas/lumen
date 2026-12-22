@@ -8,6 +8,7 @@ pub mod hover_tooltip;
 pub mod palette;
 pub mod path_input;
 pub mod project_search_ui;
+pub mod projects_panel;
 pub mod quick_open;
 pub mod rename_popup;
 pub mod search_overlay;
@@ -41,6 +42,9 @@ pub use path_input::{PathInputLayout, PathInputMode, PathInputState};
 pub use project_search_ui::{
     ProjectSearchAction, ProjectSearchHitTarget, ProjectSearchLayout, ProjectSearchPanelState,
     ProjectSearchRowView, SearchResultRow, SidebarMode, SidebarModeSwitcherLayout,
+};
+pub use projects_panel::{
+    ProjectRowView, ProjectsHitTarget, ProjectsPanelLayout, ProjectsPanelState,
 };
 pub use rename_popup::{RenamePopupLayout, RenamePopupState};
 pub use sidebar::{

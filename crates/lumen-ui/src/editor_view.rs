@@ -32,6 +32,7 @@ pub enum FocusTarget {
     #[default]
     Editor,
     SidebarFiles,
+    SidebarProjects,
     ProjectSearchInput,
     ProjectSearchResults,
     Search,

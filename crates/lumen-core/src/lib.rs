@@ -10,6 +10,7 @@ pub mod lsp_ui_helpers;
 pub mod nav_history;
 pub mod pane;
 pub mod project_search;
+pub mod projects;
 pub mod search;
 pub mod selection;
 pub mod session;
@@ -71,6 +72,9 @@ pub use pane::{
 pub use project_search::{
     DEFAULT_MAX_PER_FILE, DEFAULT_MAX_TOTAL_MATCHES, FileSearchGroup, MAX_PREVIEW_CHARS, SearchHit,
     SearchOptions, SearchReport, run_project_search, run_project_search_with_progress,
+};
+pub use projects::{
+    PROJECTS_FILENAME, ProjectStore, SavedProject, projects_path, resolve_projects_path_with_env,
 };
 pub use search::{MatchSpan, SearchState};
 pub use selection::Selection;

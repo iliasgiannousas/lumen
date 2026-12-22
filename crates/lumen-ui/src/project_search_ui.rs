@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use lumen_core::FileSearchGroup;
 
 use crate::editor_view::{
-    FocusTarget, LINE_HEIGHT_LOGICAL, LayoutMetrics, sanitize_single_line_message,
+    FocusTarget, LINE_HEIGHT_LOGICAL, LayoutMetrics, MONO_CELL_WIDTH_LOGICAL,
+    sanitize_single_line_message,
 };
 use crate::sidebar::{SIDEBAR_HEADER_HEIGHT_LOGICAL, SIDEBAR_ROW_HEIGHT_LOGICAL};
 
-const SWITCHER_PAD_X_LOGICAL: f32 = 10.0;
 const SEARCH_PAD_X_LOGICAL: f32 = 8.0;
 const SEARCH_PAD_Y_LOGICAL: f32 = 8.0;
 const SEARCH_INPUT_HEIGHT_LOGICAL: f32 = 26.0;
@@ -24,6 +24,7 @@ pub enum SidebarMode {
     Files,
     Search,
     Refs,
+    Projects,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,10 +34,12 @@ pub struct SidebarModeSwitcherLayout {
     pub files_tab_rect_px: [f32; 4],
     pub search_tab_rect_px: [f32; 4],
     pub refs_tab_rect_px: [f32; 4],
+    pub projects_tab_rect_px: [f32; 4],
     pub active_underline_rect_px: [f32; 4],
     pub files_text_origin_px: [f32; 2],
     pub search_text_origin_px: [f32; 2],
     pub refs_text_origin_px: [f32; 2],
+    pub projects_text_origin_px: [f32; 2],
     pub bounds_px: [i32; 4],
 }
 
@@ -67,13 +70,33 @@ impl SidebarModeSwitcherLayout {
             border_h,
         ];
 
-        let third_w = (bar_w / 3.0).round();
-        let files_tab_rect_px = [bar_x, bar_y, third_w, header_h_px];
-        let search_tab_rect_px = [bar_x + third_w, bar_y, third_w, header_h_px];
-        let refs_tab_rect_px = [
-            bar_x + third_w * 2.0,
+        // Distribute width proportionally to tab label lengths ("Files", "Search", "Refs", "Projects")
+        // with shared padding so all 4 labels fit cleanly at the default 240px sidebar width.
+        let cell_w = MONO_CELL_WIDTH_LOGICAL * scale;
+        let label_ws = [5.0 * cell_w, 6.0 * cell_w, 4.0 * cell_w, 8.0 * cell_w];
+        let total_label_w: f32 = label_ws.iter().sum();
+        let tab_ws: [f32; 4] = if bar_w >= total_label_w {
+            let extra_per_tab = (bar_w - total_label_w) / 4.0;
+            let w0 = (label_ws[0] + extra_per_tab).round();
+            let w1 = (label_ws[1] + extra_per_tab).round();
+            let w2 = (label_ws[2] + extra_per_tab).round();
+            let w3 = (bar_w - w0 - w1 - w2).max(0.0);
+            [w0, w1, w2, w3]
+        } else {
+            let w0 = (bar_w * (label_ws[0] / total_label_w)).round();
+            let w1 = (bar_w * (label_ws[1] / total_label_w)).round();
+            let w2 = (bar_w * (label_ws[2] / total_label_w)).round();
+            let w3 = (bar_w - w0 - w1 - w2).max(0.0);
+            [w0, w1, w2, w3]
+        };
+
+        let files_tab_rect_px = [bar_x, bar_y, tab_ws[0], header_h_px];
+        let search_tab_rect_px = [bar_x + tab_ws[0], bar_y, tab_ws[1], header_h_px];
+        let refs_tab_rect_px = [bar_x + tab_ws[0] + tab_ws[1], bar_y, tab_ws[2], header_h_px];
+        let projects_tab_rect_px = [
+            bar_x + tab_ws[0] + tab_ws[1] + tab_ws[2],
             bar_y,
-            (bar_w - third_w * 2.0).max(0.0),
+            tab_ws[3],
             header_h_px,
         ];
 
@@ -82,6 +105,7 @@ impl SidebarModeSwitcherLayout {
             SidebarMode::Files => files_tab_rect_px,
             SidebarMode::Search => search_tab_rect_px,
             SidebarMode::Refs => refs_tab_rect_px,
+            SidebarMode::Projects => projects_tab_rect_px,
         };
         let active_underline_rect_px = [
             active_tab_rect[0],
@@ -90,20 +114,15 @@ impl SidebarModeSwitcherLayout {
             underline_h,
         ];
 
-        let pad_x = (SWITCHER_PAD_X_LOGICAL * scale).round();
         let text_y = bar_y + ((header_h_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
-        let files_text_origin_px = [
-            (files_tab_rect_px[0] + pad_x).min(files_tab_rect_px[0] + files_tab_rect_px[2]),
-            text_y,
-        ];
-        let search_text_origin_px = [
-            (search_tab_rect_px[0] + pad_x).min(search_tab_rect_px[0] + search_tab_rect_px[2]),
-            text_y,
-        ];
-        let refs_text_origin_px = [
-            (refs_tab_rect_px[0] + pad_x).min(refs_tab_rect_px[0] + refs_tab_rect_px[2]),
-            text_y,
-        ];
+        let center_origin = |rect: [f32; 4], label_w: f32| -> [f32; 2] {
+            let pad = ((rect[2] - label_w) * 0.5).max(2.0 * scale).round();
+            [(rect[0] + pad).min(rect[0] + rect[2]), text_y]
+        };
+        let files_text_origin_px = center_origin(files_tab_rect_px, label_ws[0]);
+        let search_text_origin_px = center_origin(search_tab_rect_px, label_ws[1]);
+        let refs_text_origin_px = center_origin(refs_tab_rect_px, label_ws[2]);
+        let projects_text_origin_px = center_origin(projects_tab_rect_px, label_ws[3]);
 
         let left = bar_x.round() as i32;
         let top = bar_y.round() as i32;
@@ -116,10 +135,12 @@ impl SidebarModeSwitcherLayout {
             files_tab_rect_px,
             search_tab_rect_px,
             refs_tab_rect_px,
+            projects_tab_rect_px,
             active_underline_rect_px,
             files_text_origin_px,
             search_text_origin_px,
             refs_text_origin_px,
+            projects_text_origin_px,
             bounds_px: [left, top, right, bottom],
         })
     }
@@ -135,6 +156,8 @@ impl SidebarModeSwitcherLayout {
             Some(SidebarMode::Search)
         } else if rect_contains(self.refs_tab_rect_px, x_px, y_px) {
             Some(SidebarMode::Refs)
+        } else if rect_contains(self.projects_tab_rect_px, x_px, y_px) {
+            Some(SidebarMode::Projects)
         } else {
             None
         }

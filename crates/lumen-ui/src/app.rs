@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use lumen_core::{
     BufferId, BufferManager, CommandId, DEFAULT_MAX_PER_FILE, DiagnosticStore, DiffMarkers,
     Document, FileSearchGroup, FileTree, GitHeadStatus, LumenConfig, MatchSpan, NavLocation,
-    NavigationHistory, OutlineSymbol, PaneState, PaneViewState, SavedLayout, SavedPane,
-    SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SearchHit,
-    SearchOptions, Selection, SessionState, SplitAxis, SyntaxHighlighter, TrustStore,
+    NavigationHistory, OutlineSymbol, PaneState, PaneViewState, ProjectStore, SavedLayout,
+    SavedPane, SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState,
+    SearchHit, SearchOptions, Selection, SessionState, SplitAxis, SyntaxHighlighter, TrustStore,
     Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode,
     apply_utf16_edits_to_str, char_col_to_utf16, compute_line_diff_guarded, delete_session,
     detect_git_branch, load_session, make_line_preview, normalize_path, parse_hover_markdown,
@@ -38,6 +38,7 @@ use lumen_ui::project_search_ui::{
     ProjectSearchAction, ProjectSearchHitTarget, ProjectSearchLayout, ProjectSearchPanelState,
     SidebarMode, SidebarModeSwitcherLayout,
 };
+use lumen_ui::projects_panel::{ProjectsHitTarget, ProjectsPanelLayout, ProjectsPanelState};
 use lumen_ui::rename_popup::{RenamePopupLayout, RenamePopupState};
 use lumen_ui::search_overlay::{SearchOverlayAction, SearchOverlayState};
 use lumen_ui::sidebar::{SIDEBAR_ROW_HEIGHT_LOGICAL, SidebarLayout};
@@ -1036,6 +1037,8 @@ pub struct App {
     sidebar_mode: SidebarMode,
     project_search: ProjectSearchPanelState,
     refs: ProjectSearchPanelState,
+    project_store: ProjectStore,
+    projects_panel: ProjectsPanelState,
     search_tx: Option<mpsc::Sender<SearchRequest>>,
     search_generation: Arc<AtomicU64>,
     palette: PaletteState,
@@ -1279,6 +1282,8 @@ impl App {
         let project_search =
             ProjectSearchPanelState::new(config.search.case_sensitive, config.search.use_regex);
         let refs = ProjectSearchPanelState::new(false, false);
+        let (project_store, _projects_warning) = ProjectStore::load();
+        let projects_panel = ProjectsPanelState::new();
         let search_generation = Arc::new(AtomicU64::new(0));
         let event_sink = SearchEventSink::Proxy(lsp_proxy.clone());
         let search_tx = Some(spawn_project_search_worker(
@@ -1320,6 +1325,8 @@ impl App {
             sidebar_mode: SidebarMode::Files,
             project_search,
             refs,
+            project_store,
+            projects_panel,
             search_tx,
             search_generation,
             palette: PaletteState::new(),
@@ -2326,9 +2333,9 @@ impl App {
             FocusTarget::Terminal | FocusTarget::WorkspaceTerminal => {
                 lumen_core::KeyContext::Terminal
             }
-            FocusTarget::SidebarFiles | FocusTarget::ProjectSearchResults => {
-                lumen_core::KeyContext::Sidebar
-            }
+            FocusTarget::SidebarFiles
+            | FocusTarget::SidebarProjects
+            | FocusTarget::ProjectSearchResults => lumen_core::KeyContext::Sidebar,
             FocusTarget::ProjectSearchInput | FocusTarget::Search => lumen_core::KeyContext::Search,
             FocusTarget::Palette => lumen_core::KeyContext::Palette,
             FocusTarget::Editor | FocusTarget::PaneChooser => lumen_core::KeyContext::Editor,
@@ -2419,6 +2426,12 @@ impl App {
         ProjectSearchLayout::max_visible_rows_below_y(&metrics, content_top_y)
     }
 
+    fn projects_visible_rows(&self) -> usize {
+        let metrics = self.current_layout_metrics();
+        let content_top_y = self.sidebar_content_top_y_px(&metrics);
+        ProjectsPanelLayout::max_visible_rows_below_y(&metrics, content_top_y)
+    }
+
     fn clamp_file_tree_scroll(&mut self) {
         let vis = self.sidebar_visible_rows();
         self.file_tree.clamp_scroll(vis);
@@ -2429,11 +2442,62 @@ impl App {
         self.project_search.clamp_scroll(vis);
     }
 
+    fn clamp_projects_scroll(&mut self) {
+        let vis = self.projects_visible_rows();
+        self.projects_panel
+            .clamp_to_len(self.project_store.len(), vis);
+    }
+
     fn clamp_sidebar_scroll(&mut self) {
         match self.sidebar_mode {
             SidebarMode::Files => self.clamp_file_tree_scroll(),
             SidebarMode::Search => self.clamp_project_search_scroll(),
             SidebarMode::Refs => self.clamp_refs_scroll(),
+            SidebarMode::Projects => self.clamp_projects_scroll(),
+        }
+    }
+
+    fn prompt_save_current_project(&mut self) {
+        let workspace_root = self.file_tree.root().to_path_buf();
+        let default_name = self
+            .project_store
+            .find_by_path(&workspace_root)
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                workspace_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        self.palette.close();
+        self.search_overlay.close();
+        self.dismiss_lsp_popups();
+        self.path_input = Some(PathInputState::new(
+            PathInputMode::SaveProject {
+                workspace_root: workspace_root.clone(),
+            },
+            default_name,
+            workspace_root,
+        ));
+        self.request_redraw();
+    }
+
+    fn delete_saved_project(&mut self, index: usize) {
+        if let Some(removed) = self.project_store.remove_at(index) {
+            if let Err(err) = self.project_store.save() {
+                self.set_error_flash(
+                    format!("Failed to save projects: {err}"),
+                    Duration::from_secs(5),
+                );
+            } else {
+                self.set_status_flash(
+                    format!("Removed project '{}'", removed.name),
+                    Duration::from_secs(3),
+                );
+            }
+            self.clamp_projects_scroll();
+            self.request_redraw();
         }
     }
 
@@ -2481,6 +2545,7 @@ impl App {
             && matches!(
                 self.focus_target,
                 FocusTarget::SidebarFiles
+                    | FocusTarget::SidebarProjects
                     | FocusTarget::ProjectSearchInput
                     | FocusTarget::ProjectSearchResults
             )
@@ -2947,6 +3012,17 @@ impl App {
             }
             PathInputMode::NewFolder => String::new(),
             PathInputMode::TerminalShell => self.config.terminal.shell.clone(),
+            PathInputMode::SaveProject { workspace_root } => self
+                .project_store
+                .find_by_path(workspace_root)
+                .map(|p| p.name.clone())
+                .or_else(|| {
+                    workspace_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default(),
         };
         self.path_input = Some(PathInputState::new(mode, initial, base_dir));
         self.request_redraw();
@@ -3229,6 +3305,31 @@ impl App {
                         format!("Terminal shell set to '{shell}' (restart terminal to apply)")
                     };
                     self.set_status_flash(msg, Duration::from_secs(4));
+                }
+            }
+            PathInputMode::SaveProject { workspace_root } => {
+                let name = resolved.to_string_lossy().trim().to_string();
+                match self.project_store.upsert(&name, &workspace_root) {
+                    Ok(idx) => {
+                        if let Err(err) = self.project_store.save() {
+                            self.set_error_flash(
+                                format!("Failed to save projects: {err}"),
+                                Duration::from_secs(5),
+                            );
+                        } else {
+                            self.projects_panel.select(idx, self.project_store.len());
+                            let vis = self.projects_visible_rows();
+                            self.projects_panel
+                                .ensure_selected_visible(self.project_store.len(), vis);
+                            self.set_status_flash(
+                                format!("Saved project '{name}'"),
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.set_error_flash(err, Duration::from_secs(4));
+                    }
                 }
             }
         }
@@ -6763,6 +6864,7 @@ impl App {
                     && matches!(
                         self.focus_target,
                         FocusTarget::SidebarFiles
+                            | FocusTarget::SidebarProjects
                             | FocusTarget::ProjectSearchInput
                             | FocusTarget::ProjectSearchResults
                     )
@@ -8255,6 +8357,60 @@ impl App {
             }
         }
 
+        // 5b. Sidebar Projects focus isolation.
+        if self.focus_target == FocusTarget::SidebarProjects {
+            if self.modifiers.control_key()
+                || self.modifiers.alt_key()
+                || self.modifiers.super_key()
+            {
+                return false;
+            }
+            let len = self.project_store.len();
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    if self.projects_panel.move_up(len) {
+                        let vis = self.projects_visible_rows();
+                        self.projects_panel.ensure_selected_visible(len, vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if self.projects_panel.move_down(len) {
+                        let vis = self.projects_visible_rows();
+                        self.projects_panel.ensure_selected_visible(len, vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if len == 0 {
+                        self.prompt_save_current_project();
+                        return true;
+                    }
+                    let idx = self.projects_panel.selected_index().min(len - 1);
+                    if let Some(proj) = self.project_store.projects().get(idx).cloned() {
+                        self.request_switch_workspace(proj.path);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                    if len > 0 {
+                        let idx = self.projects_panel.selected_index().min(len - 1);
+                        self.delete_saved_project(idx);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.focus_target = FocusTarget::Editor;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         // 6. Project Search Input focus isolation.
         if self.focus_target == FocusTarget::ProjectSearchInput {
             if !self.modifiers.control_key()
@@ -9196,6 +9352,7 @@ impl App {
                         SidebarMode::Files => FocusTarget::SidebarFiles,
                         SidebarMode::Search => FocusTarget::ProjectSearchInput,
                         SidebarMode::Refs => FocusTarget::ProjectSearchResults,
+                        SidebarMode::Projects => FocusTarget::SidebarProjects,
                     };
                     self.clamp_sidebar_scroll();
                     return true;
@@ -9290,6 +9447,36 @@ impl App {
                         {
                             self.clamp_refs_scroll();
                             self.jump_to_project_hit(&path, line, col_start, col_end);
+                        }
+                        return true;
+                    }
+                    SidebarMode::Projects => {
+                        self.focus_target = FocusTarget::SidebarProjects;
+                        if let Some(pl) = ProjectsPanelLayout::compute_below_y(
+                            self.project_store.projects(),
+                            &self.projects_panel,
+                            &metrics,
+                            self.file_tree.root(),
+                            content_top_y,
+                            true,
+                        ) && let Some(hit) = pl.hit_test(x as f32, y as f32)
+                        {
+                            match hit {
+                                ProjectsHitTarget::SaveButton => {
+                                    self.prompt_save_current_project();
+                                }
+                                ProjectsHitTarget::DeleteRow(idx) => {
+                                    self.delete_saved_project(idx);
+                                }
+                                ProjectsHitTarget::ProjectRow(idx) => {
+                                    self.projects_panel.select(idx, self.project_store.len());
+                                    if let Some(proj) =
+                                        self.project_store.projects().get(idx).cloned()
+                                    {
+                                        self.request_switch_workspace(proj.path);
+                                    }
+                                }
+                            }
                         }
                         return true;
                     }
@@ -9674,6 +9861,14 @@ impl App {
                         let visible_rows = self.refs_visible_rows();
                         scrolled = self.refs.scroll_by(lines, visible_rows);
                     }
+                    SidebarMode::Projects => {
+                        let visible_rows = self.projects_visible_rows();
+                        scrolled = self.projects_panel.scroll_by(
+                            lines,
+                            self.project_store.len(),
+                            visible_rows,
+                        );
+                    }
                 }
             }
             return dismissed || scrolled;
@@ -9849,12 +10044,17 @@ impl App {
             FocusTarget::ProjectSearchResults => match self.sidebar_mode {
                 SidebarMode::Search => self.project_search.selected_path().map(Path::to_path_buf),
                 SidebarMode::Refs => self.refs.selected_path().map(Path::to_path_buf),
-                SidebarMode::Files => self
+                SidebarMode::Files | SidebarMode::Projects => self
                     .file_tree
                     .rows()
                     .get(self.file_tree.selected_index())
                     .map(|row| row.path.clone()),
             },
+            FocusTarget::SidebarProjects => self
+                .project_store
+                .projects()
+                .get(self.projects_panel.selected_index())
+                .map(|p| p.path.clone()),
             FocusTarget::Editor | FocusTarget::PaneChooser => self
                 .buffers
                 .get(self.active_buffer_id())
@@ -10512,6 +10712,8 @@ impl ApplicationHandler<LumenEvent> for App {
                     &self.project_search,
                     &self.refs,
                     &refs_status,
+                    self.project_store.projects(),
+                    &self.projects_panel,
                     &self.rename_popup,
                     code_actions_supported,
                     self.split_dragging,
@@ -11509,6 +11711,8 @@ impl App {
             sidebar_mode: SidebarMode::Files,
             project_search,
             refs,
+            project_store: ProjectStore::new(),
+            projects_panel: ProjectsPanelState::new(),
             search_tx: None,
             search_generation: Arc::new(AtomicU64::new(0)),
             palette: PaletteState::new(),

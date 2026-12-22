@@ -34,6 +34,7 @@ use lumen_ui::project_search_ui::{
     ProjectSearchLayout, ProjectSearchPanelState, SearchResultRow, SidebarMode,
     SidebarModeSwitcherLayout,
 };
+use lumen_ui::projects_panel::{ProjectsPanelLayout, ProjectsPanelState};
 use lumen_ui::search_overlay::SearchOverlayState;
 use lumen_ui::sidebar::{SidebarLayout, SidebarRowRole};
 use lumen_ui::tabs::{SplitBadgeLayout, TabBarLayout, split_badge_partition};
@@ -197,8 +198,11 @@ pub struct GpuRenderer {
     pane_buffers: Vec<PaneRenderBuffers>,
     chooser_buffers: Vec<ChooserRenderBuffers>,
     status_buffer: Buffer,
-    sidebar_switcher_buffers: [Buffer; 3],
+    sidebar_switcher_buffers: [Buffer; 4],
     sidebar_row_buffers: Vec<Buffer>,
+    projects_save_btn_buffer: Buffer,
+    projects_status_buffer: Buffer,
+    projects_delete_buffer: Buffer,
     project_search_input_buffer: Buffer,
     project_search_case_buffer: Buffer,
     project_search_regex_buffer: Buffer,
@@ -344,6 +348,10 @@ impl GpuRenderer {
         let mut sw_files_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut sw_search_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut sw_refs_buffer = Buffer::new(&mut font_system, text_metrics);
+        let mut sw_projects_buffer = Buffer::new(&mut font_system, text_metrics);
+        let mut projects_save_btn_buffer = Buffer::new(&mut font_system, text_metrics);
+        let mut projects_status_buffer = Buffer::new(&mut font_system, text_metrics);
+        let mut projects_delete_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut project_search_input_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut project_search_case_buffer = Buffer::new(&mut font_system, text_metrics);
         let mut project_search_regex_buffer = Buffer::new(&mut font_system, text_metrics);
@@ -366,6 +374,10 @@ impl GpuRenderer {
         sw_files_buffer.set_wrap(Wrap::None);
         sw_search_buffer.set_wrap(Wrap::None);
         sw_refs_buffer.set_wrap(Wrap::None);
+        sw_projects_buffer.set_wrap(Wrap::None);
+        projects_save_btn_buffer.set_wrap(Wrap::None);
+        projects_status_buffer.set_wrap(Wrap::None);
+        projects_delete_buffer.set_wrap(Wrap::None);
         project_search_input_buffer.set_wrap(Wrap::None);
         project_search_case_buffer.set_wrap(Wrap::None);
         project_search_regex_buffer.set_wrap(Wrap::None);
@@ -426,8 +438,16 @@ impl GpuRenderer {
             pane_buffers,
             chooser_buffers: Vec::new(),
             status_buffer,
-            sidebar_switcher_buffers: [sw_files_buffer, sw_search_buffer, sw_refs_buffer],
+            sidebar_switcher_buffers: [
+                sw_files_buffer,
+                sw_search_buffer,
+                sw_refs_buffer,
+                sw_projects_buffer,
+            ],
             sidebar_row_buffers: Vec::new(),
+            projects_save_btn_buffer,
+            projects_status_buffer,
+            projects_delete_buffer,
             project_search_input_buffer,
             project_search_case_buffer,
             project_search_regex_buffer,
@@ -703,6 +723,8 @@ impl GpuRenderer {
         project_search: &ProjectSearchPanelState,
         refs: &ProjectSearchPanelState,
         refs_status: &str,
+        projects: &[lumen_core::SavedProject],
+        projects_panel: &ProjectsPanelState,
         rename_popup: &RenamePopupState,
         code_actions_supported: bool,
         split_dragging: bool,
@@ -911,17 +933,29 @@ impl GpuRenderer {
             SidebarMode::Refs => {
                 ProjectSearchLayout::compute_refs_below_y(refs, metrics, content_top_y_px)
             }
-            SidebarMode::Files => None,
+            SidebarMode::Files | SidebarMode::Projects => None,
+        };
+        let projects_layout = if sidebar_mode == SidebarMode::Projects {
+            ProjectsPanelLayout::compute_below_y(
+                projects,
+                projects_panel,
+                metrics,
+                file_tree.root(),
+                content_top_y_px,
+                focus_target == FocusTarget::SidebarProjects,
+            )
+        } else {
+            None
         };
         let sidebar_group_state: Option<&ProjectSearchPanelState> = match sidebar_mode {
             SidebarMode::Search => Some(project_search),
             SidebarMode::Refs => Some(refs),
-            SidebarMode::Files => None,
+            SidebarMode::Files | SidebarMode::Projects => None,
         };
         let sidebar_group_status: String = match sidebar_mode {
             SidebarMode::Search => project_search.status_label(),
             SidebarMode::Refs => refs_status.to_string(),
-            SidebarMode::Files => String::new(),
+            SidebarMode::Files | SidebarMode::Projects => String::new(),
         };
 
         let canvas_bg_color = resolved_theme.canvas_bg.to_gpu_rgba(self.surface_is_srgb);
@@ -1040,6 +1074,22 @@ impl GpuRenderer {
                     }
                 }
             }
+
+            if let Some(ref pl) = projects_layout {
+                quads.push(QuadInstance::new(
+                    pl.save_button_border_rect_px,
+                    accent_color,
+                ));
+                quads.push(QuadInstance::new(pl.save_button_rect_px, canvas_bg_color));
+                for row in &pl.rows {
+                    if row.is_selected {
+                        quads.push(QuadInstance::new(row.rect_px, border_color));
+                    }
+                    if let Some(bar_rect) = row.accent_bar_rect_px {
+                        quads.push(QuadInstance::new(bar_rect, accent_color));
+                    }
+                }
+            }
         }
 
         // Shape sidebar text buffers (and collect any match highlight quads for project search).
@@ -1059,9 +1109,15 @@ impl GpuRenderer {
             } else {
                 resolved_theme.text_muted
             };
-            let files_w = ((sw.files_tab_rect_px[2] / scale) - 10.0).max(1.0);
-            let search_w = ((sw.search_tab_rect_px[2] / scale) - 10.0).max(1.0);
-            let refs_w = ((sw.refs_tab_rect_px[2] / scale) - 10.0).max(1.0);
+            let projects_color = if sidebar_mode == SidebarMode::Projects {
+                resolved_theme.accent_soft
+            } else {
+                resolved_theme.text_muted
+            };
+            let files_w = ((sw.files_tab_rect_px[2] / scale) - 4.0).max(1.0);
+            let search_w = ((sw.search_tab_rect_px[2] / scale) - 4.0).max(1.0);
+            let refs_w = ((sw.refs_tab_rect_px[2] / scale) - 4.0).max(1.0);
+            let projects_w = ((sw.projects_tab_rect_px[2] / scale) - 4.0).max(1.0);
 
             self.sidebar_switcher_buffers[0].set_size(Some(files_w), Some(LINE_HEIGHT_LOGICAL));
             self.sidebar_switcher_buffers[0].set_text(
@@ -1095,6 +1151,17 @@ impl GpuRenderer {
                 None,
             );
             self.sidebar_switcher_buffers[2].shape_until_scroll(&mut self.font_system, false);
+
+            self.sidebar_switcher_buffers[3].set_size(Some(projects_w), Some(LINE_HEIGHT_LOGICAL));
+            self.sidebar_switcher_buffers[3].set_text(
+                "Projects",
+                &Attrs::new()
+                    .family(Family::Monospace)
+                    .color(projects_color.to_glyphon()),
+                Shaping::Advanced,
+                None,
+            );
+            self.sidebar_switcher_buffers[3].shape_until_scroll(&mut self.font_system, false);
         }
 
         if let Some(ref sb) = sidebar_layout {
@@ -1118,6 +1185,79 @@ impl GpuRenderer {
                 let buf = &mut self.sidebar_row_buffers[idx];
                 buf.set_size(Some(row_logical_w), Some(LINE_HEIGHT_LOGICAL));
                 buf.set_text(&row.display_text, &row_attrs, Shaping::Advanced, None);
+                buf.shape_until_scroll(&mut self.font_system, false);
+            }
+        } else if let Some(ref pl) = projects_layout {
+            let btn_w = ((pl.save_button_bounds_px[2] - pl.save_button_bounds_px[0]).max(1) as f32
+                / scale)
+                .max(1.0);
+            self.projects_save_btn_buffer
+                .set_size(Some(btn_w), Some(LINE_HEIGHT_LOGICAL));
+            self.projects_save_btn_buffer.set_text(
+                "+ Save Current Project",
+                &Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.accent_soft.to_glyphon()),
+                Shaping::Advanced,
+                None,
+            );
+            self.projects_save_btn_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            let status_w =
+                ((pl.status_bounds_px[2] - pl.status_bounds_px[0]).max(1) as f32 / scale).max(1.0);
+            self.projects_status_buffer
+                .set_size(Some(status_w), Some(LINE_HEIGHT_LOGICAL));
+            self.projects_status_buffer.set_text(
+                &pl.status_text,
+                &Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.text_muted.to_glyphon()),
+                Shaping::Advanced,
+                None,
+            );
+            self.projects_status_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            self.projects_delete_buffer
+                .set_size(Some(20.0), Some(LINE_HEIGHT_LOGICAL));
+            self.projects_delete_buffer.set_text(
+                "×",
+                &Attrs::new()
+                    .family(Family::Monospace)
+                    .color(resolved_theme.text_muted.to_glyphon()),
+                Shaping::Advanced,
+                None,
+            );
+            self.projects_delete_buffer
+                .shape_until_scroll(&mut self.font_system, false);
+
+            while self.sidebar_row_buffers.len() < pl.rows.len() {
+                let mut buf = Buffer::new(&mut self.font_system, chrome_metrics);
+                buf.set_wrap(Wrap::None);
+                self.sidebar_row_buffers.push(buf);
+            }
+            self.sidebar_row_buffers.truncate(pl.rows.len().max(16));
+            for (idx, row) in pl.rows.iter().enumerate() {
+                let color = if !row.exists {
+                    resolved_theme.text_muted
+                } else if row.is_active {
+                    resolved_theme.accent_soft
+                } else {
+                    resolved_theme.text_primary
+                };
+                let avail_px = (row.delete_rect_px[0] - row.text_origin_px[0]).max(1.0);
+                let row_logical_w = (avail_px / scale).max(1.0);
+                let buf = &mut self.sidebar_row_buffers[idx];
+                buf.set_size(Some(row_logical_w), Some(LINE_HEIGHT_LOGICAL));
+                buf.set_text(
+                    &row.display_text,
+                    &Attrs::new()
+                        .family(Family::Monospace)
+                        .color(color.to_glyphon()),
+                    Shaping::Advanced,
+                    None,
+                );
                 buf.shape_until_scroll(&mut self.font_system, false);
             }
         } else if let Some(ref ps) = project_search_layout {
@@ -2287,7 +2427,12 @@ impl GpuRenderer {
         let sidebar_row_count = sidebar_layout
             .as_ref()
             .map_or(0, |sb| sb.rows.len())
-            .max(project_search_layout.as_ref().map_or(0, |ps| ps.rows.len()));
+            .max(project_search_layout.as_ref().map_or(0, |ps| ps.rows.len()))
+            .max(
+                projects_layout
+                    .as_ref()
+                    .map_or(0, |pl| pl.rows.len() * 2 + 2),
+            );
         let mut text_areas = Vec::with_capacity(
             12 + pane_count * 3
                 + total_tab_items
@@ -2314,6 +2459,11 @@ impl GpuRenderer {
                 resolved_theme.text_muted
             };
             let refs_color = if sidebar_mode == SidebarMode::Refs {
+                resolved_theme.accent_soft
+            } else {
+                resolved_theme.text_muted
+            };
+            let projects_color = if sidebar_mode == SidebarMode::Projects {
                 resolved_theme.accent_soft
             } else {
                 resolved_theme.text_muted
@@ -2345,6 +2495,15 @@ impl GpuRenderer {
                 default_color: refs_color.to_glyphon(),
                 custom_glyphs: &[],
             });
+            text_areas.push(TextArea {
+                buffer: &self.sidebar_switcher_buffers[3],
+                left: sw.projects_text_origin_px[0],
+                top: sw.projects_text_origin_px[1],
+                scale,
+                bounds: sw_bounds,
+                default_color: projects_color.to_glyphon(),
+                custom_glyphs: &[],
+            });
         }
 
         if let Some(ref sb) = sidebar_layout {
@@ -2367,6 +2526,68 @@ impl GpuRenderer {
                     scale,
                     bounds: sb_bounds,
                     default_color: default_color.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+            }
+        } else if let Some(ref pl) = projects_layout {
+            text_areas.push(TextArea {
+                buffer: &self.projects_save_btn_buffer,
+                left: pl.save_button_text_origin_px[0],
+                top: pl.save_button_text_origin_px[1],
+                scale,
+                bounds: TextBounds {
+                    left: pl.save_button_bounds_px[0],
+                    top: pl.save_button_bounds_px[1],
+                    right: pl.save_button_bounds_px[2],
+                    bottom: pl.save_button_bounds_px[3],
+                },
+                default_color: resolved_theme.accent_soft.to_glyphon(),
+                custom_glyphs: &[],
+            });
+            text_areas.push(TextArea {
+                buffer: &self.projects_status_buffer,
+                left: pl.status_origin_px[0],
+                top: pl.status_origin_px[1],
+                scale,
+                bounds: TextBounds {
+                    left: pl.status_bounds_px[0],
+                    top: pl.status_bounds_px[1],
+                    right: pl.status_bounds_px[2],
+                    bottom: pl.status_bounds_px[3],
+                },
+                default_color: resolved_theme.text_muted.to_glyphon(),
+                custom_glyphs: &[],
+            });
+            let list_bounds = TextBounds {
+                left: pl.list_bounds_px[0],
+                top: pl.list_bounds_px[1],
+                right: pl.list_bounds_px[2],
+                bottom: pl.list_bounds_px[3],
+            };
+            for (idx, row) in pl.rows.iter().enumerate() {
+                let default_color = if !row.exists {
+                    resolved_theme.text_muted
+                } else if row.is_active {
+                    resolved_theme.accent_soft
+                } else {
+                    resolved_theme.text_primary
+                };
+                text_areas.push(TextArea {
+                    buffer: &self.sidebar_row_buffers[idx],
+                    left: row.text_origin_px[0],
+                    top: row.text_origin_px[1],
+                    scale,
+                    bounds: list_bounds,
+                    default_color: default_color.to_glyphon(),
+                    custom_glyphs: &[],
+                });
+                text_areas.push(TextArea {
+                    buffer: &self.projects_delete_buffer,
+                    left: row.delete_text_origin_px[0],
+                    top: row.delete_text_origin_px[1],
+                    scale,
+                    bounds: list_bounds,
+                    default_color: resolved_theme.text_muted.to_glyphon(),
                     custom_glyphs: &[],
                 });
             }

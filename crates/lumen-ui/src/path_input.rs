@@ -14,6 +14,9 @@ pub enum PathInputMode {
     AddFolder,
     NewFolder,
     TerminalShell,
+    SaveProject {
+        workspace_root: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +46,7 @@ impl PathInputState {
             PathInputMode::AddFolder => "Add Folder to Workspace",
             PathInputMode::NewFolder => "New Folder",
             PathInputMode::TerminalShell => "Terminal Shell Path (empty = default)",
+            PathInputMode::SaveProject { .. } => "Save Current Project As",
         }
     }
 
@@ -77,6 +81,14 @@ impl PathInputState {
 
     pub fn validate(&mut self) -> Option<PathBuf> {
         let raw = self.value.trim();
+        if matches!(self.mode, PathInputMode::SaveProject { .. }) {
+            if raw.is_empty() {
+                self.error = Some("Project name cannot be empty".to_string());
+                return None;
+            }
+            self.error = None;
+            return Some(PathBuf::from(raw));
+        }
         if matches!(self.mode, PathInputMode::TerminalShell) {
             if raw.is_empty() {
                 self.error = None;
@@ -157,7 +169,9 @@ impl PathInputState {
                 self.error = None;
                 Some(resolved)
             }
-            PathInputMode::TerminalShell => unreachable!("handled above"),
+            PathInputMode::TerminalShell | PathInputMode::SaveProject { .. } => {
+                unreachable!("handled above")
+            }
         }
     }
 }
