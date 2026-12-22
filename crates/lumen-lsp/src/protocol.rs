@@ -117,7 +117,7 @@ pub fn uri_to_path(uri: &lsp_types::Uri) -> Option<PathBuf> {
         } else {
             &decoded
         };
-        return Some(PathBuf::from(trimmed.replace('/', "\\")));
+        Some(PathBuf::from(trimmed.replace('/', "\\")))
     }
 
     #[cfg(not(windows))]
@@ -141,9 +141,9 @@ fn normalize_slashes_for_uri(raw: &str) -> Result<String, LspError> {
         if replaced.starts_with('/') {
             return Ok(replaced);
         }
-        return Err(LspError(format!(
+        Err(LspError(format!(
             "cannot convert relative Windows path to file URI: {raw}"
-        )));
+        )))
     }
 
     #[cfg(not(windows))]
