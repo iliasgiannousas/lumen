@@ -8227,6 +8227,34 @@ impl App {
                     }
                     return true;
                 }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    return self.search_overlay.move_cursor_left();
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    return self.search_overlay.move_cursor_right();
+                }
+                Key::Named(NamedKey::Home) => {
+                    return self.search_overlay.move_cursor_home();
+                }
+                Key::Named(NamedKey::End) => {
+                    return self.search_overlay.move_cursor_end();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    let action = self
+                        .buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.handle_delete(doc)
+                        });
+                    return match action {
+                        SearchOverlayAction::None => false,
+                        SearchOverlayAction::Redraw | SearchOverlayAction::Closed => true,
+                        SearchOverlayAction::JumpTo(m) => {
+                            self.jump_to_match(m);
+                            true
+                        }
+                    };
+                }
                 Key::Named(NamedKey::Backspace) => {
                     let action = self
                         .buffers
@@ -8475,6 +8503,25 @@ impl App {
                 Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Enter) => {
                     if !self.project_search.rows().is_empty() {
                         self.focus_target = FocusTarget::ProjectSearchResults;
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    return self.project_search.move_cursor_left();
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    return self.project_search.move_cursor_right();
+                }
+                Key::Named(NamedKey::Home) => {
+                    return self.project_search.move_cursor_home();
+                }
+                Key::Named(NamedKey::End) => {
+                    return self.project_search.move_cursor_end();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if self.project_search.handle_delete() == ProjectSearchAction::TriggerSearch {
+                        self.trigger_project_search();
                         return true;
                     }
                     return false;

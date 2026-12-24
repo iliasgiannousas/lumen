@@ -185,6 +185,7 @@ pub enum SearchResultRow {
 #[derive(Debug, Clone, Default)]
 pub struct ProjectSearchPanelState {
     query: String,
+    cursor_char: usize,
     case_sensitive: bool,
     use_regex: bool,
     searching: bool,
@@ -202,6 +203,7 @@ impl ProjectSearchPanelState {
     pub fn new(case_sensitive: bool, use_regex: bool) -> Self {
         Self {
             query: String::new(),
+            cursor_char: 0,
             case_sensitive,
             use_regex,
             searching: false,
@@ -218,6 +220,50 @@ impl ProjectSearchPanelState {
 
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    pub fn cursor_char(&self) -> usize {
+        self.cursor_char.min(self.query.chars().count())
+    }
+
+    pub fn cursor_byte_offset(&self) -> usize {
+        char_to_byte_idx(&self.query, self.cursor_char())
+    }
+
+    pub fn move_cursor_left(&mut self) -> bool {
+        let cur = self.cursor_char();
+        if cur == 0 {
+            return false;
+        }
+        self.cursor_char = cur - 1;
+        true
+    }
+
+    pub fn move_cursor_right(&mut self) -> bool {
+        let len = self.query.chars().count();
+        let cur = self.cursor_char.min(len);
+        if cur >= len {
+            return false;
+        }
+        self.cursor_char = cur + 1;
+        true
+    }
+
+    pub fn move_cursor_home(&mut self) -> bool {
+        if self.cursor_char == 0 {
+            return false;
+        }
+        self.cursor_char = 0;
+        true
+    }
+
+    pub fn move_cursor_end(&mut self) -> bool {
+        let len = self.query.chars().count();
+        if self.cursor_char == len {
+            return false;
+        }
+        self.cursor_char = len;
+        true
     }
 
     pub fn case_sensitive(&self) -> bool {
@@ -391,27 +437,49 @@ impl ProjectSearchPanelState {
     }
 
     pub fn handle_text(&mut self, text: &str) -> ProjectSearchAction {
-        let mut pushed = false;
-        for ch in text.chars() {
-            if ch >= ' ' && ch != '\x7f' && !ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}'
-            {
-                self.query.push(ch);
-                pushed = true;
-            }
+        let clean: String = text
+            .chars()
+            .filter(|&ch| {
+                ch >= ' '
+                    && ch != '\x7f'
+                    && !ch.is_control()
+                    && ch != '\u{2028}'
+                    && ch != '\u{2029}'
+            })
+            .collect();
+        if clean.is_empty() {
+            return ProjectSearchAction::None;
         }
-        if pushed {
-            ProjectSearchAction::TriggerSearch
-        } else {
-            ProjectSearchAction::None
-        }
+        let cur = self.cursor_char();
+        let insert_at = char_to_byte_idx(&self.query, cur);
+        self.query.insert_str(insert_at, &clean);
+        self.cursor_char = cur + clean.chars().count();
+        ProjectSearchAction::TriggerSearch
     }
 
     pub fn handle_backspace(&mut self) -> ProjectSearchAction {
-        if self.query.pop().is_some() {
-            ProjectSearchAction::TriggerSearch
-        } else {
-            ProjectSearchAction::None
+        let cur = self.cursor_char();
+        if cur == 0 {
+            return ProjectSearchAction::None;
         }
+        let start = char_to_byte_idx(&self.query, cur - 1);
+        let end = char_to_byte_idx(&self.query, cur);
+        self.query.replace_range(start..end, "");
+        self.cursor_char = cur - 1;
+        ProjectSearchAction::TriggerSearch
+    }
+
+    pub fn handle_delete(&mut self) -> ProjectSearchAction {
+        let len = self.query.chars().count();
+        let cur = self.cursor_char.min(len);
+        if cur >= len {
+            return ProjectSearchAction::None;
+        }
+        let start = char_to_byte_idx(&self.query, cur);
+        let end = char_to_byte_idx(&self.query, cur + 1);
+        self.query.replace_range(start..end, "");
+        self.cursor_char = cur;
+        ProjectSearchAction::TriggerSearch
     }
 
     pub fn set_query(&mut self, query: &str) -> ProjectSearchAction {
@@ -428,6 +496,7 @@ impl ProjectSearchPanelState {
         if sanitized == self.query {
             return ProjectSearchAction::None;
         }
+        self.cursor_char = sanitized.chars().count();
         self.query = sanitized;
         ProjectSearchAction::TriggerSearch
     }
@@ -437,6 +506,7 @@ impl ProjectSearchPanelState {
             return ProjectSearchAction::None;
         }
         self.query.clear();
+        self.cursor_char = 0;
         ProjectSearchAction::TriggerSearch
     }
 
@@ -894,5 +964,51 @@ fn sanitize_scale(scale_factor: f32) -> f32 {
         1.0
     } else {
         scale_factor.clamp(0.1, 16.0)
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_movement_and_mid_string_editing() {
+        let mut s = ProjectSearchPanelState::new(false, false);
+        assert_eq!(s.cursor_char(), 0);
+        assert!(!s.move_cursor_left());
+        assert!(!s.move_cursor_right());
+
+        assert_eq!(s.handle_text("fobar"), ProjectSearchAction::TriggerSearch);
+        assert_eq!(s.query(), "fobar");
+        assert_eq!(s.cursor_char(), 5);
+
+        assert!(s.move_cursor_home());
+        assert_eq!(s.cursor_char(), 0);
+        assert!(s.move_cursor_right());
+        assert_eq!(s.cursor_char(), 1);
+        assert_eq!(s.handle_text("o"), ProjectSearchAction::TriggerSearch);
+        assert_eq!(s.query(), "foobar");
+        assert_eq!(s.cursor_char(), 2);
+
+        assert_eq!(s.handle_delete(), ProjectSearchAction::TriggerSearch);
+        assert_eq!(s.query(), "fobar");
+        assert_eq!(s.cursor_char(), 2);
+
+        assert_eq!(s.handle_backspace(), ProjectSearchAction::TriggerSearch);
+        assert_eq!(s.query(), "fbar");
+        assert_eq!(s.cursor_char(), 1);
+
+        assert!(s.move_cursor_end());
+        assert_eq!(s.cursor_char(), 4);
+        assert_eq!(s.handle_delete(), ProjectSearchAction::None);
+
+        assert_eq!(s.clear_query(), ProjectSearchAction::TriggerSearch);
+        assert_eq!(s.cursor_char(), 0);
     }
 }

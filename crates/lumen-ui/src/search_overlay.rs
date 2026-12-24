@@ -33,6 +33,7 @@ pub struct SearchOverlayLayout {
 pub struct SearchOverlayState {
     open: bool,
     search: SearchState,
+    cursor_char: usize,
 }
 
 impl SearchOverlayState {
@@ -46,6 +47,7 @@ impl SearchOverlayState {
 
     pub fn open(&mut self, doc: &Document) -> Option<MatchSpan> {
         self.open = true;
+        self.cursor_char = self.search.query().chars().count();
         self.search.update_matches(doc.rope());
         self.search.select_at_or_after(doc.cursor_char())
     }
@@ -54,24 +56,73 @@ impl SearchOverlayState {
         self.open = false;
     }
 
+    pub fn cursor_char(&self) -> usize {
+        self.cursor_char.min(self.search.query().chars().count())
+    }
+
+    pub fn cursor_byte_offset(&self) -> usize {
+        char_to_byte_idx(self.search.query(), self.cursor_char())
+    }
+
+    pub fn move_cursor_left(&mut self) -> bool {
+        let cur = self.cursor_char();
+        if cur == 0 {
+            return false;
+        }
+        self.cursor_char = cur - 1;
+        true
+    }
+
+    pub fn move_cursor_right(&mut self) -> bool {
+        let len = self.search.query().chars().count();
+        let cur = self.cursor_char.min(len);
+        if cur >= len {
+            return false;
+        }
+        self.cursor_char = cur + 1;
+        true
+    }
+
+    pub fn move_cursor_home(&mut self) -> bool {
+        if self.cursor_char == 0 {
+            return false;
+        }
+        self.cursor_char = 0;
+        true
+    }
+
+    pub fn move_cursor_end(&mut self) -> bool {
+        let len = self.search.query().chars().count();
+        if self.cursor_char == len {
+            return false;
+        }
+        self.cursor_char = len;
+        true
+    }
+
     pub fn handle_escape(&mut self) -> SearchOverlayAction {
         self.close();
         SearchOverlayAction::Closed
     }
 
     pub fn handle_text(&mut self, text: &str, doc: &Document) -> SearchOverlayAction {
-        let mut next_query = self.search.query().to_string();
-        let mut pushed = false;
-        for ch in text.chars() {
-            if ch >= ' ' && ch != '\x7f' && !ch.is_control() && ch != '\u{2028}' && ch != '\u{2029}'
-            {
-                next_query.push(ch);
-                pushed = true;
-            }
-        }
-        if !pushed {
+        let clean: String = text
+            .chars()
+            .filter(|&ch| {
+                ch >= ' '
+                    && ch != '\x7f'
+                    && !ch.is_control()
+                    && ch != '\u{2028}'
+                    && ch != '\u{2029}'
+            })
+            .collect();
+        if clean.is_empty() {
             return SearchOverlayAction::None;
         }
+        let mut next_query = self.search.query().to_string();
+        let insert_at = char_to_byte_idx(&next_query, self.cursor_char());
+        next_query.insert_str(insert_at, &clean);
+        self.cursor_char = self.cursor_char() + clean.chars().count();
         self.search.set_query(&next_query, doc.rope());
         match self.search.select_at_or_after(doc.cursor_char()) {
             Some(span) => SearchOverlayAction::JumpTo(span),
@@ -80,10 +131,33 @@ impl SearchOverlayState {
     }
 
     pub fn handle_backspace(&mut self, doc: &Document) -> SearchOverlayAction {
-        let mut next_query = self.search.query().to_string();
-        if next_query.pop().is_none() {
+        let cur = self.cursor_char();
+        if cur == 0 {
             return SearchOverlayAction::None;
         }
+        let mut next_query = self.search.query().to_string();
+        let start = char_to_byte_idx(&next_query, cur - 1);
+        let end = char_to_byte_idx(&next_query, cur);
+        next_query.replace_range(start..end, "");
+        self.cursor_char = cur - 1;
+        self.search.set_query(&next_query, doc.rope());
+        match self.search.select_at_or_after(doc.cursor_char()) {
+            Some(span) => SearchOverlayAction::JumpTo(span),
+            None => SearchOverlayAction::Redraw,
+        }
+    }
+
+    pub fn handle_delete(&mut self, doc: &Document) -> SearchOverlayAction {
+        let len = self.search.query().chars().count();
+        let cur = self.cursor_char.min(len);
+        if cur >= len {
+            return SearchOverlayAction::None;
+        }
+        let mut next_query = self.search.query().to_string();
+        let start = char_to_byte_idx(&next_query, cur);
+        let end = char_to_byte_idx(&next_query, cur + 1);
+        next_query.replace_range(start..end, "");
+        self.cursor_char = cur;
         self.search.set_query(&next_query, doc.rope());
         match self.search.select_at_or_after(doc.cursor_char()) {
             Some(span) => SearchOverlayAction::JumpTo(span),
@@ -200,6 +274,12 @@ fn sanitize_scale(scale_factor: f32) -> f32 {
     }
 }
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +351,42 @@ mod tests {
         assert!(l_small.panel_rect_px[0] + l_small.panel_rect_px[2] <= 320.0);
         assert!(l_small.panel_rect_px[1] >= m_small.editor_top_y_px);
         assert!(l_small.input_bounds_px[2] <= l_small.counter_bounds_px[0]);
+    }
+
+    #[test]
+    fn cursor_movement_and_mid_string_editing() {
+        let doc = Document::from_text("foobar fobar fbar");
+        let mut overlay = SearchOverlayState::new();
+        overlay.open(&doc);
+        assert_eq!(overlay.cursor_char(), 0);
+        assert!(!overlay.move_cursor_left());
+        assert!(!overlay.move_cursor_right());
+
+        overlay.handle_text("fobar", &doc);
+        assert_eq!(overlay.query(), "fobar");
+        assert_eq!(overlay.cursor_char(), 5);
+
+        assert!(overlay.move_cursor_home());
+        assert!(overlay.move_cursor_right());
+        assert_eq!(overlay.cursor_char(), 1);
+        overlay.handle_text("o", &doc);
+        assert_eq!(overlay.query(), "foobar");
+        assert_eq!(overlay.cursor_char(), 2);
+
+        overlay.handle_delete(&doc);
+        assert_eq!(overlay.query(), "fobar");
+        assert_eq!(overlay.cursor_char(), 2);
+
+        overlay.handle_backspace(&doc);
+        assert_eq!(overlay.query(), "fbar");
+        assert_eq!(overlay.cursor_char(), 1);
+
+        assert!(overlay.move_cursor_end());
+        assert_eq!(overlay.cursor_char(), 4);
+        assert_eq!(overlay.handle_delete(&doc), SearchOverlayAction::None);
+
+        overlay.close();
+        overlay.open(&doc);
+        assert_eq!(overlay.cursor_char(), 4);
     }
 }

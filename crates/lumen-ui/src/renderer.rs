@@ -1284,6 +1284,30 @@ impl GpuRenderer {
                 self.project_search_input_buffer
                     .shape_until_scroll(&mut self.font_system, false);
 
+                if ps.input_focused {
+                    let caret_w = (2.0 * scale).round().max(1.0);
+                    let caret_h = (LINE_HEIGHT_LOGICAL * scale).round().max(1.0);
+                    let advance_logical = if project_search.query().is_empty() {
+                        0.0
+                    } else {
+                        measure_cursor_advance(
+                            &self.project_search_input_buffer,
+                            0,
+                            project_search.cursor_byte_offset(),
+                            project_search.cursor_char(),
+                            cell_w_logical,
+                        )
+                    };
+                    let max_caret_x =
+                        (ps.input_bounds_px[2] as f32 - caret_w).max(ps.input_text_origin_px[0]);
+                    let caret_x = (ps.input_text_origin_px[0] + advance_logical * scale)
+                        .clamp(ps.input_text_origin_px[0], max_caret_x);
+                    quads.push(QuadInstance::new(
+                        [caret_x, ps.input_text_origin_px[1], caret_w, caret_h],
+                        accent_color,
+                    ));
+                }
+
                 let case_w = ((ps.case_toggle_bounds_px[2] - ps.case_toggle_bounds_px[0]).max(1)
                     as f32
                     / scale)
@@ -1943,11 +1967,12 @@ impl GpuRenderer {
                 for item in &tab_layout.items {
                     quads.push(QuadInstance::new(item.separator_rect_px, border_color));
                 }
-                let underline_color = if input.is_active_pane {
-                    accent_color
-                } else {
-                    muted_color
-                };
+                let underline_color =
+                    if input.is_active_pane && focus_target == FocusTarget::Editor {
+                        accent_color
+                    } else {
+                        muted_color
+                    };
                 for item in &tab_layout.items {
                     if let Some(underline_rect) = item.underline_rect_px {
                         quads.push(QuadInstance::new(underline_rect, underline_color));
@@ -2480,16 +2505,17 @@ impl GpuRenderer {
             }
             pb.tab_buffers.truncate(tab_layout.items.len().max(8));
 
-            let is_active_pane = panes[pane_idx].is_active_pane;
+            let is_focused_pane =
+                panes[pane_idx].is_active_pane && focus_target == FocusTarget::Editor;
             if let Some(ref badge) = split_badges[pane_idx] {
-                let badge_color = if is_active_pane {
+                let badge_color = if is_focused_pane {
                     resolved_theme.accent
                 } else {
                     resolved_theme.text_muted
                 };
                 let badge_attrs = Attrs::new()
                     .family(Family::Monospace)
-                    .weight(if is_active_pane {
+                    .weight(if is_focused_pane {
                         Weight::BOLD
                     } else {
                         Weight::NORMAL
@@ -2505,7 +2531,7 @@ impl GpuRenderer {
             }
             for (idx, item) in tab_layout.items.iter().enumerate() {
                 let tab_logical_w = (item.rect_px[2] / scale).max(1.0);
-                let label_color = if item.is_active && is_active_pane {
+                let label_color = if item.is_active && is_focused_pane {
                     resolved_theme.accent_soft
                 } else {
                     resolved_theme.text_muted
@@ -2769,7 +2795,8 @@ impl GpuRenderer {
             };
             let pane_rect = &pane_rects[pane_idx];
             let pb = &self.pane_buffers[pane_idx];
-            let is_active_pane = panes[pane_idx].is_active_pane;
+            let is_focused_pane =
+                panes[pane_idx].is_active_pane && focus_target == FocusTarget::Editor;
 
             let pane_bounds_top = pane_rect.editor_top_y_px.round() as i32;
             let pane_bounds_bottom =
@@ -2829,7 +2856,7 @@ impl GpuRenderer {
             }
 
             if let Some(ref badge) = split_badges[pane_idx] {
-                let badge_color = if is_active_pane {
+                let badge_color = if is_focused_pane {
                     resolved_theme.accent
                 } else {
                     resolved_theme.text_muted
@@ -2852,7 +2879,7 @@ impl GpuRenderer {
 
             let tab_layout = &tab_layouts[pane_idx];
             for (idx, item) in tab_layout.items.iter().enumerate() {
-                let label_color = if item.is_active && is_active_pane {
+                let label_color = if item.is_active && is_focused_pane {
                     resolved_theme.accent_soft
                 } else {
                     resolved_theme.text_muted
@@ -3068,6 +3095,28 @@ impl GpuRenderer {
                 }
                 self.search_input_buffer
                     .shape_until_scroll(&mut self.font_system, false);
+
+                let caret_w = (2.0 * scale).round().max(1.0);
+                let caret_h = (LINE_HEIGHT_LOGICAL * scale).round().max(1.0);
+                let advance_logical = if search_overlay.query().is_empty() {
+                    0.0
+                } else {
+                    measure_cursor_advance(
+                        &self.search_input_buffer,
+                        0,
+                        search_overlay.cursor_byte_offset(),
+                        search_overlay.cursor_char(),
+                        cell_w_logical,
+                    )
+                };
+                let max_caret_x = (search_panel.input_bounds_px[2] as f32 - caret_w)
+                    .max(search_panel.input_origin_px[0]);
+                let caret_x = (search_panel.input_origin_px[0] + advance_logical * scale)
+                    .clamp(search_panel.input_origin_px[0], max_caret_x);
+                modal_quads.push(QuadInstance::new(
+                    [caret_x, search_panel.input_origin_px[1], caret_w, caret_h],
+                    accent_color,
+                ));
 
                 let counter_text = search_overlay.counter_label();
                 let counter_w = ((search_panel.counter_bounds_px[2]
