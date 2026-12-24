@@ -1967,12 +1967,12 @@ impl GpuRenderer {
                 for item in &tab_layout.items {
                     quads.push(QuadInstance::new(item.separator_rect_px, border_color));
                 }
-                let underline_color =
-                    if input.is_active_pane && focus_target == FocusTarget::Editor {
-                        accent_color
-                    } else {
-                        muted_color
-                    };
+                let underline_color = if input.is_active_pane && focus_target == FocusTarget::Editor
+                {
+                    accent_color
+                } else {
+                    muted_color
+                };
                 for item in &tab_layout.items {
                     if let Some(underline_rect) = item.underline_rect_px {
                         quads.push(QuadInstance::new(underline_rect, underline_color));

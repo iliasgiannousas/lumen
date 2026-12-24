@@ -368,16 +368,17 @@ mod tests {
         let mut view = crate::editor_view::EditorView::new(1280, 720, 1.0);
         view.set_sidebar(true, 240.0);
         let metrics = view.metrics(100);
+        let project_path = canonicalize_workspace_path(&std::env::temp_dir());
         let projects = vec![SavedProject {
             name: "Alpha".to_string(),
-            path: PathBuf::from("/tmp"),
+            path: project_path.clone(),
         }];
         let panel = ProjectsPanelState::new();
         let layout = ProjectsPanelLayout::compute_below_y(
             &projects,
             &panel,
             &metrics,
-            Path::new("/tmp"),
+            &project_path,
             metrics.editor_top_y_px + 24.0,
             true,
         )
