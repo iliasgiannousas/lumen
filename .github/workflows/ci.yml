@@ -112,15 +112,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $raw = & .\target\release\lumen-ui.exe --version
-          $exitCode = $LASTEXITCODE
-          $output = ($raw -join "`n").Trim()
+          $exe = (Resolve-Path '.\target\release\lumen-ui.exe').Path
+          $outFile = Join-Path $env:RUNNER_TEMP 'lumen-version.txt'
+          $errFile = Join-Path $env:RUNNER_TEMP 'lumen-version.err.txt'
+          $proc = Start-Process -FilePath $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          $exitCode = $proc.ExitCode
+          $output = if (Test-Path $outFile) { (Get-Content -Raw $outFile).Trim() } else { '' }
+          $errOutput = if (Test-Path $errFile) { (Get-Content -Raw $errFile).Trim() } else { '' }
           if ($exitCode -ne 0) {
-            throw "lumen-ui.exe --version exited with code $exitCode"
+            throw "lumen-ui.exe --version exited with code $exitCode (stderr: '$errOutput')"
           }
           Write-Host "Version output: $output"
           if ($output -notmatch '^lumen \d+\.\d+\.\d+') {
-            throw "Unexpected --version output: '$output'"
+            throw "Unexpected --version output: '$output' (stderr: '$errOutput')"
           }
 
       - name: Validate PowerShell script syntax (Windows)
