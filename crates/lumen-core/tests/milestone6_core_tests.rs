@@ -374,6 +374,43 @@ fn file_tree_ignores_standard_dirs_and_nested_gitignore() {
 }
 
 #[test]
+fn file_tree_shows_gitignored_env_files() {
+    let dir = TempDirGuard::new("ft_env");
+    let root = &dir.path;
+    fs::write(root.join(".gitignore"), ".env\n.env.*\n*.log\n").unwrap();
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join(".env.local"), "LOCAL=1\n").unwrap();
+    fs::write(root.join(".env.example"), "SECRET=\n").unwrap();
+    fs::write(root.join("app.log"), "ignored\n").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/.env"), "SUB=1\n").unwrap();
+    fs::write(root.join("sub/.env.production"), "PROD=1\n").unwrap();
+    fs::write(root.join("sub/debug.log"), "ignored\n").unwrap();
+
+    let mut tree = FileTree::new(root);
+    let top_names: Vec<&str> = tree.rows().iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        top_names,
+        vec!["sub", ".env", ".env.example", ".env.local", ".gitignore"]
+    );
+
+    assert!(tree.toggle_expand(0));
+    let all_names: Vec<&str> = tree.rows().iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        all_names,
+        vec![
+            "sub",
+            ".env",
+            ".env.production",
+            ".env",
+            ".env.example",
+            ".env.local",
+            ".gitignore",
+        ]
+    );
+}
+
+#[test]
 fn file_tree_navigation_collapse_refresh_scroll_and_reveal() {
     let dir = TempDirGuard::new("ft_nav");
     let root = &dir.path;

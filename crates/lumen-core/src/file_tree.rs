@@ -389,7 +389,7 @@ impl FileTree {
             if is_dir && matches!(name.as_str(), ".git" | "target" | "node_modules") {
                 continue;
             }
-            if is_ignored(&entry_path, is_dir, ignore_stack) {
+            if !(!is_dir && is_env_file(&name)) && is_ignored(&entry_path, is_dir, ignore_stack) {
                 continue;
             }
 
@@ -428,6 +428,10 @@ impl FileTree {
             ignore_stack.pop();
         }
     }
+}
+
+fn is_env_file(name: &str) -> bool {
+    name == ".env" || name.starts_with(".env.")
 }
 
 fn is_ignored(entry_path: &Path, is_dir: bool, ignore_stack: &[Gitignore]) -> bool {
