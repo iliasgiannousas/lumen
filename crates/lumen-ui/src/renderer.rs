@@ -87,11 +87,13 @@ pub struct TerminalRenderInput<'a> {
     pub scrollbar_dragging: bool,
 }
 
+type HoverCodeLineSpans = Vec<(Range<usize>, HighlightKind)>;
+
 struct HoverRenderCache {
     generation: u64,
     chars_per_line: usize,
     lines: Vec<HoverDisplayLine>,
-    code_spans: Vec<Option<Vec<(Range<usize>, HighlightKind)>>>,
+    code_spans: Vec<Option<HoverCodeLineSpans>>,
 }
 
 struct TerminalPaneRenderBuffers {
