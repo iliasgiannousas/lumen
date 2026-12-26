@@ -29,6 +29,7 @@ pub struct RenamePopupLayout {
     pub border_rect_px: [f32; 4],
     pub panel_rect_px: [f32; 4],
     pub selection_rect_px: Option<[f32; 4]>,
+    pub caret_rect_px: Option<[f32; 4]>,
     pub text_origin_px: [f32; 2],
     pub text_bounds_px: [i32; 4],
     pub error_origin_px: [f32; 2],
@@ -266,6 +267,20 @@ impl RenamePopupState {
         } else {
             None
         };
+        let caret_rect_px = if !self.selection_all {
+            let caret_w = (2.0 * scale).max(1.0);
+            let max_offset = (text_logical_w * scale - caret_w).max(0.0);
+            let offset_x =
+                (self.cursor_char as f32 * MONO_CELL_WIDTH_LOGICAL * scale).clamp(0.0, max_offset);
+            Some([
+                text_origin_px[0] + offset_x,
+                text_origin_px[1],
+                caret_w,
+                LINE_HEIGHT_LOGICAL * scale,
+            ])
+        } else {
+            None
+        };
         let (error_rect_px, error_origin_px, error_bounds_px) = if self.error.is_some() {
             let eh = (RENAME_ERROR_H_LOGICAL * scale).round();
             let ey = (y + h_px + 2.0 * scale).min(pane_bottom - eh).max(y + h_px);
@@ -286,6 +301,7 @@ impl RenamePopupState {
             border_rect_px,
             panel_rect_px,
             selection_rect_px,
+            caret_rect_px,
             text_origin_px,
             text_bounds_px,
             error_origin_px,

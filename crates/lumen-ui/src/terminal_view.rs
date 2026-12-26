@@ -406,6 +406,15 @@ pub struct TerminalPaneRect {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TerminalDividerLayout {
+    pub path: Vec<bool>,
+    pub axis: TerminalSplitAxis,
+    pub line_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+    pub container_rect_px: [f32; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TerminalSplitNode {
     Leaf(u64),
     Split {
@@ -531,6 +540,125 @@ impl TerminalSplitNode {
                     }
                 }
             }
+        }
+    }
+
+    pub fn layout_dividers(
+        &self,
+        rect_px: [f32; 4],
+        scale_factor: f32,
+        out: &mut Vec<TerminalDividerLayout>,
+    ) {
+        let mut path = Vec::new();
+        self.layout_dividers_inner(rect_px, scale_factor, &mut path, out);
+    }
+
+    fn layout_dividers_inner(
+        &self,
+        rect_px: [f32; 4],
+        scale_factor: f32,
+        path: &mut Vec<bool>,
+        out: &mut Vec<TerminalDividerLayout>,
+    ) {
+        let Self::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let [x, y, w, h] = rect_px;
+        let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let hit_half = (4.0 * sf).max(3.0);
+        let r = if ratio.is_finite() {
+            ratio.clamp(0.15, 0.85)
+        } else {
+            0.5
+        };
+        match axis {
+            TerminalSplitAxis::Right => {
+                let divider_w = if w >= 3.0 { 1.0 } else { 0.0 };
+                let usable_w = (w - divider_w).max(0.0);
+                let first_w = (usable_w * r).round();
+                let second_w = (usable_w - first_w).max(0.0);
+                if divider_w > 0.0 {
+                    let div_x = x + first_w;
+                    out.push(TerminalDividerLayout {
+                        path: path.clone(),
+                        axis: *axis,
+                        line_rect_px: [div_x, y, divider_w, h.max(0.0)],
+                        hit_rect_px: [div_x - hit_half, y, divider_w + hit_half * 2.0, h.max(0.0)],
+                        container_rect_px: rect_px,
+                    });
+                }
+                path.push(false);
+                first.layout_dividers_inner([x, y, first_w, h], sf, path, out);
+                path.pop();
+                path.push(true);
+                second.layout_dividers_inner(
+                    [x + first_w + divider_w, y, second_w, h],
+                    sf,
+                    path,
+                    out,
+                );
+                path.pop();
+            }
+            TerminalSplitAxis::Down => {
+                let divider_h = if h >= 3.0 { 1.0 } else { 0.0 };
+                let usable_h = (h - divider_h).max(0.0);
+                let first_h = (usable_h * r).round();
+                let second_h = (usable_h - first_h).max(0.0);
+                if divider_h > 0.0 {
+                    let div_y = y + first_h;
+                    out.push(TerminalDividerLayout {
+                        path: path.clone(),
+                        axis: *axis,
+                        line_rect_px: [x, div_y, w.max(0.0), divider_h],
+                        hit_rect_px: [x, div_y - hit_half, w.max(0.0), divider_h + hit_half * 2.0],
+                        container_rect_px: rect_px,
+                    });
+                }
+                path.push(false);
+                first.layout_dividers_inner([x, y, w, first_h], sf, path, out);
+                path.pop();
+                path.push(true);
+                second.layout_dividers_inner(
+                    [x, y + first_h + divider_h, w, second_h],
+                    sf,
+                    path,
+                    out,
+                );
+                path.pop();
+            }
+        }
+    }
+
+    pub fn set_ratio_at_path(&mut self, path: &[bool], ratio: f32) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
+        let clamped = ratio.clamp(0.15, 0.85);
+        match (self, path.split_first()) {
+            (Self::Split { ratio: r, .. }, None) => {
+                if (*r - clamped).abs() <= f32::EPSILON {
+                    return false;
+                }
+                *r = clamped;
+                true
+            }
+            (Self::Split { first, .. }, Some((false, rest))) => {
+                first.set_ratio_at_path(rest, clamped)
+            }
+            (Self::Split { second, .. }, Some((true, rest))) => {
+                second.set_ratio_at_path(rest, clamped)
+            }
+            _ => false,
         }
     }
 }

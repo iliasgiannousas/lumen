@@ -446,8 +446,11 @@ fn project_search_panel_state_generation_progress_navigation_and_layout() {
     ));
     assert_eq!(state.status_label(), "2 results in 1 file");
 
-    // Navigation & activation.
-    assert_eq!(state.activate_selected(), ProjectSearchAction::None); // row 0 is FileHeader
+    // Navigation & activation (UX-011: FileHeader toggles collapse/expand).
+    assert_eq!(state.activate_selected(), ProjectSearchAction::Redraw); // collapses row 0
+    assert_eq!(state.rows().len(), 1);
+    assert_eq!(state.activate_selected(), ProjectSearchAction::Redraw); // expands row 0
+    assert_eq!(state.rows().len(), 3);
     assert_eq!(state.move_down(2), ProjectSearchAction::Redraw);
     assert_eq!(state.selected_row(), 1);
     assert_eq!(

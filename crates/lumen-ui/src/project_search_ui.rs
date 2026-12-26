@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -192,6 +193,7 @@ pub struct ProjectSearchPanelState {
     generation: u64,
     groups: Vec<FileSearchGroup>,
     rows: Vec<SearchResultRow>,
+    collapsed_groups: HashSet<PathBuf>,
     total_matches: usize,
     truncated: bool,
     error: Option<String>,
@@ -210,6 +212,7 @@ impl ProjectSearchPanelState {
             generation: 0,
             groups: Vec::new(),
             rows: Vec::new(),
+            collapsed_groups: HashSet::new(),
             total_matches: 0,
             truncated: false,
             error: None,
@@ -328,6 +331,7 @@ impl ProjectSearchPanelState {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.groups.clear();
         self.rows.clear();
+        self.collapsed_groups.clear();
         self.total_matches = 0;
         self.truncated = false;
         self.error = None;
@@ -353,22 +357,25 @@ impl ProjectSearchPanelState {
             let group_idx = self.groups.len();
             let match_count = group.matches.len();
             self.total_matches += match_count;
+            let collapsed = self.collapsed_groups.contains(&group.path);
             self.rows.push(SearchResultRow::FileHeader {
                 group_idx,
                 relative_path: group.relative_path.clone(),
                 match_count,
             });
-            for (hit_idx, hit) in group.matches.iter().enumerate() {
-                self.rows.push(SearchResultRow::Hit {
-                    group_idx,
-                    hit_idx,
-                    path: group.path.clone(),
-                    line: hit.line,
-                    col_start: hit.col_start,
-                    col_end: hit.col_end,
-                    preview: hit.byte_line_preview.clone(),
-                    preview_match_range: hit.preview_match_range.clone(),
-                });
+            if !collapsed {
+                for (hit_idx, hit) in group.matches.iter().enumerate() {
+                    self.rows.push(SearchResultRow::Hit {
+                        group_idx,
+                        hit_idx,
+                        path: group.path.clone(),
+                        line: hit.line,
+                        col_start: hit.col_start,
+                        col_end: hit.col_end,
+                        preview: hit.byte_line_preview.clone(),
+                        preview_match_range: hit.preview_match_range.clone(),
+                    });
+                }
             }
             self.groups.push(group);
         }
@@ -555,8 +562,79 @@ impl ProjectSearchPanelState {
         true
     }
 
-    pub fn activate_selected(&self) -> ProjectSearchAction {
-        self.action_for_row(self.selected_row)
+    pub fn is_group_collapsed(&self, group_idx: usize) -> bool {
+        self.groups
+            .get(group_idx)
+            .is_some_and(|g| self.collapsed_groups.contains(&g.path))
+    }
+
+    pub fn toggle_group_collapsed(&mut self, group_idx: usize) -> bool {
+        let Some(path) = self.groups.get(group_idx).map(|g| g.path.clone()) else {
+            return false;
+        };
+        if !self.collapsed_groups.remove(&path) {
+            self.collapsed_groups.insert(path);
+        }
+        self.rebuild_visible_rows(group_idx);
+        true
+    }
+
+    pub fn set_group_collapsed(&mut self, group_idx: usize, collapsed: bool) -> bool {
+        let Some(path) = self.groups.get(group_idx).map(|g| g.path.clone()) else {
+            return false;
+        };
+        let changed = if collapsed {
+            self.collapsed_groups.insert(path)
+        } else {
+            self.collapsed_groups.remove(&path)
+        };
+        if changed {
+            self.rebuild_visible_rows(group_idx);
+        }
+        changed
+    }
+
+    fn rebuild_visible_rows(&mut self, anchor_group_idx: usize) {
+        self.rows.clear();
+        let mut anchor_row = None;
+        for (group_idx, group) in self.groups.iter().enumerate() {
+            if group_idx == anchor_group_idx {
+                anchor_row = Some(self.rows.len());
+            }
+            self.rows.push(SearchResultRow::FileHeader {
+                group_idx,
+                relative_path: group.relative_path.clone(),
+                match_count: group.matches.len(),
+            });
+            if !self.collapsed_groups.contains(&group.path) {
+                for (hit_idx, hit) in group.matches.iter().enumerate() {
+                    self.rows.push(SearchResultRow::Hit {
+                        group_idx,
+                        hit_idx,
+                        path: group.path.clone(),
+                        line: hit.line,
+                        col_start: hit.col_start,
+                        col_end: hit.col_end,
+                        preview: hit.byte_line_preview.clone(),
+                        preview_match_range: hit.preview_match_range.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(row) = anchor_row {
+            self.selected_row = row;
+        } else if self.rows.is_empty() {
+            self.selected_row = 0;
+        } else {
+            self.selected_row = self.selected_row.min(self.rows.len() - 1);
+        }
+        if self.scroll_offset >= self.rows.len() {
+            self.scroll_offset = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    pub fn activate_selected(&mut self) -> ProjectSearchAction {
+        self.activate_row(self.selected_row)
     }
 
     pub fn activate_row(&mut self, row_idx: usize) -> ProjectSearchAction {
@@ -564,9 +642,21 @@ impl ProjectSearchPanelState {
             return ProjectSearchAction::None;
         }
         self.selected_row = row_idx;
+        if let Some(SearchResultRow::FileHeader { group_idx, .. }) = self.rows.get(row_idx) {
+            let group_idx = *group_idx;
+            self.toggle_group_collapsed(group_idx);
+            return ProjectSearchAction::Redraw;
+        }
         match self.action_for_row(row_idx) {
             ProjectSearchAction::None => ProjectSearchAction::Redraw,
             action => action,
+        }
+    }
+
+    pub fn selected_header_group_idx(&self) -> Option<usize> {
+        match self.rows.get(self.selected_row) {
+            Some(SearchResultRow::FileHeader { group_idx, .. }) => Some(*group_idx),
+            _ => None,
         }
     }
 

@@ -576,6 +576,8 @@ enum LspEventAction {
     Redraw,
     InitializedOpenCurrent,
     JumpToDefinition(lumen_lsp::LocationTarget),
+    NoDefinitionFound,
+    SurfaceError(String),
     CompletionResult {
         request_id: u64,
         items: Vec<CompletionCandidate>,
@@ -737,7 +739,7 @@ impl LspUiState {
                 state.pending_definition_id = None;
                 match target {
                     Some(loc) => LspEventAction::JumpToDefinition(loc),
-                    None => LspEventAction::Ignored,
+                    None => LspEventAction::NoDefinitionFound,
                 }
             }
             LspEvent::CompletionResult {
@@ -824,13 +826,21 @@ impl LspUiState {
             LspEvent::Error { message } => {
                 eprintln!("lumen: LSP error: {message}");
                 state.status = LspStatus::Error;
-                LspEventAction::Redraw
+                LspEventAction::SurfaceError(format!(
+                    "LSP error: {message} (Ctrl+Shift+L to restart)"
+                ))
             }
-            LspEvent::Exited { .. } => {
+            LspEvent::Exited { clean, .. } => {
                 if !matches!(state.status, LspStatus::Off) {
                     state.status = LspStatus::Error;
                 }
-                LspEventAction::Redraw
+                if !clean {
+                    LspEventAction::SurfaceError(
+                        "LSP server exited unexpectedly (Ctrl+Shift+L to restart)".to_string(),
+                    )
+                } else {
+                    LspEventAction::Redraw
+                }
             }
         }
     }
@@ -1082,6 +1092,8 @@ pub struct App {
     window_fullscreen: bool,
     terminal_visible: bool,
     terminal_resizing: bool,
+    terminal_split_drag: Option<(Vec<bool>, TerminalSplitAxis, [f32; 4])>,
+    last_terminal_divider_pos_px: Option<i32>,
     terminal_selecting: bool,
     terminal_scrollbar_drag: Option<TerminalScrollbarDrag>,
     terminal_scroll_pixel_accum: f32,
@@ -1366,6 +1378,8 @@ impl App {
             window_fullscreen: false,
             terminal_visible: false,
             terminal_resizing: false,
+            terminal_split_drag: None,
+            last_terminal_divider_pos_px: None,
             terminal_selecting: false,
             terminal_scrollbar_drag: None,
             terminal_scroll_pixel_accum: 0.0,
@@ -1416,7 +1430,7 @@ impl App {
         if app.config.terminal.auto_start {
             app.ensure_terminal_spawned();
         }
-        if !app.restricted_workspace_keys.is_empty() && app.status_flash.is_none() {
+        if !app.restricted_workspace_keys.is_empty() {
             let count = app.restricted_workspace_keys.len();
             app.set_status_flash(
                 format!(
@@ -3027,7 +3041,7 @@ impl App {
                 self.request_redraw();
                 true
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+            Key::Character(c) if c.eq_ignore_ascii_case("d") || c.eq_ignore_ascii_case("n") => {
                 self.confirm_modal = None;
                 match modal.action {
                     PendingConfirmAction::Quit => {
@@ -3047,7 +3061,7 @@ impl App {
                 self.execute_confirm_save(modal.action);
                 true
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+            Key::Character(c) if c.eq_ignore_ascii_case("s") || c.eq_ignore_ascii_case("y") => {
                 self.execute_confirm_save(modal.action);
                 true
             }
@@ -3661,6 +3675,38 @@ impl App {
         }
         self.save_active_pane_view_state();
         let target_id = self.workspace_focused_pane_id;
+        // UX-014: Prevent closing the last remaining Code pane if it holds dirty buffers
+        // that would become orphaned with no visible tab or pane.
+        let has_other_code_pane = self
+            .workspace_panes
+            .iter()
+            .any(|(&id, kind)| id != target_id && matches!(kind, WorkspacePaneKind::Code(_)));
+        if !has_other_code_pane
+            && let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get(&target_id)
+        {
+            let dirty_names: Vec<String> = pane
+                .tabs
+                .iter()
+                .filter_map(|&buf_id| {
+                    let doc = self.buffers.get(buf_id)?;
+                    if doc.is_dirty() {
+                        Some(doc.file_name().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !dirty_names.is_empty() {
+                self.set_error_flash(
+                    format!(
+                        "Save or discard {} unsaved file(s) before closing the last editor pane",
+                        dirty_names.len()
+                    ),
+                    Duration::from_secs(4),
+                );
+                return false;
+            }
+        }
         let order = self.workspace_leaf_ids();
         let pos = order.iter().position(|&id| id == target_id).unwrap_or(0);
 
@@ -7936,8 +7982,9 @@ impl App {
             return self.close_active_pane();
         }
 
-        // 0d. Dynamic keymap dispatch for non-terminal, non-palette contexts.
+        // 0d. Dynamic keymap dispatch for non-terminal, non-palette, non-rename contexts.
         if !self.palette.is_open()
+            && !self.rename_popup.is_visible()
             && let Some(chord) = winit_key_to_chord(logical_key, physical_key, self.modifiers)
             && (chord.ctrl
                 || chord.alt
@@ -7949,8 +7996,12 @@ impl App {
             return true;
         }
 
-        // 1. Global Ctrl shortcuts (!Alt && !Super).
-        if self.modifiers.control_key() && !self.modifiers.alt_key() && !self.modifiers.super_key()
+        // 1. Global Ctrl shortcuts (!Alt && !Super) when no modal popup owns text input.
+        if !self.palette.is_open()
+            && !self.rename_popup.is_visible()
+            && self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
         {
             if !self.modifiers.shift_key()
                 && (matches!(logical_key, Key::Named(NamedKey::Space))
@@ -8138,8 +8189,12 @@ impl App {
             };
         }
 
-        // 3. Global Tab & File shortcuts (Ctrl held, !Alt && !Super).
-        if self.modifiers.control_key() && !self.modifiers.alt_key() && !self.modifiers.super_key()
+        // 3. Global Tab & File shortcuts (Ctrl held, !Alt && !Super, !rename_popup && !search_overlay).
+        if !self.rename_popup.is_visible()
+            && !self.search_overlay.is_open()
+            && self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
         {
             if matches!(logical_key, Key::Named(NamedKey::Tab)) {
                 if self.modifiers.shift_key() {
@@ -8407,7 +8462,7 @@ impl App {
                     }
                     return false;
                 }
-                Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                Key::Named(NamedKey::Delete) => {
                     if len > 0 {
                         let idx = self.projects_panel.selected_index().min(len - 1);
                         self.delete_saved_project(idx);
@@ -8570,16 +8625,30 @@ impl App {
                         ProjectSearchAction::Redraw
                     );
                 }
-                Key::Named(NamedKey::Enter) => {
-                    if let ProjectSearchAction::OpenHit {
-                        path,
-                        line,
-                        col_start,
-                        col_end,
-                    } = self.project_search.activate_selected()
-                    {
-                        self.jump_to_project_hit(&path, line, col_start, col_end);
-                        return true;
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    match self.project_search.activate_selected() {
+                        ProjectSearchAction::OpenHit {
+                            path,
+                            line,
+                            col_start,
+                            col_end,
+                        } => {
+                            self.jump_to_project_hit(&path, line, col_start, col_end);
+                            return true;
+                        }
+                        ProjectSearchAction::Redraw => return true,
+                        _ => return false,
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(group_idx) = self.project_search.selected_header_group_idx() {
+                        return self.project_search.set_group_collapsed(group_idx, true);
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(group_idx) = self.project_search.selected_header_group_idx() {
+                        return self.project_search.set_group_collapsed(group_idx, false);
                     }
                     return false;
                 }
@@ -8924,6 +8993,10 @@ impl App {
 
     fn handle_cursor_moved(&mut self, x: f64, y: f64) -> bool {
         self.cursor_pos_px = Some((x, y));
+        // UX-003: Block hover/drag updates behind modal dialogs.
+        if self.confirm_modal.is_some() || self.path_input.is_some() {
+            return false;
+        }
         if self.sidebar_resizing {
             let scale = self.editor_view.scale_factor_f32().max(0.1);
             let new_width_logical = (x as f32 / scale).clamp(160.0, 480.0);
@@ -8946,6 +9019,32 @@ impl App {
                 self.config.terminal.height = new_h;
                 self.editor_view.set_terminal(true, new_h);
                 self.clamp_all_pane_scrolls();
+                self.sync_terminal_pty_size();
+                return true;
+            }
+            return false;
+        }
+        // UX-012: Internal multi-terminal split divider drag resizing (pixel-delta gated).
+        if let Some((path, axis, container)) = self.terminal_split_drag.clone() {
+            let (pos_px, new_ratio) = match axis {
+                TerminalSplitAxis::Right => {
+                    let usable = (container[2] - 1.0).max(1.0);
+                    let r = ((x as f32 - container[0]) / usable).clamp(0.15, 0.85);
+                    ((container[0] + (usable * r).round()).round() as i32, r)
+                }
+                TerminalSplitAxis::Down => {
+                    let usable = (container[3] - 1.0).max(1.0);
+                    let r = ((y as f32 - container[1]) / usable).clamp(0.15, 0.85);
+                    ((container[1] + (usable * r).round()).round() as i32, r)
+                }
+            };
+            if self.last_terminal_divider_pos_px == Some(pos_px) {
+                return false;
+            }
+            self.last_terminal_divider_pos_px = Some(pos_px);
+            if let Some(ref mut tree) = self.terminal_split_tree
+                && tree.set_ratio_at_path(&path, new_ratio)
+            {
                 self.sync_terminal_pty_size();
                 return true;
             }
@@ -9121,6 +9220,23 @@ impl App {
         };
         let metrics = self.current_layout_metrics();
 
+        // UX-003: Block all mouse clicks from passing through Confirm or Path Input modals.
+        if self.confirm_modal.is_some() || self.path_input.is_some() {
+            return true;
+        }
+
+        // UX-004: Intercept clicks inside the in-file Search overlay so they don't move the editor cursor.
+        if self.search_overlay.is_open()
+            && !self.palette.is_open()
+            && let Some(layout) = self.search_overlay.layout(&metrics)
+        {
+            let [px, py, pw, ph] = layout.panel_rect_px;
+            if (x as f32) >= px && (x as f32) < px + pw && (y as f32) >= py && (y as f32) < py + ph
+            {
+                return true;
+            }
+        }
+
         if self.completion_popup.is_visible()
             && let Some(layout) = self.completion_popup_layout_for()
             && let Some(row) = self
@@ -9221,8 +9337,43 @@ impl App {
             return true;
         }
 
-        // 2b. Terminal pane click (supports split panes, double-click word, triple-click line).
+        // 2b. Terminal pane click (supports split divider drag, split panes, double-click word, triple-click line).
         if !self.palette.is_open() && metrics.contains_terminal(x as f32, y as f32) {
+            if !self.terminal_pane_fullscreen
+                && let Some(ref tree) = self.terminal_split_tree
+            {
+                let top_y = metrics.terminal_header_rect_px[1];
+                let total_h =
+                    (metrics.terminal_rect_px[1] + metrics.terminal_rect_px[3] - top_y).max(0.0);
+                let container = [
+                    metrics.terminal_rect_px[0],
+                    top_y,
+                    metrics.terminal_rect_px[2],
+                    total_h,
+                ];
+                let mut term_dividers = Vec::new();
+                tree.layout_dividers(container, metrics.scale_factor, &mut term_dividers);
+                if let Some(div) = term_dividers.iter().find(|d| {
+                    let [hx, hy, hw, hh] = d.hit_rect_px;
+                    (x as f32) >= hx
+                        && (x as f32) < hx + hw
+                        && (y as f32) >= hy
+                        && (y as f32) < hy + hh
+                }) {
+                    self.terminal_split_drag =
+                        Some((div.path.clone(), div.axis, div.container_rect_px));
+                    self.last_terminal_divider_pos_px = Some(match div.axis {
+                        TerminalSplitAxis::Right => div.line_rect_px[0].round() as i32,
+                        TerminalSplitAxis::Down => div.line_rect_px[1].round() as i32,
+                    });
+                    self.sidebar_resizing = false;
+                    self.terminal_resizing = false;
+                    self.terminal_selecting = false;
+                    self.split_dragging = false;
+                    self.mouse_dragging = false;
+                    return true;
+                }
+            }
             self.search_overlay.close();
             self.focus_target = FocusTarget::Terminal;
             self.mouse_dragging = false;
@@ -9647,6 +9798,11 @@ impl App {
             self.persist_config_if_safe();
             redraw = true;
         }
+        if self.terminal_split_drag.take().is_some() {
+            self.last_terminal_divider_pos_px = None;
+            self.sync_terminal_pty_size();
+            redraw = true;
+        }
         if self.split_dragging {
             self.split_dragging = false;
             self.split_drag_path = None;
@@ -9716,6 +9872,10 @@ impl App {
     }
 
     fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) -> bool {
+        // UX-003: Block wheel scrolling behind modal dialogs.
+        if self.confirm_modal.is_some() || self.path_input.is_some() {
+            return false;
+        }
         if self.palette.is_open() {
             return false;
         }
@@ -10104,6 +10264,8 @@ impl ApplicationHandler<LumenEvent> for App {
                 return;
             }
         };
+        // UX-008: Enable OS IME composition / dead-key commits.
+        window.set_ime_allowed(true);
 
         let saved_scroll = self.get_active_scroll_y();
         let size = window.inner_size();
@@ -10300,6 +10462,45 @@ impl ApplicationHandler<LumenEvent> for App {
                         self.paste_into_focused_terminal();
                         self.request_redraw();
                     }
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                if let winit::event::Ime::Commit(text) = ime
+                    && !text.is_empty()
+                {
+                    if let Some(ref mut input) = self.path_input {
+                        input.insert_text(&text);
+                    } else if self.palette.is_open() {
+                        self.palette.handle_text(&text, &mut self.workspace_index);
+                    } else if self.rename_popup.is_visible() {
+                        self.rename_popup.insert_str(&text);
+                    } else if self.search_overlay.is_open() {
+                        let active_buf = self.active_buffer_id();
+                        if let Some(doc) = self.buffers.get(active_buf) {
+                            let action = self.search_overlay.handle_text(&text, doc);
+                            if let SearchOverlayAction::JumpTo(m) = action {
+                                self.jump_to_match(m);
+                            }
+                        }
+                    } else if self.focus_target == FocusTarget::ProjectSearchInput {
+                        if self.project_search.handle_text(&text)
+                            == ProjectSearchAction::TriggerSearch
+                        {
+                            self.trigger_project_search();
+                        }
+                    } else if self.focus_target == FocusTarget::WorkspaceTerminal {
+                        if let Some(pane) = self.focused_workspace_terminal_mut() {
+                            let _ = pane.session.write_bytes(text.as_bytes());
+                        }
+                    } else if self.focus_target == FocusTarget::Terminal {
+                        if let Some(pane) = self.focused_terminal_pane_mut() {
+                            let _ = pane.session.write_bytes(text.as_bytes());
+                        }
+                    } else if self.focus_target == FocusTarget::Editor {
+                        self.active_doc_mut().insert_str(&text);
+                        self.sync_after_editor_change(true);
+                    }
+                    self.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -10751,6 +10952,14 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
                 LspEventAction::InitializedOpenCurrent => {
+                    self.request_redraw();
+                }
+                LspEventAction::NoDefinitionFound => {
+                    self.set_status_flash("No definition found", Duration::from_secs(3));
+                    self.request_redraw();
+                }
+                LspEventAction::SurfaceError(msg) => {
+                    self.set_error_flash(msg, Duration::from_secs(6));
                     self.request_redraw();
                 }
                 LspEventAction::JumpToDefinition(loc) => {
@@ -11717,6 +11926,8 @@ impl App {
             window_fullscreen: false,
             terminal_visible: false,
             terminal_resizing: false,
+            terminal_split_drag: None,
+            last_terminal_divider_pos_px: None,
             terminal_selecting: false,
             terminal_scrollbar_drag: None,
             terminal_scroll_pixel_accum: 0.0,

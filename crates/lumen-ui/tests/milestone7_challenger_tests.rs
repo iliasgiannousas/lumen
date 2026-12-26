@@ -254,7 +254,11 @@ fn project_search_open_hit_multibyte_char_coords_and_layout_hit_testing() {
     assert!(panel.apply_progress(g, report.groups, true, false, None));
 
     // Row 0 is FileHeader, Row 1 is Hit.
+    // Activating the FileHeader toggles collapse/expand (UX-011).
     assert_eq!(panel.activate_row(0), ProjectSearchAction::Redraw);
+    assert_eq!(panel.rows().len(), 1);
+    assert_eq!(panel.activate_row(0), ProjectSearchAction::Redraw);
+    assert_eq!(panel.rows().len(), 2);
     let action = panel.activate_row(1);
     let ProjectSearchAction::OpenHit {
         path,

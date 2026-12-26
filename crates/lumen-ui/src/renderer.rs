@@ -8,8 +8,8 @@ use glyphon::{
     cosmic_text::Align,
 };
 use lumen_core::{
-    DiagnosticItem, DiagnosticSeverity, DiffMarkers, Document, FileTree, LineDiffKind, Selection,
-    SyntaxHighlighter, TabInfo, utf16_to_char_col,
+    DiagnosticItem, DiagnosticSeverity, DiffMarkers, Document, FileTree, HighlightKind,
+    LineDiffKind, Selection, SyntaxHighlighter, TabInfo, utf16_to_char_col,
 };
 use lumen_term::TermSnapshot;
 use lumen_ui::code_action_popup::CodeActionPopupState;
@@ -27,7 +27,7 @@ use lumen_ui::editor_view::{
     LINE_HEIGHT_LOGICAL, LayoutMetrics, LspStatus, PaneRect, SCROLL_BUFFER_LINES,
     STATUS_TEXT_PAD_X_LOGICAL, TOP_PAD_LOGICAL,
 };
-use lumen_ui::hover_tooltip::{HoverInlineStyle, HoverTooltipState};
+use lumen_ui::hover_tooltip::{HoverDisplayLine, HoverInlineStyle, HoverTooltipState};
 use lumen_ui::palette::{PaletteMode, PaletteState};
 use lumen_ui::path_input::{PathInputLayout, PathInputState};
 use lumen_ui::project_search_ui::{
@@ -85,6 +85,13 @@ pub struct TerminalRenderInput<'a> {
     pub resizing: bool,
     pub scrollbar_hovered: bool,
     pub scrollbar_dragging: bool,
+}
+
+struct HoverRenderCache {
+    generation: u64,
+    chars_per_line: usize,
+    lines: Vec<HoverDisplayLine>,
+    code_spans: Vec<Option<Vec<(Range<usize>, HighlightKind)>>>,
 }
 
 struct TerminalPaneRenderBuffers {
@@ -218,6 +225,7 @@ pub struct GpuRenderer {
     code_action_buffer: Buffer,
     code_action_detail_buffer: Buffer,
     hover_buffer: Buffer,
+    hover_cache: Option<HoverRenderCache>,
     rename_input_buffer: Buffer,
     rename_error_buffer: Buffer,
     drag_label_buffer: Buffer,
@@ -456,6 +464,7 @@ impl GpuRenderer {
             code_action_buffer,
             code_action_detail_buffer,
             hover_buffer,
+            hover_cache: None,
             rename_input_buffer,
             rename_error_buffer,
             drag_label_buffer,
@@ -1387,14 +1396,19 @@ impl GpuRenderer {
 
                 match all_ps_rows.get(row_view.index) {
                     Some(SearchResultRow::FileHeader {
+                        group_idx,
                         relative_path,
                         match_count,
                         ..
                     }) => {
+                        let collapsed = sidebar_group_state
+                            .is_some_and(|state| state.is_group_collapsed(*group_idx));
+                        let chevron = if collapsed { "▸ " } else { "▾ " };
+                        let header_label = format!("{chevron}{relative_path}");
                         let count_label = format!("  {match_count}");
                         buf.set_rich_text(
                             [
-                                (relative_path.as_str(), accent_soft_attrs.clone()),
+                                (header_label.as_str(), accent_soft_attrs.clone()),
                                 (count_label.as_str(), muted_attrs.clone()),
                             ],
                             &accent_soft_attrs,
@@ -2693,12 +2707,18 @@ impl GpuRenderer {
                 } else {
                     resolved_theme.text_primary
                 };
+                let row_text_bounds = TextBounds {
+                    left: row.text_bounds_px[0],
+                    top: row.text_bounds_px[1],
+                    right: row.text_bounds_px[2],
+                    bottom: row.text_bounds_px[3],
+                };
                 text_areas.push(TextArea {
                     buffer: &self.sidebar_row_buffers[idx],
                     left: row.text_origin_px[0],
                     top: row.text_origin_px[1],
                     scale,
-                    bounds: list_bounds,
+                    bounds: row_text_bounds,
                     default_color: default_color.to_glyphon(),
                     custom_glyphs: &[],
                 });
@@ -3480,13 +3500,11 @@ impl GpuRenderer {
                                 let is_selected = window_start + row_idx == palette.selected();
                                 let tag = sym.kind_tag.chars().take(2).collect::<String>();
                                 let tag_color = match sym.kind_tag.as_str() {
-                                    "fn" | "mt" => ThemeColor::rgb(0x38, 0xBD, 0xF8),
-                                    "st" | "en" | "tr" | "if" | "cl" => {
-                                        ThemeColor::rgb(0xFD, 0xE6, 0x8A)
-                                    }
-                                    "md" | "ns" => ThemeColor::rgb(0xA3, 0xE6, 0x35),
-                                    "cn" => ThemeColor::rgb(0xFB, 0x92, 0x3C),
-                                    _ => ThemeColor::rgb(0xE2, 0xE8, 0xF0),
+                                    "fn" | "mt" => resolved_theme.syntax_function,
+                                    "st" | "en" | "tr" | "if" | "cl" => resolved_theme.syntax_type,
+                                    "md" | "ns" => resolved_theme.syntax_string,
+                                    "cn" => resolved_theme.syntax_number,
+                                    _ => resolved_theme.text_primary,
                                 };
                                 let tag_start = list_text.len();
                                 list_text.push_str(&format!("{tag:<2}"));
@@ -3726,8 +3744,13 @@ impl GpuRenderer {
                 if let Some(sel) = layout.selection_rect_px {
                     modal_quads.push(QuadInstance::new(
                         sel,
-                        ThemeColor::rgb(0x33, 0x41, 0x55).to_gpu_rgba(self.surface_is_srgb),
+                        resolved_theme
+                            .selection_active_bg
+                            .to_gpu_rgba(self.surface_is_srgb),
                     ));
+                }
+                if let Some(caret) = layout.caret_rect_px {
+                    modal_quads.push(QuadInstance::new(caret, accent_gpu));
                 }
                 let text_logical_w =
                     ((layout.text_bounds_px[2] - layout.text_bounds_px[0]).max(1) as f32 / scale)
@@ -3809,7 +3832,9 @@ impl GpuRenderer {
                 let layout = code_action_popup.layout(anchor, pane.editor, scale);
                 let border_color = resolved_theme.border.to_gpu_rgba(self.surface_is_srgb);
                 let surface_color = resolved_theme.surface.to_gpu_rgba(self.surface_is_srgb);
-                let active_bg = ThemeColor::rgb(0x24, 0x29, 0x38).to_gpu_rgba(self.surface_is_srgb);
+                let active_bg = resolved_theme
+                    .selection_active_bg
+                    .to_gpu_rgba(self.surface_is_srgb);
                 let accent_color = resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb);
                 modal_quads.push(QuadInstance::new(layout.border_rect_px, border_color));
                 let inner = [
@@ -3827,10 +3852,10 @@ impl GpuRenderer {
                 }
                 let tag_color = |tag: &str| -> ThemeColor {
                     match tag {
-                        "fix" => ThemeColor::rgb(0xEF, 0x44, 0x44),
-                        "ref" => ThemeColor::rgb(0x38, 0xBD, 0xF8),
-                        "src" => ThemeColor::rgb(0xA3, 0xE6, 0x35),
-                        _ => ThemeColor::rgb(0xFD, 0xE6, 0x8A),
+                        "fix" => resolved_theme.diag_error,
+                        "ref" => resolved_theme.syntax_function,
+                        "src" => resolved_theme.syntax_string,
+                        _ => resolved_theme.syntax_type,
                     }
                 };
                 let default_attrs = Attrs::new()
@@ -3865,7 +3890,7 @@ impl GpuRenderer {
                             s..e,
                             Attrs::new()
                                 .family(Family::Monospace)
-                                .color(ThemeColor::rgb(0xF5, 0x9E, 0x0B).to_glyphon()),
+                                .color(resolved_theme.accent.to_glyphon()),
                         ));
                     } else {
                         list_text.push(' ');
@@ -3971,7 +3996,9 @@ impl GpuRenderer {
 
                 let border_color = resolved_theme.border.to_gpu_rgba(self.surface_is_srgb);
                 let surface_color = resolved_theme.surface.to_gpu_rgba(self.surface_is_srgb);
-                let active_bg = ThemeColor::rgb(0x24, 0x29, 0x38).to_gpu_rgba(self.surface_is_srgb);
+                let active_bg = resolved_theme
+                    .selection_active_bg
+                    .to_gpu_rgba(self.surface_is_srgb);
                 let accent_color = resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb);
                 modal_quads.push(QuadInstance::new(layout.border_rect_px, border_color));
                 let inner = [
@@ -3990,13 +4017,13 @@ impl GpuRenderer {
 
                 let tag_color = |tag: &str| -> ThemeColor {
                     match tag {
-                        "fn" | "mt" => ThemeColor::rgb(0x38, 0xBD, 0xF8),
-                        "st" | "en" | "typ" | "if" => ThemeColor::rgb(0xFD, 0xE6, 0x8A),
-                        "kw" => ThemeColor::rgb(0xF5, 0x9E, 0x0B),
-                        "var" | "fld" | "pr" => ThemeColor::rgb(0xE2, 0xE8, 0xF0),
-                        "mod" | "val" => ThemeColor::rgb(0xA3, 0xE6, 0x35),
-                        "sn" | "cn" => ThemeColor::rgb(0xFB, 0x92, 0x3C),
-                        _ => ThemeColor::rgb(0xE2, 0xE8, 0xF0),
+                        "fn" | "mt" => resolved_theme.syntax_function,
+                        "st" | "en" | "typ" | "if" => resolved_theme.syntax_type,
+                        "kw" => resolved_theme.syntax_keyword,
+                        "var" | "fld" | "pr" => resolved_theme.syntax_variable,
+                        "mod" | "val" => resolved_theme.syntax_string,
+                        "sn" | "cn" => resolved_theme.syntax_number,
+                        _ => resolved_theme.text_primary,
                     }
                 };
                 let default_attrs = Attrs::new()
@@ -4128,7 +4155,55 @@ impl GpuRenderer {
                     )
                     .unwrap_or([pane.editor[0] + 8.0, pane.editor[1] + 8.0, 32.0, 18.0]);
                 let layout = hover_tooltip.layout(anchor, pane.editor, scale);
-                let lines = hover_tooltip.display_lines(layout.chars_per_line);
+                // UX-010: Cache display_lines and per-code-block Tree-sitter highlight spans
+                // keyed by (generation, chars_per_line) so scroll/redraw frames do 0 parses.
+                let needs_rebuild = self.hover_cache.as_ref().is_none_or(|c| {
+                    c.generation != hover_tooltip.generation
+                        || c.chars_per_line != layout.chars_per_line
+                });
+                if needs_rebuild {
+                    let lines = hover_tooltip.display_lines(layout.chars_per_line);
+                    let mut code_spans = vec![None; lines.len()];
+                    let mut i = 0;
+                    while i < lines.len() {
+                        if lines[i].is_code_block
+                            && let Some(lang) = lines[i].code_language
+                        {
+                            let run_start = i;
+                            let mut combined = String::new();
+                            while i < lines.len()
+                                && lines[i].is_code_block
+                                && lines[i].code_language == Some(lang)
+                            {
+                                if i > run_start {
+                                    combined.push('\n');
+                                }
+                                combined.push_str(&lines[i].plain_text());
+                                i += 1;
+                            }
+                            if !combined.is_empty() {
+                                let doc = Document::from_text_with_language(&combined, lang);
+                                let highlighted =
+                                    highlighter.highlight_line_spans(&doc, 0..(i - run_start));
+                                for (offset, line_spans) in highlighted.into_iter().enumerate() {
+                                    if !line_spans.is_empty() {
+                                        code_spans[run_start + offset] = Some(line_spans);
+                                    }
+                                }
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    self.hover_cache = Some(HoverRenderCache {
+                        generation: hover_tooltip.generation,
+                        chars_per_line: layout.chars_per_line,
+                        lines,
+                        code_spans,
+                    });
+                }
+                let cache = self.hover_cache.as_ref().unwrap();
+                let lines = &cache.lines;
                 let start = layout.start_line.min(lines.len());
                 let end = (start + layout.visible_lines).min(lines.len());
                 let visible = &lines[start..end];
@@ -4137,7 +4212,7 @@ impl GpuRenderer {
                 let surface_color = resolved_theme.surface.to_gpu_rgba(self.surface_is_srgb);
                 let canvas_color = resolved_theme.canvas_bg.to_gpu_rgba(self.surface_is_srgb);
                 let accent_color = if layout.is_error_diagnostic {
-                    ThemeColor::rgb(0xEF, 0x44, 0x44).to_gpu_rgba(self.surface_is_srgb)
+                    resolved_theme.diag_error.to_gpu_rgba(self.surface_is_srgb)
                 } else {
                     resolved_theme.accent.to_gpu_rgba(self.surface_is_srgb)
                 };
@@ -4208,25 +4283,22 @@ impl GpuRenderer {
                         let code_text = display_line.plain_text();
                         text.push_str(&code_text);
                         let text_end = text.len();
-                        if let Some(lang) = display_line.code_language
+                        let line_idx = start + row_idx;
+                        if let Some(Some(line_spans)) = cache.code_spans.get(line_idx)
                             && !code_text.is_empty()
                         {
-                            let doc = Document::from_text_with_language(&code_text, lang);
-                            let code_spans = highlighter.highlight_line_spans(&doc, 0..1);
-                            if let Some(line_spans) = code_spans.first() {
-                                for (range, kind) in line_spans {
-                                    if let (Some(s), Some(e)) = (
-                                        text_start.checked_add(range.start),
-                                        text_start.checked_add(range.end),
-                                    ) && e <= text_end
-                                    {
-                                        spans.push((
-                                            s..e,
-                                            Attrs::new().family(Family::Monospace).color(
-                                                resolved_theme.highlight_color(*kind).to_glyphon(),
-                                            ),
-                                        ));
-                                    }
+                            for (range, kind) in line_spans {
+                                if let (Some(s), Some(e)) = (
+                                    text_start.checked_add(range.start),
+                                    text_start.checked_add(range.end),
+                                ) && e <= text_end
+                                {
+                                    spans.push((
+                                        s..e,
+                                        Attrs::new().family(Family::Monospace).color(
+                                            resolved_theme.highlight_color(*kind).to_glyphon(),
+                                        ),
+                                    ));
                                 }
                             }
                         } else if text_end > text_start {
@@ -4247,7 +4319,7 @@ impl GpuRenderer {
                             }
                             let color = if let Some(sev) = display_line.diagnostic {
                                 if sev == DiagnosticSeverity::Error {
-                                    ThemeColor::rgb(0xEF, 0x44, 0x44)
+                                    resolved_theme.diag_error
                                 } else {
                                     resolved_theme.accent
                                 }
@@ -4309,6 +4381,8 @@ impl GpuRenderer {
                     default_color: default_color.to_glyphon(),
                     custom_glyphs: &[],
                 });
+            } else {
+                self.hover_cache = None;
             }
 
             // Unsaved-changes confirm modal (flat surface card, 1px border, 2px top accent bar).

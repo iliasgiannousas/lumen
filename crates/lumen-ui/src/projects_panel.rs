@@ -119,6 +119,7 @@ pub struct ProjectRowView {
     pub text_origin_px: [f32; 2],
     pub delete_rect_px: [f32; 4],
     pub delete_text_origin_px: [f32; 2],
+    pub text_bounds_px: [i32; 4],
     pub accent_bar_rect_px: Option<[f32; 4]>,
 }
 
@@ -265,6 +266,16 @@ impl ProjectsPanelLayout {
                 None
             };
 
+            let text_right_px = (delete_rect_px[0] - (4.0 * scale).round())
+                .max(bar_x)
+                .round() as i32;
+            let text_bounds_px = [
+                bar_x.round() as i32,
+                row_y.round() as i32,
+                text_right_px,
+                (row_y + row_height_px).round() as i32,
+            ];
+
             rows.push(ProjectRowView {
                 index,
                 name: proj.name.clone(),
@@ -276,6 +287,7 @@ impl ProjectsPanelLayout {
                 text_origin_px: [bar_x + row_pad_x, row_y + text_v_pad_row],
                 delete_rect_px,
                 delete_text_origin_px,
+                text_bounds_px,
                 accent_bar_rect_px,
             });
         }
