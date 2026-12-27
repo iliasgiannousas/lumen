@@ -91,6 +91,13 @@ impl BufferManager {
         id
     }
 
+    pub fn new_document(&mut self, doc: Document) -> BufferId {
+        let id = self.alloc_id();
+        self.buffers.insert(id, doc);
+        self.order.push(id);
+        id
+    }
+
     pub fn close_buffer(&mut self, id: BufferId) -> Option<Document> {
         let doc = self.buffers.remove(&id)?;
         if let Some(pos) = self.order.iter().position(|&existing| existing == id) {

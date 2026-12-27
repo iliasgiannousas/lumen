@@ -64,8 +64,8 @@ impl ChooserLayout {
 
         let max_card_w = (pw - 24.0 * scale).max(0.0);
         let max_card_h = (ph - 24.0 * scale).max(0.0);
-        let card_w = (320.0 * scale).min(max_card_w);
-        let card_h = (176.0 * scale).min(max_card_h);
+        let card_w = (440.0 * scale).min(max_card_w);
+        let card_h = (188.0 * scale).min(max_card_h);
         let card_x = px + ((pw - card_w) * 0.5).max(0.0);
         let card_y = py + ((ph - card_h) * 0.5).max(0.0);
 

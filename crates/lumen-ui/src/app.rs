@@ -3396,6 +3396,90 @@ impl App {
         true
     }
 
+    fn format_keybindings_cheatsheet(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Lumen Keybindings & Quick Guide\n\n");
+        out.push_str(
+            "> Generated dynamically from your active keybindings (`keybindings.toml`).\n",
+        );
+        out.push_str("> Closing this tab will not prompt to save.\n\n");
+
+        out.push_str("## Quick Palette Prefixes (`Ctrl+P`)\n\n");
+        out.push_str("- *(no prefix)* — Fuzzy search files in workspace\n");
+        out.push_str("- `>` — Command Palette (`Ctrl+Shift+P`)\n");
+        out.push_str("- `:` — Go to Line (`42` or `42:8`)\n");
+        out.push_str("- `@` — Go to Symbol in File (`Ctrl+Shift+O`)\n\n");
+
+        out.push_str("## Getting Started Tips\n\n");
+        out.push_str("- **Drag & drop** files or folders onto the window to open them.\n");
+        out.push_str("- **Language Servers (LSP)** start lazily per language (`Ctrl+Shift+L`).\n");
+        out.push_str("- **Linux IME tip:** If `Ctrl+Space` is reserved by your desktop, run `LSP: Trigger Completion` from the Command Palette.\n");
+        out.push_str("- **Linux WM tip:** If `Alt+Click` drags windows instead of adding cursors, use `Ctrl+Alt+Up` / `Ctrl+Alt+Down`.\n");
+        out.push_str("- **Customize shortcuts:** Run `Config: Open keybindings.toml` (auto-reloads on `Ctrl+S`).\n\n");
+
+        out.push_str("## Commands & Active Shortcuts\n\n");
+        out.push_str("| Shortcut | Command | ID | Context |\n");
+        out.push_str("| --- | --- | --- | --- |\n");
+
+        for entry in lumen_core::builtin_commands() {
+            let shortcut = self
+                .keymap
+                .shortcut_hint_for(entry.id)
+                .or_else(|| entry.shortcut_hint.map(str::to_string))
+                .unwrap_or_else(|| "—".to_string());
+            let context = lumen_core::Keymap::default_context_for(entry.id);
+            let ctx_label = match context {
+                lumen_core::KeyContext::Global => "global",
+                lumen_core::KeyContext::Editor => "editor",
+                lumen_core::KeyContext::Sidebar => "sidebar",
+                lumen_core::KeyContext::Terminal => "terminal",
+                lumen_core::KeyContext::Palette => "palette",
+                lumen_core::KeyContext::Search => "search",
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | `{}` | `{}` |\n",
+                shortcut,
+                entry.label,
+                entry.id.as_str(),
+                ctx_label
+            ));
+        }
+
+        if !self.keymap_warnings.is_empty() {
+            out.push_str("\n## Keybinding Warnings\n\n");
+            for w in &self.keymap_warnings {
+                out.push_str(&format!("- {w}\n"));
+            }
+        }
+
+        out
+    }
+
+    fn open_keybindings_cheatsheet(&mut self) {
+        if self.active_code_pane_id().is_none() {
+            let _ = self.choose_workspace_pane_kind(0);
+        }
+        let markdown = self.format_keybindings_cheatsheet();
+        let doc = Document::from_text_with_language(&markdown, lumen_core::Language::Markdown);
+        self.save_active_pane_view_state();
+        let replace_empty = self.is_default_empty_untitled_pane();
+        let new_id = self.buffers.new_document(doc);
+        if let Some(pane) = self.active_code_pane_mut() {
+            if replace_empty {
+                let old_id = pane.active_buffer_id();
+                pane.tabs[0] = new_id;
+                pane.active_tab = 0;
+                self.buffers.close_buffer(old_id);
+            } else {
+                pane.open_or_focus_tab(new_id);
+            }
+        }
+        self.focus_target = FocusTarget::Editor;
+        self.restore_active_pane_view_state();
+        self.after_tab_changed();
+        self.set_status_flash("Opened Keybindings Cheatsheet", Duration::from_secs(3));
+    }
+
     fn new_untitled_tab(&mut self) {
         self.save_active_pane_view_state();
         let new_id = self.buffers.new_untitled();
@@ -7325,6 +7409,9 @@ impl App {
                 self.update_palette_rows_limit();
                 self.palette
                     .open(PaletteMode::Themes, &mut self.workspace_index);
+            }
+            CommandId::HelpShowKeybindings => {
+                self.open_keybindings_cheatsheet();
             }
             CommandId::AppQuit => {
                 let _ = self.request_quit();

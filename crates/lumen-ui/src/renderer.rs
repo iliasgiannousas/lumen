@@ -875,6 +875,12 @@ impl GpuRenderer {
                     lsp_status,
                     trailing,
                 );
+                if trailing.is_none()
+                    && matches!(lsp_status, LspStatus::Off)
+                    && lumen_lsp::server_kind_for_language(active_doc.language()).is_some()
+                {
+                    text.push_str(" (Ctrl+Shift+L)");
+                }
                 if code_actions_supported {
                     let cursor_line = active_doc.line_col().0;
                     if panes[active_pane_idx]
@@ -898,6 +904,11 @@ impl GpuRenderer {
                 }
                 if let Some(flash) = status_flash {
                     parts.push(flash.to_string());
+                } else if matches!(focus_target, FocusTarget::PaneChooser) {
+                    parts.push(
+                        "Ctrl+P Open | Ctrl+Shift+P Commands | Ctrl+B Files | Drag & drop to open"
+                            .to_string(),
+                    );
                 }
                 parts.join(" | ")
             };
@@ -2103,7 +2114,7 @@ impl GpuRenderer {
                     );
                 } else {
                     cb.title_buffer
-                        .set_text("New Split", &title_attrs, Shaping::Advanced, None);
+                        .set_text("Lumen", &title_attrs, Shaping::Advanced, None);
                 }
                 cb.title_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -2143,12 +2154,13 @@ impl GpuRenderer {
                 let hint_w = (cl.hint_rect_px[2] / scale).max(1.0);
                 cb.hint_buffer
                     .set_size(Some(hint_w), Some(LINE_HEIGHT_LOGICAL));
-                cb.hint_buffer.set_text(
-                    "1 / 2 or Click  •  Esc to close",
-                    &hint_attrs,
-                    Shaping::Advanced,
-                    None,
-                );
+                let hint_text = if chooser.pane_number.is_some() {
+                    "1 / 2 or Click  •  Esc to close"
+                } else {
+                    "Ctrl+P Open  •  Ctrl+Shift+P Commands  •  Ctrl+B Files  •  Drag & drop"
+                };
+                cb.hint_buffer
+                    .set_text(hint_text, &hint_attrs, Shaping::Advanced, None);
                 cb.hint_buffer
                     .shape_until_scroll(&mut self.font_system, false);
 

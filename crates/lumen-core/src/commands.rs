@@ -77,6 +77,7 @@ pub enum CommandId {
     ConfigReloadKeybindings,
     ConfigShowKeybindingWarnings,
     ThemeSelectColorTheme,
+    HelpShowKeybindings,
     AppQuit,
 }
 
@@ -154,6 +155,7 @@ impl CommandId {
         Self::ConfigReloadKeybindings,
         Self::ConfigShowKeybindingWarnings,
         Self::ThemeSelectColorTheme,
+        Self::HelpShowKeybindings,
         Self::AppQuit,
     ];
 
@@ -231,6 +233,7 @@ impl CommandId {
             Self::ConfigReloadKeybindings => "config.reload_keybindings",
             Self::ConfigShowKeybindingWarnings => "config.show_keybinding_warnings",
             Self::ThemeSelectColorTheme => "theme.select_color_theme",
+            Self::HelpShowKeybindings => "help.show_keybindings",
             Self::AppQuit => "app.quit",
         }
     }
@@ -310,6 +313,7 @@ impl CommandId {
             "config.reload_keybindings" => Some(Self::ConfigReloadKeybindings),
             "config.show_keybinding_warnings" => Some(Self::ConfigShowKeybindingWarnings),
             "theme.select_color_theme" => Some(Self::ThemeSelectColorTheme),
+            "help.show_keybindings" => Some(Self::HelpShowKeybindings),
             "app.quit" => Some(Self::AppQuit),
             _ => None,
         }
@@ -329,7 +333,7 @@ pub struct CommandMatch {
     pub score: u32,
 }
 
-const BUILTIN_COMMANDS: [CommandEntry; 73] = [
+const BUILTIN_COMMANDS: [CommandEntry; 74] = [
     CommandEntry {
         id: CommandId::FileSave,
         label: "File: Save",
@@ -688,6 +692,11 @@ const BUILTIN_COMMANDS: [CommandEntry; 73] = [
     CommandEntry {
         id: CommandId::ThemeSelectColorTheme,
         label: "Theme: Select Color Theme...",
+        shortcut_hint: None,
+    },
+    CommandEntry {
+        id: CommandId::HelpShowKeybindings,
+        label: "Help: Show Keybindings Cheatsheet",
         shortcut_hint: None,
     },
     CommandEntry {
