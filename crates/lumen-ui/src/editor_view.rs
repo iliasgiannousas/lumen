@@ -26,6 +26,125 @@ pub const TERMINAL_MIN_HEIGHT_LOGICAL: f32 = 100.0;
 pub const TERMINAL_MAX_HEIGHT_RATIO: f32 = 0.55;
 pub const TERMINAL_HEADER_HEIGHT_LOGICAL: f32 = 24.0;
 pub const TERMINAL_RESIZE_HANDLE_LOGICAL: f32 = 4.0;
+pub const EDITOR_SCROLLBAR_WIDTH_LOGICAL: f32 = 8.0;
+pub const EDITOR_SCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
+pub const EDITOR_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 28.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorScrollbarLayout {
+    pub track_rect_px: [f32; 4],
+    pub thumb_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+    pub scroll_y_logical: f32,
+    pub max_scroll_logical: f32,
+}
+
+impl EditorScrollbarLayout {
+    pub fn track_rect(editor_rect_px: [f32; 4], scale_factor: f32) -> Option<[f32; 4]> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let [ex, ey, ew, eh] = editor_rect_px;
+        if !ex.is_finite() || !ey.is_finite() || !ew.is_finite() || !eh.is_finite() {
+            return None;
+        }
+        let margin_px = (EDITOR_SCROLLBAR_MARGIN_LOGICAL * scale).round();
+        let track_w_px = (EDITOR_SCROLLBAR_WIDTH_LOGICAL * scale).round().max(6.0);
+        let track_h_px = (eh - 2.0 * margin_px).max(0.0);
+        if ew < track_w_px + 2.0 * margin_px || track_h_px < 4.0 {
+            return None;
+        }
+
+        let track_x_px = ex + ew - track_w_px - margin_px;
+        let track_y_px = ey + margin_px;
+        Some([track_x_px, track_y_px, track_w_px, track_h_px])
+    }
+
+    pub fn compute(
+        editor_rect_px: [f32; 4],
+        scroll_y_logical: f32,
+        max_scroll_logical: f32,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        if !max_scroll_logical.is_finite() || max_scroll_logical <= f32::EPSILON {
+            return None;
+        }
+        let [ex, ey, ew, eh] = editor_rect_px;
+        let editor_h_logical = eh / scale;
+        if !editor_h_logical.is_finite() || editor_h_logical <= 0.0 {
+            return None;
+        }
+        let [track_x_px, track_y_px, track_w_px, track_h_px] =
+            Self::track_rect(editor_rect_px, scale)?;
+        let hit_pad_px = (4.0 * scale).round();
+        let hit_x_px = (track_x_px - hit_pad_px).max(ex);
+        let hit_w_px = (ex + ew - hit_x_px).max(0.0);
+
+        let content_h_logical = editor_h_logical + max_scroll_logical;
+        let min_thumb_h_px = (EDITOR_SCROLLBAR_MIN_THUMB_LOGICAL * scale)
+            .round()
+            .min(track_h_px);
+        let raw_thumb_h_px = (editor_h_logical / content_h_logical) * track_h_px;
+        let thumb_h_px = raw_thumb_h_px.clamp(min_thumb_h_px, track_h_px);
+        let max_travel_px = (track_h_px - thumb_h_px).max(0.0);
+
+        let clamped_scroll = if scroll_y_logical.is_finite() {
+            scroll_y_logical.clamp(0.0, max_scroll_logical)
+        } else {
+            0.0
+        };
+        let top_ratio = (clamped_scroll / max_scroll_logical).clamp(0.0, 1.0);
+        let thumb_y_px = track_y_px + top_ratio * max_travel_px;
+
+        Some(Self {
+            track_rect_px: [track_x_px, track_y_px, track_w_px, track_h_px],
+            thumb_rect_px: [track_x_px, thumb_y_px, track_w_px, thumb_h_px],
+            hit_rect_px: [hit_x_px, ey, hit_w_px, eh],
+            scroll_y_logical: clamped_scroll,
+            max_scroll_logical,
+        })
+    }
+
+    pub fn hit_test_track(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [hx, hy, hw, hh] = self.hit_rect_px;
+        x_px >= hx && x_px < hx + hw && y_px >= hy && y_px < hy + hh
+    }
+
+    pub fn hit_test_thumb(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [hx, _, hw, _] = self.hit_rect_px;
+        let [_, ty, _, th] = self.thumb_rect_px;
+        x_px >= hx && x_px < hx + hw && y_px >= ty && y_px < ty + th
+    }
+
+    pub fn scroll_y_for_thumb_top(&self, thumb_top_y_px: f32) -> f32 {
+        if !thumb_top_y_px.is_finite() || self.max_scroll_logical <= f32::EPSILON {
+            return 0.0;
+        }
+        let max_travel_px = (self.track_rect_px[3] - self.thumb_rect_px[3]).max(0.0);
+        if max_travel_px <= f32::EPSILON {
+            return 0.0;
+        }
+        let top_ratio = ((thumb_top_y_px - self.track_rect_px[1]) / max_travel_px).clamp(0.0, 1.0);
+        (top_ratio * self.max_scroll_logical).clamp(0.0, self.max_scroll_logical)
+    }
+
+    pub fn scroll_y_for_click(&self, y_px: f32) -> f32 {
+        self.scroll_y_for_thumb_top(y_px - self.thumb_rect_px[3] * 0.5)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusTarget {
@@ -2548,5 +2667,42 @@ mod tests {
         assert_eq!(layout.map_col(0, 11), (1, 5));
         assert_eq!(layout.map_col(1, 2), (2, 2));
         assert_eq!(layout.map_span(0, 4, 9), vec![(0, 4, 6), (1, 0, 3)]);
+    }
+
+    #[test]
+    fn editor_scrollbar_hidden_without_overflow_and_positions_thumb() {
+        let editor = [40.0, 28.0, 600.0, 200.0];
+        assert!(EditorScrollbarLayout::compute(editor, 0.0, 0.0, 1.0).is_none());
+        assert!(EditorScrollbarLayout::compute(editor, 0.0, -5.0, 1.0).is_none());
+        assert!(EditorScrollbarLayout::compute([0.0, 0.0, 6.0, 200.0], 0.0, 400.0, 1.0).is_none());
+        assert!(EditorScrollbarLayout::track_rect(editor, 1.0).is_some());
+
+        let top = EditorScrollbarLayout::compute(editor, 0.0, 800.0, 1.0).unwrap();
+        let mid = EditorScrollbarLayout::compute(editor, 400.0, 800.0, 1.0).unwrap();
+        let bot = EditorScrollbarLayout::compute(editor, 800.0, 800.0, 1.0).unwrap();
+        assert!(top.thumb_rect_px[1] < mid.thumb_rect_px[1]);
+        assert!(mid.thumb_rect_px[1] < bot.thumb_rect_px[1]);
+        assert!((top.thumb_rect_px[1] - top.track_rect_px[1]).abs() < 1e-4);
+        assert!(
+            ((bot.thumb_rect_px[1] + bot.thumb_rect_px[3])
+                - (bot.track_rect_px[1] + bot.track_rect_px[3]))
+                .abs()
+                < 1e-4
+        );
+
+        let cx = top.thumb_rect_px[0] + 2.0;
+        assert!(top.hit_test_track(cx, top.thumb_rect_px[1] + 2.0));
+        assert!(top.hit_test_thumb(cx, top.thumb_rect_px[1] + 2.0));
+        assert!(!top.hit_test_thumb(cx, bot.thumb_rect_px[1] + 2.0));
+        assert!(!top.hit_test_track(editor[0] + 10.0, editor[1] + 10.0));
+
+        assert!((mid.scroll_y_for_thumb_top(top.track_rect_px[1]) - 0.0).abs() < 1e-3);
+        let max_top = bot.track_rect_px[1] + bot.track_rect_px[3] - bot.thumb_rect_px[3];
+        assert!((mid.scroll_y_for_thumb_top(max_top) - 800.0).abs() < 1e-3);
+        assert!(
+            (mid.scroll_y_for_click(mid.thumb_rect_px[1] + mid.thumb_rect_px[3] * 0.5) - 400.0)
+                .abs()
+                < 1e-3
+        );
     }
 }

@@ -28,7 +28,8 @@ use lumen_ui::completion_popup::{CompletionPopupLayout, CompletionPopupState};
 use lumen_ui::confirm_modal::{ConfirmModalState, PendingConfirmAction};
 use lumen_ui::drag_overlay::DragOverlayState;
 use lumen_ui::editor_view::{
-    ChooserLayout, EditorView, FocusTarget, LayoutMetrics, LspStatus, PaneRect, TOP_PAD_LOGICAL,
+    ChooserLayout, EditorScrollbarLayout, EditorView, FocusTarget, LayoutMetrics, LspStatus,
+    PaneRect, TOP_PAD_LOGICAL,
 };
 use lumen_ui::hover_tooltip::{HoverDiagnosticHeader, HoverTooltipLayout, HoverTooltipState};
 use lumen_ui::palette::{PaletteAction, PaletteMode, PaletteState};
@@ -963,6 +964,12 @@ struct TerminalScrollbarDrag {
     thumb_grab_offset_px: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EditorScrollbarDrag {
+    pane_id: u64,
+    thumb_grab_offset_px: f32,
+}
+
 pub struct TerminalPaneState {
     id: u64,
     session: TerminalSession,
@@ -1098,6 +1105,8 @@ pub struct App {
     last_terminal_divider_pos_px: Option<i32>,
     terminal_selecting: bool,
     terminal_scrollbar_drag: Option<TerminalScrollbarDrag>,
+    editor_scrollbar_drag: Option<EditorScrollbarDrag>,
+    editor_scrollbar_hover_pane: Option<u64>,
     terminal_scroll_pixel_accum: f32,
     terminal_wakeup_pending: Arc<AtomicBool>,
     terminal_cell_w_logical: Option<f32>,
@@ -1386,6 +1395,8 @@ impl App {
             last_terminal_divider_pos_px: None,
             terminal_selecting: false,
             terminal_scrollbar_drag: None,
+            editor_scrollbar_drag: None,
+            editor_scrollbar_hover_pane: None,
             terminal_scroll_pixel_accum: 0.0,
             terminal_wakeup_pending: Arc::new(AtomicBool::new(false)),
             terminal_cell_w_logical: None,
@@ -3097,6 +3108,8 @@ impl App {
         use winit::window::CursorIcon;
         let icon = if self.sidebar_resizing || self.split_dragging {
             CursorIcon::ColResize
+        } else if self.editor_scrollbar_drag.is_some() {
+            CursorIcon::Default
         } else if self.terminal_resizing {
             CursorIcon::RowResize
         } else if let Some((_, axis, _)) = &self.terminal_split_drag {
@@ -3127,6 +3140,8 @@ impl App {
                         lumen_core::SplitAxis::Vertical => CursorIcon::ColResize,
                         lumen_core::SplitAxis::Horizontal => CursorIcon::RowResize,
                     }
+                } else if self.editor_scrollbar_hover_pane.is_some() {
+                    CursorIcon::Default
                 } else if ws_leaves.iter().any(|leaf| {
                     let [lx, ly, lw, lh] = leaf.rect_px;
                     xf >= lx && xf < lx + lw && yf >= ly && yf < ly + lh
@@ -9202,6 +9217,28 @@ impl App {
             }
             return false;
         }
+        if let Some(drag) = self.editor_scrollbar_drag {
+            let scale = self.current_layout_metrics().scale_factor;
+            let yf = y as f32;
+            if let Some(pane_rect) = self.code_pane_rect_for_id(drag.pane_id) {
+                let total_lines = self.active_doc().len_lines();
+                let max_scroll = self.editor_view.max_scroll_logical_for_height(
+                    self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                    total_lines,
+                );
+                let cur_scroll = self.get_active_scroll_y();
+                if let Some(sb) =
+                    EditorScrollbarLayout::compute(pane_rect.editor, cur_scroll, max_scroll, scale)
+                {
+                    let new_scroll = sb.scroll_y_for_thumb_top(yf - drag.thumb_grab_offset_px);
+                    if (new_scroll - cur_scroll).abs() > 0.01 {
+                        self.set_active_scroll_y(new_scroll);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         if let Some(drag) = self.terminal_scrollbar_drag {
             let scale = self.current_layout_metrics().scale_factor;
             let yf = y as f32;
@@ -9360,10 +9397,34 @@ impl App {
             || self.split_dragging
             || self.terminal_selecting
             || self.terminal_scrollbar_drag.is_some()
+            || self.editor_scrollbar_drag.is_some()
         {
             return false;
         }
-        self.update_hover_target_for_cursor(x, y)
+        let next_hover = {
+            let xf = x as f32;
+            let yf = y as f32;
+            let scale = self.current_layout_metrics().scale_factor;
+            let (ws_leaves, _) = self.workspace_layout_computed();
+            ws_leaves.iter().find_map(|leaf| {
+                let Some(WorkspacePaneKind::Code(code)) = self.workspace_panes.get(&leaf.pane_id)
+                else {
+                    return None;
+                };
+                let pane_rect = self.code_pane_rect_for_id(leaf.pane_id)?;
+                let buf_id = code.active_buffer_id();
+                let doc = self.buffers.get(buf_id)?;
+                let max_scroll = self.editor_view.max_scroll_logical_for_height(
+                    self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                    doc.len_lines(),
+                );
+                let sb = EditorScrollbarLayout::compute(pane_rect.editor, 0.0, max_scroll, scale)?;
+                sb.hit_test_track(xf, yf).then_some(leaf.pane_id)
+            })
+        };
+        let hover_changed = next_hover != self.editor_scrollbar_hover_pane;
+        self.editor_scrollbar_hover_pane = next_hover;
+        self.update_hover_target_for_cursor(x, y) || hover_changed
     }
 
     fn handle_left_mouse_press(&mut self) -> bool {
@@ -9915,6 +9976,56 @@ impl App {
                     let Some(pane_rect) = self.code_pane_rect_for_id(pane_id) else {
                         return false;
                     };
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    let [ex, ey, ew, eh] = pane_rect.editor;
+                    if xf >= ex && xf < ex + ew && yf >= ey && yf < ey + eh {
+                        let buf_id = match self.workspace_panes.get(&pane_id) {
+                            Some(WorkspacePaneKind::Code(c)) => c.active_buffer_id(),
+                            _ => return false,
+                        };
+                        if let Some(doc) = self.buffers.get(buf_id) {
+                            let max_scroll = self.editor_view.max_scroll_logical_for_height(
+                                self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                                doc.len_lines(),
+                            );
+                            let cur_scroll = if pane_id == self.workspace_focused_pane_id {
+                                self.get_active_scroll_y()
+                            } else {
+                                self.workspace_panes
+                                    .get(&pane_id)
+                                    .and_then(|k| match k {
+                                        WorkspacePaneKind::Code(c) => {
+                                            c.view_states.get(&buf_id).map(|vs| vs.scroll_y)
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0.0)
+                            };
+                            if let Some(sb) = EditorScrollbarLayout::compute(
+                                pane_rect.editor,
+                                cur_scroll,
+                                max_scroll,
+                                metrics.scale_factor,
+                            ) && sb.hit_test_track(xf, yf)
+                            {
+                                self.focus_workspace_pane_id(pane_id);
+                                let grab_offset = if sb.hit_test_thumb(xf, yf) {
+                                    yf - sb.thumb_rect_px[1]
+                                } else {
+                                    let new_scroll = sb.scroll_y_for_click(yf);
+                                    self.set_active_scroll_y(new_scroll);
+                                    sb.thumb_rect_px[3] * 0.5
+                                };
+                                self.editor_scrollbar_drag = Some(EditorScrollbarDrag {
+                                    pane_id,
+                                    thumb_grab_offset_px: grab_offset,
+                                });
+                                self.editor_scrollbar_hover_pane = Some(pane_id);
+                                return true;
+                            }
+                        }
+                    }
                     let pane_was_active = pane_id == self.workspace_focused_pane_id
                         && self.focus_target == FocusTarget::Editor;
                     let prev_cursor_line = if pane_was_active {
@@ -10020,6 +10131,9 @@ impl App {
             redraw = true;
         }
         if self.terminal_scrollbar_drag.take().is_some() {
+            redraw = true;
+        }
+        if self.editor_scrollbar_drag.take().is_some() {
             redraw = true;
         }
         if self.terminal_selecting {
@@ -10892,12 +11006,24 @@ impl ApplicationHandler<LumenEvent> for App {
                             pane_primaries.push(primary_index);
                             pane_diags.push(diags);
                             pane_markers.push(markers);
+                            let max_scroll_logical =
+                                self.editor_view.max_scroll_logical_for_height(
+                                    self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                                    doc.len_lines(),
+                                );
+                            let sb_hovered = self.editor_scrollbar_hover_pane == Some(leaf.pane_id);
+                            let sb_dragging = self
+                                .editor_scrollbar_drag
+                                .is_some_and(|d| d.pane_id == leaf.pane_id);
                             pane_meta.push((
                                 scroll_y,
                                 cursor_char,
                                 selection_anchor,
                                 show_search_highlights,
                                 is_active,
+                                max_scroll_logical,
+                                sb_hovered,
+                                sb_dragging,
                             ));
                         }
                         Some(WorkspacePaneKind::Chooser {
@@ -10938,6 +11064,9 @@ impl ApplicationHandler<LumenEvent> for App {
                         is_active_pane: pane_meta[idx].4,
                         pane_number: pane_numbers[idx],
                         buffer_id: pane_buffer_ids[idx],
+                        max_scroll_logical: pane_meta[idx].5,
+                        scrollbar_hovered: pane_meta[idx].6,
+                        scrollbar_dragging: pane_meta[idx].7,
                     })
                     .collect();
 
@@ -12196,6 +12325,8 @@ impl App {
             last_terminal_divider_pos_px: None,
             terminal_selecting: false,
             terminal_scrollbar_drag: None,
+            editor_scrollbar_drag: None,
+            editor_scrollbar_hover_pane: None,
             terminal_scroll_pixel_accum: 0.0,
             terminal_wakeup_pending: Arc::new(AtomicBool::new(false)),
             terminal_cell_w_logical: None,

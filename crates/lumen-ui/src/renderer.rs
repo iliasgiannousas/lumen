@@ -22,10 +22,10 @@ use lumen_ui::completion_popup::CompletionPopupState;
 use lumen_ui::confirm_modal::{ConfirmModalLayout, ConfirmModalState};
 use lumen_ui::drag_overlay::{DragOverlayLayout, DragOverlayState};
 use lumen_ui::editor_view::{
-    self, ChooserLayout, EditorView, FONT_SIZE_LOGICAL, FocusTarget, GUTTER_DIFF_BAR_W_LOGICAL,
-    GUTTER_DIFF_DELETE_TICK_H_LOGICAL, GUTTER_DIFF_DELETE_TICK_W_LOGICAL, GUTTER_PAD_X_LOGICAL,
-    LINE_HEIGHT_LOGICAL, LayoutMetrics, LspStatus, PaneRect, SCROLL_BUFFER_LINES,
-    STATUS_TEXT_PAD_X_LOGICAL, TOP_PAD_LOGICAL,
+    self, ChooserLayout, EditorScrollbarLayout, EditorView, FONT_SIZE_LOGICAL, FocusTarget,
+    GUTTER_DIFF_BAR_W_LOGICAL, GUTTER_DIFF_DELETE_TICK_H_LOGICAL,
+    GUTTER_DIFF_DELETE_TICK_W_LOGICAL, GUTTER_PAD_X_LOGICAL, LINE_HEIGHT_LOGICAL, LayoutMetrics,
+    LspStatus, PaneRect, SCROLL_BUFFER_LINES, STATUS_TEXT_PAD_X_LOGICAL, TOP_PAD_LOGICAL,
 };
 use lumen_ui::hover_tooltip::{HoverDisplayLine, HoverInlineStyle, HoverTooltipState};
 use lumen_ui::palette::{PaletteMode, PaletteState};
@@ -66,6 +66,9 @@ pub struct PaneRenderInput<'a> {
     pub pane_number: Option<usize>,
     #[allow(dead_code)]
     pub buffer_id: u64,
+    pub max_scroll_logical: f32,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
 }
 
 pub struct TerminalRenderInput<'a> {
@@ -1977,6 +1980,74 @@ impl GpuRenderer {
                     2.0,
                 ) {
                     quads.push(QuadInstance::new(caret_rect, caret_color));
+                }
+            }
+
+            // Always-visible code editor scrollbar track and thumb.
+            let editor_sb_layout = EditorScrollbarLayout::compute(
+                pane_rect.editor,
+                input.scroll_y,
+                input.max_scroll_logical,
+                scale,
+            );
+            if let Some(track_rect) = editor_sb_layout
+                .map(|sb| sb.track_rect_px)
+                .or_else(|| EditorScrollbarLayout::track_rect(pane_rect.editor, scale))
+            {
+                let [ex, ey, _ew, eh] = pane_rect.editor;
+                let border_w = (1.0 * scale).round().max(1.0);
+                let sep_x = (track_rect[0] - (2.0 * scale).round()).max(ex);
+                let track_color = ThemeColor::rgba(
+                    resolved_theme.text_muted.r,
+                    resolved_theme.text_muted.g,
+                    resolved_theme.text_muted.b,
+                    56,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                let sep_color = ThemeColor::rgba(
+                    resolved_theme.border.r,
+                    resolved_theme.border.g,
+                    resolved_theme.border.b,
+                    200,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                quads.push(QuadInstance::new([sep_x, ey, border_w, eh], sep_color));
+                quads.push(QuadInstance::new(track_rect, track_color));
+
+                if let Some(sb) = editor_sb_layout {
+                    let thumb_color = if input.scrollbar_dragging {
+                        ThemeColor::rgba(
+                            resolved_theme.accent.r,
+                            resolved_theme.accent.g,
+                            resolved_theme.accent.b,
+                            245,
+                        )
+                    } else if input.scrollbar_hovered {
+                        ThemeColor::rgba(
+                            resolved_theme.text_primary.r,
+                            resolved_theme.text_primary.g,
+                            resolved_theme.text_primary.b,
+                            225,
+                        )
+                    } else {
+                        ThemeColor::rgba(
+                            resolved_theme.text_secondary.r,
+                            resolved_theme.text_secondary.g,
+                            resolved_theme.text_secondary.b,
+                            195,
+                        )
+                    }
+                    .to_gpu_rgba(self.surface_is_srgb);
+                    quads.push(QuadInstance::new(sb.thumb_rect_px, thumb_color));
+                } else {
+                    let idle_thumb_color = ThemeColor::rgba(
+                        resolved_theme.text_muted.r,
+                        resolved_theme.text_muted.g,
+                        resolved_theme.text_muted.b,
+                        72,
+                    )
+                    .to_gpu_rgba(self.surface_is_srgb);
+                    quads.push(QuadInstance::new(track_rect, idle_thumb_color));
                 }
             }
 
