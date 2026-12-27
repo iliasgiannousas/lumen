@@ -278,20 +278,39 @@ impl UndoHistory {
         false
     }
 
-    pub fn undo(&mut self) -> Option<Transaction> {
+    pub fn take_for_undo(&mut self) -> Option<Transaction> {
         let tx = self.undo_stack.pop_back()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(Self::tx_bytes(&tx));
         self.current_revision = tx.rev_before;
         self.coalesce_allowed = false;
+        Some(tx)
+    }
+
+    pub fn finish_undo(&mut self, tx: Transaction) {
+        self.redo_stack.push(tx);
+    }
+
+    pub fn undo(&mut self) -> Option<Transaction> {
+        let tx = self.take_for_undo()?;
         self.redo_stack.push(tx.clone());
         Some(tx)
     }
 
-    pub fn redo(&mut self) -> Option<Transaction> {
+    pub fn take_for_redo(&mut self) -> Option<Transaction> {
         let tx = self.redo_stack.pop()?;
         self.undo_bytes += Self::tx_bytes(&tx);
         self.current_revision = tx.rev_after;
         self.coalesce_allowed = false;
+        Some(tx)
+    }
+
+    pub fn finish_redo(&mut self, tx: Transaction) {
+        self.undo_stack.push_back(tx);
+        self.evict();
+    }
+
+    pub fn redo(&mut self) -> Option<Transaction> {
+        let tx = self.take_for_redo()?;
         self.undo_stack.push_back(tx.clone());
         self.evict();
         Some(tx)

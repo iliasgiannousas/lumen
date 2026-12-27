@@ -1027,7 +1027,7 @@ impl Document {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(tx) = self.undo_history.undo() else {
+        let Some(tx) = self.undo_history.take_for_undo() else {
             return false;
         };
         for op in tx.ops.iter().rev() {
@@ -1052,12 +1052,13 @@ impl Document {
             self.selection_anchor = tx.selection_before.map(|a| a.min(len));
             self.commit_single(self.cursor_char, self.selection_anchor);
         }
+        self.undo_history.finish_undo(tx);
         self.dirty = self.undo_history.is_dirty();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(tx) = self.undo_history.redo() else {
+        let Some(tx) = self.undo_history.take_for_redo() else {
             return false;
         };
         for op in &tx.ops {
@@ -1082,6 +1083,7 @@ impl Document {
             self.selection_anchor = tx.selection_after.map(|a| a.min(len));
             self.commit_single(self.cursor_char, self.selection_anchor);
         }
+        self.undo_history.finish_redo(tx);
         self.dirty = self.undo_history.is_dirty();
         true
     }
@@ -1327,28 +1329,6 @@ impl Document {
         Some((start, end))
     }
 
-    fn full_text_char_find(&self, needle: &str, from_char: usize) -> Option<(usize, usize)> {
-        if needle.is_empty() {
-            return None;
-        }
-        let text = self.rope.to_string();
-        let total_chars = text.chars().count();
-        let from_char = from_char.min(total_chars);
-        let start_byte = if from_char == 0 {
-            0
-        } else {
-            text.char_indices()
-                .nth(from_char)
-                .map(|(b, _)| b)
-                .unwrap_or(text.len())
-        };
-        let rel_byte = text[start_byte..].find(needle)?;
-        let match_byte = start_byte + rel_byte;
-        let start = text[..match_byte].chars().count();
-        let len = needle.chars().count();
-        Some((start, start + len))
-    }
-
     pub fn select_next_occurrence(&mut self) -> bool {
         if self.selections.len() >= MAX_CURSORS {
             return false;
@@ -1377,15 +1357,36 @@ impl Document {
         }
         let (pstart, pend) = primary.range();
         let needle = self.rope.slice(pstart..pend).to_string();
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_chars = needle.chars().count();
         let total = self.rope.len_chars();
-        for (bound_start, bound_end) in [(pend, total), (0, pstart)] {
-            let mut search_from = bound_start;
-            while search_from < bound_end {
-                let Some((abs_start, abs_end)) = self.full_text_char_find(&needle, search_from)
-                else {
+        let text = self.rope.to_string();
+        let pstart_byte = self.rope.char_to_byte(pstart);
+        let pend_byte = self.rope.char_to_byte(pend);
+        for (bound_start_byte, bound_end_byte, mut char_pos) in
+            [(pend_byte, text.len(), pend), (0, pstart_byte, 0)]
+        {
+            let mut byte_pos = bound_start_byte;
+            while byte_pos < bound_end_byte {
+                let Some(rel) = text[byte_pos..bound_end_byte].find(&needle) else {
                     break;
                 };
-                if abs_start < bound_start || abs_end > bound_end {
+                let match_byte = byte_pos + rel;
+                if !text.is_char_boundary(match_byte) {
+                    let next_byte = match_byte + 1;
+                    let mut safe = next_byte;
+                    while safe < bound_end_byte && !text.is_char_boundary(safe) {
+                        safe += 1;
+                    }
+                    char_pos += text[byte_pos..safe].chars().count();
+                    byte_pos = safe;
+                    continue;
+                }
+                let abs_start = char_pos + text[byte_pos..match_byte].chars().count();
+                let abs_end = abs_start + needle_chars;
+                if abs_end > total {
                     break;
                 }
                 let already = self.selections.iter().any(|s| {
@@ -1406,7 +1407,12 @@ impl Document {
                     self.undo_history.break_coalesce();
                     return true;
                 }
-                search_from = abs_start + 1;
+                let mut next_byte = match_byte + 1;
+                while next_byte < bound_end_byte && !text.is_char_boundary(next_byte) {
+                    next_byte += 1;
+                }
+                char_pos = abs_start + text[match_byte..next_byte].chars().count();
+                byte_pos = next_byte;
             }
         }
         false
@@ -1427,22 +1433,30 @@ impl Document {
         if needle.is_empty() {
             return 0;
         }
+        let needle_chars = needle.chars().count();
         let text = self.rope.to_string();
         let mut matches: Vec<(usize, usize)> = Vec::new();
         let mut byte_pos = 0usize;
+        let mut char_pos = 0usize;
         while matches.len() < cap && byte_pos <= text.len() {
             let Some(rel) = text[byte_pos..].find(&needle) else {
                 break;
             };
             let start_byte = byte_pos + rel;
             if !text.is_char_boundary(start_byte) {
-                byte_pos = start_byte + 1;
+                let mut safe = start_byte + 1;
+                while safe < text.len() && !text.is_char_boundary(safe) {
+                    safe += 1;
+                }
+                char_pos += text[byte_pos..safe].chars().count();
+                byte_pos = safe;
                 continue;
             }
-            let start_char = text[..start_byte].chars().count();
-            let end_char = start_char + needle.chars().count();
+            let start_char = char_pos + text[byte_pos..start_byte].chars().count();
+            let end_char = start_char + needle_chars;
             matches.push((start_char, end_char));
             byte_pos = start_byte + needle.len();
+            char_pos = end_char;
         }
         if matches.is_empty() {
             return 0;
@@ -1955,20 +1969,9 @@ pub fn normalize_line_endings(s: &str) -> String {
 
 fn rope_point_at_byte(rope: &Rope, byte_idx: usize) -> Point {
     let clamped = byte_idx.min(rope.len_bytes());
-    let mut row = 0usize;
-    let mut last_nl_offset = 0usize;
-    let mut pos = 0usize;
-    for chunk in rope.byte_slice(..clamped).chunks() {
-        let bytes = chunk.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' {
-                row += 1;
-                last_nl_offset = pos + i + 1;
-            }
-        }
-        pos += bytes.len();
-    }
-    Point::new(row, clamped - last_nl_offset)
+    let row = rope.byte_to_line(clamped);
+    let line_start_byte = rope.line_to_byte(row);
+    Point::new(row, clamped - line_start_byte)
 }
 
 fn advance_point(mut pt: Point, bytes: &[u8]) -> Point {

@@ -398,6 +398,76 @@ impl PaletteState {
         }
     }
 
+    pub fn hit_test_row(
+        &self,
+        layout: &PaletteLayout,
+        x_px: f32,
+        y_px: f32,
+        max_rows: usize,
+    ) -> Option<usize> {
+        let count = self.match_count();
+        if count == 0 || max_rows == 0 {
+            return None;
+        }
+        let [px, _py, pw, _ph] = layout.panel_rect_px;
+        if x_px < px || x_px >= px + pw {
+            return None;
+        }
+        let list_y = layout.list_origin_px[1];
+        let row_h = layout.list_row_height_px.max(1.0);
+        if y_px < list_y {
+            return None;
+        }
+        let rel_row = ((y_px - list_y) / row_h).floor() as usize;
+        let displayed = count.min(max_rows);
+        if rel_row >= displayed {
+            return None;
+        }
+        let scroll = self.effective_scroll_offset(count, max_rows);
+        let idx = scroll + rel_row;
+        (idx < count).then_some(idx)
+    }
+
+    pub fn select_index(&mut self, idx: usize) -> PaletteAction {
+        let count = self.match_count();
+        if count == 0 || idx >= count {
+            return PaletteAction::None;
+        }
+        self.selected = idx;
+        self.ensure_selected_in_view(self.visible_rows_limit);
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
+        }
+        PaletteAction::Redraw
+    }
+
+    pub fn scroll_selection_by(&mut self, delta: isize) -> PaletteAction {
+        let count = self.match_count();
+        if count == 0 || delta == 0 {
+            return PaletteAction::None;
+        }
+        let next = if delta < 0 {
+            self.selected.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected
+                .saturating_add(delta as usize)
+                .min(count.saturating_sub(1))
+        };
+        if next == self.selected {
+            return PaletteAction::None;
+        }
+        self.selected = next;
+        self.ensure_selected_in_view(self.visible_rows_limit);
+        if self.mode == PaletteMode::Themes
+            && let Some(preset) = self.selected_theme()
+        {
+            return PaletteAction::PreviewTheme(preset.id);
+        }
+        PaletteAction::Redraw
+    }
+
     pub fn handle_move_up(&mut self) -> PaletteAction {
         if self.match_count() == 0 {
             return PaletteAction::None;

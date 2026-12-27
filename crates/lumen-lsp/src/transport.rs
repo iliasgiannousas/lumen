@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
@@ -20,13 +20,51 @@ pub fn write_message<W: Write>(writer: &mut W, json_bytes: &[u8]) -> io::Result<
     writer.flush()
 }
 
+fn read_header_line_buffered<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    line_buf.clear();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(false);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if line_buf.len() + pos > MAX_HEADER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP header line exceeds maximum length",
+                ));
+            }
+            line_buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(true);
+        }
+        let len = available.len();
+        if line_buf.len() + len > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "LSP header line exceeds maximum length",
+            ));
+        }
+        line_buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut content_length: Option<usize> = None;
     let mut any_header_bytes = false;
     let mut header_count = 0usize;
+    let mut line_buf = Vec::new();
 
     loop {
-        let mut line_buf = Vec::new();
+        line_buf.clear();
         let mut byte = [0u8; 1];
 
         loop {
@@ -58,49 +96,91 @@ pub fn read_message<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
             }
         }
 
-        let line = std::str::from_utf8(&line_buf).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "LSP header is not valid UTF-8")
-        })?;
-        let trimmed = line.strip_suffix('\r').unwrap_or(line);
-
-        if trimmed.is_empty() {
+        if parse_header_line(&line_buf, &mut header_count, &mut content_length)?.is_none() {
             break;
         }
+    }
 
-        header_count += 1;
-        if header_count > MAX_HEADER_COUNT {
+    let len = content_length.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+    })?;
+
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+fn parse_header_line(
+    line_buf: &[u8],
+    header_count: &mut usize,
+    content_length: &mut Option<usize>,
+) -> io::Result<Option<()>> {
+    let line = std::str::from_utf8(line_buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "LSP header is not valid UTF-8"))?;
+    let trimmed = line.strip_suffix('\r').unwrap_or(line);
+
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    *header_count += 1;
+    if *header_count > MAX_HEADER_COUNT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many LSP headers",
+        ));
+    }
+
+    let (name, value) = trimmed
+        .split_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed LSP header line"))?;
+
+    if name.trim().eq_ignore_ascii_case("content-length") {
+        let parsed = value.trim().parse::<usize>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or overflowing Content-Length header",
+            )
+        })?;
+        if parsed == 0 || parsed > MAX_MESSAGE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "too many LSP headers",
+                format!("Content-Length {parsed} out of allowed bounds"),
             ));
         }
+        if let Some(prev) = *content_length
+            && prev != parsed
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting Content-Length headers",
+            ));
+        }
+        *content_length = Some(parsed);
+    }
+    Ok(Some(()))
+}
 
-        let (name, value) = trimmed.split_once(':').ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "malformed LSP header line")
-        })?;
+pub fn read_message_buffered<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut content_length: Option<usize> = None;
+    let mut any_header_bytes = false;
+    let mut header_count = 0usize;
+    let mut line_buf = Vec::new();
 
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            let parsed = value.trim().parse::<usize>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid or overflowing Content-Length header",
-                )
-            })?;
-            if parsed == 0 || parsed > MAX_MESSAGE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Content-Length {parsed} out of allowed bounds"),
-                ));
+    loop {
+        if !read_header_line_buffered(reader, &mut line_buf)? {
+            if !any_header_bytes && line_buf.is_empty() {
+                return Ok(None);
             }
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "conflicting Content-Length headers",
-                ));
-            }
-            content_length = Some(parsed);
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading LSP headers",
+            ));
+        }
+        any_header_bytes = true;
+
+        if parse_header_line(&line_buf, &mut header_count, &mut content_length)?.is_none() {
+            break;
         }
     }
 

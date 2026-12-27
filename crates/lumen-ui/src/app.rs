@@ -1052,6 +1052,8 @@ pub struct App {
     last_click_time: Option<Instant>,
     last_click_char: Option<usize>,
     last_click_pane: Option<usize>,
+    last_click_count: u8,
+    last_cursor_icon: winit::window::CursorIcon,
     clipboard: Option<arboard::Clipboard>,
     lsp_manager: LspManager,
     lsp_ui: LspUiState,
@@ -1338,6 +1340,8 @@ impl App {
             last_click_time: None,
             last_click_char: None,
             last_click_pane: None,
+            last_click_count: 0,
+            last_cursor_icon: winit::window::CursorIcon::Default,
             clipboard: None,
             lsp_manager,
             lsp_ui: LspUiState::new(),
@@ -3029,6 +3033,118 @@ impl App {
             );
         }
         self.request_redraw();
+    }
+
+    fn apply_palette_action(&mut self, action: PaletteAction, prev_mode: PaletteMode) -> bool {
+        match action {
+            PaletteAction::GoToLine { line, col } => {
+                self.commit_goto_line(line, col);
+                true
+            }
+            PaletteAction::OpenSymbol { line, col_utf16 } => {
+                self.palette_symbols_buffer = None;
+                self.open_symbol_from_palette(line, col_utf16);
+                true
+            }
+            PaletteAction::OpenFile(path) => {
+                self.record_nav_origin();
+                self.open_document_path(&path, true);
+                self.focus_target = FocusTarget::Editor;
+                true
+            }
+            PaletteAction::ExecuteCommand(cmd) => {
+                self.execute_command(cmd);
+                true
+            }
+            PaletteAction::PreviewTheme(preset_id) => {
+                let theme = ResolvedTheme::from_preset_id(preset_id);
+                self.apply_resolved_theme(theme);
+                true
+            }
+            PaletteAction::CommitTheme(preset_id) => {
+                self.theme_preview_backup = None;
+                self.config.theme.preset = preset_id.to_string();
+                let (theme, _warnings) =
+                    ResolvedTheme::from_config_with_warnings(&self.config.theme);
+                self.apply_resolved_theme(theme);
+                self.persist_config_if_safe();
+                if let Some(info) = lumen_core::find_theme_preset(preset_id) {
+                    self.set_status_flash(
+                        format!("Theme: {}", info.display_name),
+                        Duration::from_secs(3),
+                    );
+                }
+                true
+            }
+            PaletteAction::RevertTheme => {
+                if let Some(backup) = self.theme_preview_backup.take() {
+                    self.apply_resolved_theme(backup);
+                }
+                true
+            }
+            PaletteAction::None => {
+                self.sync_palette_aux_state(prev_mode);
+                false
+            }
+            PaletteAction::Redraw | PaletteAction::Closed => {
+                self.sync_palette_aux_state(prev_mode);
+                true
+            }
+        }
+    }
+
+    fn update_cursor_icon(&mut self) {
+        use winit::window::CursorIcon;
+        let icon = if self.sidebar_resizing || self.split_dragging {
+            CursorIcon::ColResize
+        } else if self.terminal_resizing {
+            CursorIcon::RowResize
+        } else if let Some((_, axis, _)) = &self.terminal_split_drag {
+            match axis {
+                TerminalSplitAxis::Right => CursorIcon::ColResize,
+                TerminalSplitAxis::Down => CursorIcon::RowResize,
+            }
+        } else if self.confirm_modal.is_some()
+            || self.path_input.is_some()
+            || self.palette.is_open()
+        {
+            CursorIcon::Default
+        } else if let Some((x, y)) = self.cursor_pos_px {
+            let xf = x as f32;
+            let yf = y as f32;
+            let metrics = self.current_layout_metrics();
+            if metrics.contains_sidebar_resize_handle(xf, yf) {
+                CursorIcon::ColResize
+            } else if metrics.contains_terminal_resize_handle(xf, yf) {
+                CursorIcon::RowResize
+            } else {
+                let (ws_leaves, ws_dividers) = self.workspace_layout_computed();
+                if let Some(div) = ws_dividers.iter().find(|d| {
+                    let [dx, dy, dw, dh] = d.hit_rect_px;
+                    xf >= dx && xf < dx + dw && yf >= dy && yf < dy + dh
+                }) {
+                    match div.axis {
+                        lumen_core::SplitAxis::Vertical => CursorIcon::ColResize,
+                        lumen_core::SplitAxis::Horizontal => CursorIcon::RowResize,
+                    }
+                } else if ws_leaves.iter().any(|leaf| {
+                    let [lx, ly, lw, lh] = leaf.rect_px;
+                    xf >= lx && xf < lx + lw && yf >= ly && yf < ly + lh
+                }) {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                }
+            }
+        } else {
+            CursorIcon::Default
+        };
+        if icon != self.last_cursor_icon {
+            self.last_cursor_icon = icon;
+            if let Some(renderer) = &self.renderer {
+                renderer.window().set_cursor(icon);
+            }
+        }
     }
 
     fn handle_confirm_modal_key(&mut self, logical_key: &Key) -> bool {
@@ -8219,61 +8335,7 @@ impl App {
                 }
             };
 
-            return match action {
-                PaletteAction::GoToLine { line, col } => {
-                    self.commit_goto_line(line, col);
-                    true
-                }
-                PaletteAction::OpenSymbol { line, col_utf16 } => {
-                    self.palette_symbols_buffer = None;
-                    self.open_symbol_from_palette(line, col_utf16);
-                    true
-                }
-                PaletteAction::OpenFile(path) => {
-                    self.record_nav_origin();
-                    self.open_document_path(&path, true);
-                    self.focus_target = FocusTarget::Editor;
-                    true
-                }
-                PaletteAction::ExecuteCommand(cmd) => {
-                    self.execute_command(cmd);
-                    true
-                }
-                PaletteAction::PreviewTheme(preset_id) => {
-                    let theme = ResolvedTheme::from_preset_id(preset_id);
-                    self.apply_resolved_theme(theme);
-                    true
-                }
-                PaletteAction::CommitTheme(preset_id) => {
-                    self.theme_preview_backup = None;
-                    self.config.theme.preset = preset_id.to_string();
-                    let (theme, _warnings) =
-                        ResolvedTheme::from_config_with_warnings(&self.config.theme);
-                    self.apply_resolved_theme(theme);
-                    self.persist_config_if_safe();
-                    if let Some(info) = lumen_core::find_theme_preset(preset_id) {
-                        self.set_status_flash(
-                            format!("Theme: {}", info.display_name),
-                            Duration::from_secs(3),
-                        );
-                    }
-                    true
-                }
-                PaletteAction::RevertTheme => {
-                    if let Some(backup) = self.theme_preview_backup.take() {
-                        self.apply_resolved_theme(backup);
-                    }
-                    true
-                }
-                PaletteAction::None => {
-                    self.sync_palette_aux_state(prev_mode);
-                    false
-                }
-                PaletteAction::Redraw | PaletteAction::Closed => {
-                    self.sync_palette_aux_state(prev_mode);
-                    true
-                }
-            };
+            return self.apply_palette_action(action, prev_mode);
         }
 
         // 3. Global Tab & File shortcuts (Ctrl held, !Alt && !Super, !rename_popup && !search_overlay).
@@ -9086,7 +9148,10 @@ impl App {
         }
         if self.sidebar_resizing {
             let scale = self.editor_view.scale_factor_f32().max(0.1);
-            let new_width_logical = (x as f32 / scale).clamp(160.0, 480.0);
+            let new_width_logical = (x as f32 / scale).clamp(
+                lumen_ui::sidebar::SIDEBAR_MIN_WIDTH_LOGICAL,
+                lumen_ui::sidebar::SIDEBAR_MAX_WIDTH_LOGICAL,
+            );
             if self.config.ui.sidebar_width == new_width_logical {
                 return false;
             }
@@ -9309,6 +9374,37 @@ impl App {
 
         // UX-003: Block all mouse clicks from passing through Confirm or Path Input modals.
         if self.confirm_modal.is_some() || self.path_input.is_some() {
+            return true;
+        }
+
+        // Handle clicks inside/outside the Command / Quick-Open Palette.
+        if self.palette.is_open() {
+            let prev_mode = self.palette.mode();
+            let scale = metrics.scale_factor;
+            if let Some(layout) =
+                self.palette
+                    .layout(metrics.screen_w_px, metrics.screen_h_px, scale)
+            {
+                let [px, py, pw, ph] = layout.panel_rect_px;
+                let inside = (x as f32) >= px
+                    && (x as f32) < px + pw
+                    && (y as f32) >= py
+                    && (y as f32) < py + ph;
+                if !inside {
+                    let action = self.palette.handle_escape();
+                    self.apply_palette_action(action, prev_mode);
+                    return true;
+                }
+                let max_rows = PaletteState::max_visible_rows(metrics.screen_h_px, scale);
+                if let Some(idx) = self
+                    .palette
+                    .hit_test_row(&layout, x as f32, y as f32, max_rows)
+                {
+                    let _ = self.palette.select_index(idx);
+                    let action = self.palette.handle_enter();
+                    self.apply_palette_action(action, prev_mode);
+                }
+            }
             return true;
         }
 
@@ -9841,30 +9937,57 @@ impl App {
                         return true;
                     }
                     let now = Instant::now();
-                    let is_double_click = self.last_click_pane == Some(leaf_idx)
+                    let same_target = self.last_click_pane == Some(leaf_idx)
                         && self
                             .last_click_time
                             .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(400))
                         && self.last_click_char == Some(char_idx);
-                    if is_double_click {
-                        self.active_doc_mut().select_word_at(char_idx);
-                        self.mouse_dragging = false;
-                        self.last_click_time = None;
-                        self.last_click_char = None;
-                        self.last_click_pane = None;
+                    let click_count = if same_target {
+                        self.last_click_count.saturating_add(1).min(3)
                     } else {
-                        if pane_was_active && let Some(prev_line) = prev_cursor_line {
-                            let clicked_line = self.active_doc().rope().char_to_line(char_idx);
-                            if clicked_line.abs_diff(prev_line) >= 15 {
-                                self.record_nav_origin();
-                            }
+                        1
+                    };
+                    match click_count {
+                        3 => {
+                            let doc = self.active_doc_mut();
+                            let line = doc.rope().char_to_line(char_idx);
+                            let line_start = doc.rope().line_to_char(line);
+                            let next_line_start = if line + 1 < doc.len_lines() {
+                                doc.rope().line_to_char(line + 1)
+                            } else {
+                                doc.len_chars()
+                            };
+                            doc.set_cursor_char(line_start, false);
+                            doc.set_cursor_char(next_line_start, true);
+                            self.mouse_dragging = false;
+                            self.last_click_time = None;
+                            self.last_click_char = None;
+                            self.last_click_pane = None;
+                            self.last_click_count = 0;
                         }
-                        let extend = self.modifiers.shift_key();
-                        self.active_doc_mut().set_cursor_char(char_idx, extend);
-                        self.mouse_dragging = true;
-                        self.last_click_time = Some(now);
-                        self.last_click_char = Some(char_idx);
-                        self.last_click_pane = Some(leaf_idx);
+                        2 => {
+                            self.active_doc_mut().select_word_at(char_idx);
+                            self.mouse_dragging = false;
+                            self.last_click_time = Some(now);
+                            self.last_click_char = Some(char_idx);
+                            self.last_click_pane = Some(leaf_idx);
+                            self.last_click_count = 2;
+                        }
+                        _ => {
+                            if pane_was_active && let Some(prev_line) = prev_cursor_line {
+                                let clicked_line = self.active_doc().rope().char_to_line(char_idx);
+                                if clicked_line.abs_diff(prev_line) >= 15 {
+                                    self.record_nav_origin();
+                                }
+                            }
+                            let extend = self.modifiers.shift_key();
+                            self.active_doc_mut().set_cursor_char(char_idx, extend);
+                            self.mouse_dragging = true;
+                            self.last_click_time = Some(now);
+                            self.last_click_char = Some(char_idx);
+                            self.last_click_pane = Some(leaf_idx);
+                            self.last_click_count = 1;
+                        }
                     }
                     return true;
                 }
@@ -9964,7 +10087,29 @@ impl App {
             return false;
         }
         if self.palette.is_open() {
-            return false;
+            let prev_mode = self.palette.mode();
+            let lines = match delta {
+                MouseScrollDelta::LineDelta(_, dy) => {
+                    if dy > 0.0 {
+                        -1isize
+                    } else if dy < 0.0 {
+                        1isize
+                    } else {
+                        0
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    if pos.y > 0.0 {
+                        -1isize
+                    } else if pos.y < 0.0 {
+                        1isize
+                    } else {
+                        0
+                    }
+                }
+            };
+            let action = self.palette.scroll_selection_by(lines);
+            return self.apply_palette_action(action, prev_mode);
         }
         if self.hover_tooltip.is_visible()
             && let Some(layout) = self.hover_tooltip_layout_for()
@@ -10235,14 +10380,26 @@ impl App {
                 self.search_overlay.refresh(doc);
             }
             self.last_hover_target = None;
-            let text = self.buffers.get(active_buf).map(Document::text);
-            if let Some(text) = &text
-                && let Some(doc) = self.buffers.get(active_buf)
-                && let Some(path) = doc.path()
-            {
-                self.lsp_manager.route_did_change(path, text);
+            let needs_lsp_sync = self
+                .buffers
+                .get(active_buf)
+                .and_then(Document::path)
+                .is_some_and(|p| self.lsp_manager.has_client_for_path(p));
+            let needs_git_diff = self.config.git.diff_markers
+                && self.git_diffs.get(&active_buf).is_some_and(|s| s.loaded);
+            if needs_lsp_sync || needs_git_diff {
+                let text = self.buffers.get(active_buf).map(Document::text);
+                if needs_lsp_sync
+                    && let Some(text) = &text
+                    && let Some(doc) = self.buffers.get(active_buf)
+                    && let Some(path) = doc.path()
+                {
+                    self.lsp_manager.route_did_change(path, text);
+                }
+                if needs_git_diff {
+                    self.recompute_git_diff_with_text(active_buf, text.as_deref());
+                }
             }
-            self.recompute_git_diff_with_text(active_buf, text.as_deref());
         }
         self.update_window_title();
     }
@@ -10474,6 +10631,7 @@ impl ApplicationHandler<LumenEvent> for App {
                 if self.handle_cursor_moved(position.x, position.y) {
                     self.request_redraw();
                 }
+                self.update_cursor_icon();
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_pos_px = None;
@@ -10667,45 +10825,64 @@ impl ApplicationHandler<LumenEvent> for App {
                                 None
                             };
                             let is_active = Some(leaf.pane_id) == active_code_pane_id;
-                            let (scroll_y, cursor_char, selection_anchor) = if is_active {
-                                (active_scroll, doc.cursor_char(), doc.selection_anchor())
+                            let (
+                                scroll_y,
+                                cursor_char,
+                                selection_anchor,
+                                selections,
+                                primary_index,
+                            ) = if is_active {
+                                (
+                                    active_scroll,
+                                    doc.cursor_char(),
+                                    doc.selection_anchor(),
+                                    doc.selections().to_vec(),
+                                    doc.primary_index(),
+                                )
                             } else {
-                                let vs = pane.view_states.get(&buf_id).cloned().unwrap_or_default();
                                 let len = doc.len_chars();
-                                let clamped_cursor = vs.cursor.min(len);
-                                let clamped_anchor = vs.selection_anchor.map(|a| a.min(len));
+                                let vs = pane.view_states.get(&buf_id);
+                                let (raw_scroll, raw_cursor, raw_anchor, sels, primary) = match vs {
+                                    Some(vs) => {
+                                        let sels = if !vs.selections.is_empty() {
+                                            vs.selections
+                                                .iter()
+                                                .map(|s| {
+                                                    Selection::new(
+                                                        s.anchor.min(len),
+                                                        s.head.min(len),
+                                                    )
+                                                })
+                                                .collect::<Vec<_>>()
+                                        } else {
+                                            let head = vs.cursor.min(len);
+                                            let anchor = vs
+                                                .selection_anchor
+                                                .map(|a| a.min(len))
+                                                .unwrap_or(head);
+                                            vec![Selection::new(anchor, head)]
+                                        };
+                                        let primary =
+                                            vs.primary_index.min(sels.len().saturating_sub(1));
+                                        (
+                                            vs.scroll_y,
+                                            vs.cursor.min(len),
+                                            vs.selection_anchor.map(|a| a.min(len)),
+                                            sels,
+                                            primary,
+                                        )
+                                    }
+                                    None => (0.0, 0, None, vec![Selection::caret(0)], 0),
+                                };
                                 let clamped_scroll = self.editor_view.clamp_scroll_for_pane(
-                                    vs.scroll_y,
+                                    raw_scroll,
                                     &pane_rect,
                                     doc.len_lines(),
                                 );
-                                (clamped_scroll, clamped_cursor, clamped_anchor)
+                                (clamped_scroll, raw_cursor, raw_anchor, sels, primary)
                             };
                             let show_search_highlights =
                                 self.search_overlay.is_open() && buf_id == active_buf_id;
-
-                            let (selections, primary_index) = if is_active {
-                                (doc.selections().to_vec(), doc.primary_index())
-                            } else {
-                                let vs = pane.view_states.get(&buf_id).cloned().unwrap_or_default();
-                                if !vs.selections.is_empty() {
-                                    let len = doc.len_chars();
-                                    let sels = vs
-                                        .selections
-                                        .iter()
-                                        .map(|s| Selection::new(s.anchor.min(len), s.head.min(len)))
-                                        .collect::<Vec<_>>();
-                                    let primary =
-                                        vs.primary_index.min(sels.len().saturating_sub(1));
-                                    (sels, primary)
-                                } else {
-                                    let len = doc.len_chars();
-                                    let head = vs.cursor.min(len);
-                                    let anchor =
-                                        vs.selection_anchor.map(|a| a.min(len)).unwrap_or(head);
-                                    (vec![Selection::new(anchor, head)], 0)
-                                }
-                            };
                             pane_rects.push(pane_rect);
                             pane_buffer_ids.push(buf_id.0);
                             pane_numbers.push(show_split_number.then_some(leaf_idx + 1));
@@ -11973,6 +12150,8 @@ impl App {
             last_click_time: None,
             last_click_char: None,
             last_click_pane: None,
+            last_click_count: 0,
+            last_cursor_icon: winit::window::CursorIcon::Default,
             clipboard: None,
             lsp_manager,
             lsp_ui: LspUiState::new(),

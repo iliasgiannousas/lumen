@@ -1035,8 +1035,9 @@ impl LspClient {
 }
 
 fn run_reader<R: Read>(reader: &mut R, tx: mpsc::Sender<CoordMsg>) {
+    let mut buffered = std::io::BufReader::new(reader);
     loop {
-        match transport::read_message(reader) {
+        match transport::read_message_buffered(&mut buffered) {
             Ok(Some(bytes)) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(val) => {
                     if tx.send(CoordMsg::Incoming(val)).is_err() {
@@ -1090,14 +1091,14 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
         (self.on_event)(event);
     }
 
-    fn send_json(&mut self, value: &serde_json::Value) -> io::Result<()> {
+    fn send_serialized<T: serde::Serialize>(&mut self, payload: &T) -> io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "LSP writer already closed",
             ));
         };
-        let bytes = serde_json::to_vec(value)
+        let bytes = serde_json::to_vec(payload)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         transport::write_message(writer, &bytes)
     }
@@ -1109,33 +1110,52 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
         params: P,
         kind: PendingRequestKind,
     ) {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if self.send_json(&payload).is_ok() {
+        #[derive(serde::Serialize)]
+        struct RpcRequest<'a, P> {
+            jsonrpc: &'static str,
+            id: u64,
+            method: &'a str,
+            params: P,
+        }
+        let payload = RpcRequest {
+            jsonrpc: "2.0",
+            id,
+            method,
+            params,
+        };
+        if self.send_serialized(&payload).is_ok() {
             self.pending_requests.insert(id, kind);
         }
     }
 
     fn send_notification<P: serde::Serialize>(&mut self, method: &str, params: P) {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let _ = self.send_json(&payload);
+        #[derive(serde::Serialize)]
+        struct RpcNotification<'a, P> {
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: P,
+        }
+        let payload = RpcNotification {
+            jsonrpc: "2.0",
+            method,
+            params,
+        };
+        let _ = self.send_serialized(&payload);
     }
 
     fn send_response(&mut self, id: serde_json::Value, result: serde_json::Value) {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        });
-        let _ = self.send_json(&payload);
+        #[derive(serde::Serialize)]
+        struct RpcResponse {
+            jsonrpc: &'static str,
+            id: serde_json::Value,
+            result: serde_json::Value,
+        }
+        let payload = RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result,
+        };
+        let _ = self.send_serialized(&payload);
     }
 
     fn flush_pending_for_path(&mut self, norm_path: &Path) {
@@ -1143,18 +1163,44 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             && let Some(doc) = self.docs.get_mut(norm_path)
         {
             doc.version = doc.version.saturating_add(1);
-            let params = lsp_types::DidChangeTextDocumentParams {
-                text_document: lsp_types::VersionedTextDocumentIdentifier {
-                    uri: doc.uri.clone(),
-                    version: doc.version,
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct VersionedDocId<'a> {
+                uri: &'a lsp_types::Uri,
+                version: i32,
+            }
+            #[derive(serde::Serialize)]
+            struct FullChange<'a> {
+                text: &'a str,
+            }
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct BorrowedDidChangeParams<'a> {
+                text_document: VersionedDocId<'a>,
+                content_changes: [FullChange<'a>; 1],
+            }
+            #[derive(serde::Serialize)]
+            struct BorrowedNotification<'a, P> {
+                jsonrpc: &'static str,
+                method: &'a str,
+                params: P,
+            }
+            let payload = BorrowedNotification {
+                jsonrpc: "2.0",
+                method: "textDocument/didChange",
+                params: BorrowedDidChangeParams {
+                    text_document: VersionedDocId {
+                        uri: &doc.uri,
+                        version: doc.version,
+                    },
+                    content_changes: [FullChange { text: &doc.text }],
                 },
-                content_changes: vec![lsp_types::TextDocumentContentChangeEvent {
-                    range: None,
-                    range_length: None,
-                    text: doc.text.clone(),
-                }],
             };
-            self.send_notification("textDocument/didChange", params);
+            if let Some(writer) = self.writer.as_mut()
+                && let Ok(bytes) = serde_json::to_vec(&payload)
+            {
+                let _ = transport::write_message(writer, &bytes);
+            }
         }
     }
 
@@ -1717,7 +1763,7 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             }
             CoordMsg::CancelRequest { id } => {
                 let payload = crate::features::cancel_request_notification(id);
-                let _ = self.send_json(&payload);
+                let _ = self.send_serialized(&payload);
                 self.pending_requests.remove(&id);
             }
             _ => {}
@@ -1741,7 +1787,7 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
         self.send_response(id_val, reply);
     }
 
-    fn handle_incoming(&mut self, val: serde_json::Value) -> Option<bool> {
+    fn handle_incoming(&mut self, mut val: serde_json::Value) -> Option<bool> {
         let has_id = val.get("id").is_some() && !val.get("id").unwrap().is_null();
         let method = val
             .get("method")
@@ -1845,8 +1891,8 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                 }
 
                 let result = val
-                    .get("result")
-                    .cloned()
+                    .as_object_mut()
+                    .and_then(|map| map.remove("result"))
                     .unwrap_or(serde_json::Value::Null);
                 match kind {
                     PendingRequestKind::Initialize => {
@@ -2045,10 +2091,9 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             // Notification from server
             (false, Some(method_name)) => {
                 if method_name == "textDocument/publishDiagnostics"
-                    && let Some(params_val) = val.get("params")
-                    && let Ok(params) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(
-                        params_val.clone(),
-                    )
+                    && let Some(params_val) = val.as_object_mut().and_then(|m| m.remove("params"))
+                    && let Ok(params) =
+                        serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(params_val)
                     && let Some(raw_path) = uri_to_path(&params.uri)
                 {
                     let norm = normalize_path(&raw_path);

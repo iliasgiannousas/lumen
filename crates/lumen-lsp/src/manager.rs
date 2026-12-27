@@ -615,6 +615,10 @@ impl LspManager {
         }
     }
 
+    pub fn has_client_for_path(&self, path: &Path) -> bool {
+        server_kind_for_path(path).is_some_and(|kind| self.clients.contains_key(&kind))
+    }
+
     pub fn route_did_change(&mut self, path: &Path, text: &str) {
         let Some(kind) = server_kind_for_path(path) else {
             return;

@@ -175,7 +175,7 @@ fn pixel_to_line_col_and_caret_rect_roundtrip_across_sidebar_resizes_and_scales(
     let total_lines = doc.len_lines();
 
     for &scale in &[1.0, 1.5, 2.0] {
-        for &sidebar_width in &[160.0, 240.0, 357.0, 480.0] {
+        for &sidebar_width in &[192.0, 240.0, 357.0, 480.0] {
             for &show_line_numbers in &[true, false] {
                 for &(font_size, line_height) in &[(14.0, 20.0), (18.0, 26.0), (48.0, 72.0)] {
                     let mut view = EditorView::new(2400, 1600, scale);

@@ -56,39 +56,52 @@ impl Language {
             Self::Php
         } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
             Self::Python
-        } else if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "js" | "mjs" | "cjs" | "jsx"
-        ) {
+        } else if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+            || ext.eq_ignore_ascii_case("jsx")
+        {
             Self::JavaScript
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts") {
+        } else if ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("mts")
+            || ext.eq_ignore_ascii_case("cts")
+        {
             Self::TypeScript
         } else if ext.eq_ignore_ascii_case("tsx") {
             Self::Tsx
         } else if ext.eq_ignore_ascii_case("go") {
             Self::Go
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "sh" | "bash" | "zsh") {
+        } else if ext.eq_ignore_ascii_case("sh")
+            || ext.eq_ignore_ascii_case("bash")
+            || ext.eq_ignore_ascii_case("zsh")
+        {
             Self::Bash
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "c" | "h") {
+        } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
             Self::C
-        } else if matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"
-        ) {
+        } else if ext.eq_ignore_ascii_case("cpp")
+            || ext.eq_ignore_ascii_case("cc")
+            || ext.eq_ignore_ascii_case("cxx")
+            || ext.eq_ignore_ascii_case("hpp")
+            || ext.eq_ignore_ascii_case("hh")
+            || ext.eq_ignore_ascii_case("hxx")
+        {
             Self::Cpp
         } else if ext.eq_ignore_ascii_case("java") {
             Self::Java
         } else if ext.eq_ignore_ascii_case("cs") {
             Self::CSharp
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "rb" | "rake" | "gemspec") {
+        } else if ext.eq_ignore_ascii_case("rb")
+            || ext.eq_ignore_ascii_case("rake")
+            || ext.eq_ignore_ascii_case("gemspec")
+        {
             Self::Ruby
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "html" | "htm") {
+        } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
             Self::Html
         } else if ext.eq_ignore_ascii_case("css") {
             Self::Css
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "yaml" | "yml") {
+        } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
             Self::Yaml
-        } else if matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown") {
+        } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
             Self::Markdown
         } else {
             Self::PlainText

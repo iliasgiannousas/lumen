@@ -5,7 +5,7 @@ use lumen_core::{FileTree, normalize_path};
 use crate::editor_view::{LINE_HEIGHT_LOGICAL, LayoutMetrics};
 
 pub const SIDEBAR_DEFAULT_WIDTH_LOGICAL: f32 = 240.0;
-pub const SIDEBAR_MIN_WIDTH_LOGICAL: f32 = 160.0;
+pub const SIDEBAR_MIN_WIDTH_LOGICAL: f32 = 192.0;
 pub const SIDEBAR_MAX_WIDTH_LOGICAL: f32 = 480.0;
 pub const SIDEBAR_HEADER_HEIGHT_LOGICAL: f32 = 24.0;
 pub const SIDEBAR_ROW_HEIGHT_LOGICAL: f32 = 22.0;

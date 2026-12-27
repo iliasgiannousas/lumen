@@ -116,7 +116,7 @@ impl ChooserLayout {
 }
 
 pub const SIDEBAR_DEFAULT_WIDTH_LOGICAL: f32 = 240.0;
-pub const SIDEBAR_MIN_WIDTH_LOGICAL: f32 = 160.0;
+pub const SIDEBAR_MIN_WIDTH_LOGICAL: f32 = 192.0;
 pub const SIDEBAR_MAX_WIDTH_LOGICAL: f32 = 480.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1572,10 +1572,14 @@ pub fn wrap_cols_for_pane(pane: &PaneRect, scale: f32, cell_w_logical: f32) -> u
 /// back to hard glyph breaks when a single word exceeds `max_cols`.
 pub fn wrap_line_char_ranges(line: &str, max_cols: usize) -> Vec<Range<usize>> {
     let limit = max_cols.max(1);
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
+    if line.is_empty() {
         return std::iter::once(0..0).collect();
     }
+    // Fast path: avoid allocating a Vec<char> when the line fits in one visual row.
+    if line.len() <= limit {
+        return std::iter::once(0..line.chars().count()).collect();
+    }
+    let chars: Vec<char> = line.chars().collect();
     if chars.len() <= limit {
         return std::iter::once(0..chars.len()).collect();
     }
@@ -1649,6 +1653,11 @@ pub fn build_visible_rich_spans_wrapped(
         let first_visual_row = visual_row;
         let line_spans = per_line_spans.get(idx).map(Vec::as_slice).unwrap_or(&[]);
 
+        // Walk byte offsets and syntax spans monotonically across visual rows of this line.
+        let mut cur_char = 0usize;
+        let mut cur_byte = 0usize;
+        let mut span_cursor = 0usize;
+
         for (sub_idx, r) in row_ranges.iter().enumerate() {
             if visual_row > 0 {
                 gutter.push('\n');
@@ -1663,15 +1672,38 @@ pub fn build_visible_rich_spans_wrapped(
                 let _ = write!(gutter, "{:>width$}", "", width = digits);
             }
 
-            let byte_start = line_local_byte_offset(&line_text, r.start);
-            let byte_end = line_local_byte_offset(&line_text, r.end);
+            let byte_start = if r.start >= cur_char {
+                let adv = line_local_byte_offset(&line_text[cur_byte..], r.start - cur_char);
+                cur_char = r.start;
+                cur_byte += adv;
+                cur_byte
+            } else {
+                line_local_byte_offset(&line_text, r.start)
+            };
+            let byte_end = if r.end >= cur_char {
+                let adv = line_local_byte_offset(&line_text[cur_byte..], r.end - cur_char);
+                cur_char = r.end;
+                cur_byte += adv;
+                cur_byte
+            } else {
+                line_local_byte_offset(&line_text, r.end)
+            };
             let slice = &line_text[byte_start..byte_end];
             let out_offset = body.len();
             body.push_str(slice);
 
             if !slice.is_empty() {
+                while span_cursor < line_spans.len() && line_spans[span_cursor].0.end <= byte_start
+                {
+                    span_cursor += 1;
+                }
                 let mut pushed_any = false;
-                for (sr, kind) in line_spans {
+                let mut i = span_cursor;
+                while i < line_spans.len() {
+                    let (sr, kind) = &line_spans[i];
+                    if sr.start >= byte_end {
+                        break;
+                    }
                     let cs = sr.start.max(byte_start);
                     let ce = sr.end.min(byte_end);
                     if ce > cs {
@@ -1681,6 +1713,7 @@ pub fn build_visible_rich_spans_wrapped(
                         ));
                         pushed_any = true;
                     }
+                    i += 1;
                 }
                 if !pushed_any {
                     spans.push((

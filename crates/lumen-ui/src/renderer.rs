@@ -244,6 +244,10 @@ pub struct GpuRenderer {
     current_terminal_font_size: f32,
     current_terminal_line_height: f32,
     cached_terminal_cell_width: Option<(f32, f32, f32)>,
+    frame_count: u64,
+    term_line_scratch: String,
+    term_spans_scratch: Vec<(Range<usize>, Attrs<'static>)>,
+    quads_scratch: Vec<QuadInstance>,
 
     // Keep Window as the final field so `surface` drops before `window`.
     window: Arc<Window>,
@@ -483,6 +487,10 @@ impl GpuRenderer {
             current_terminal_font_size: FONT_SIZE_LOGICAL,
             current_terminal_line_height: LINE_HEIGHT_LOGICAL,
             cached_terminal_cell_width: None,
+            frame_count: 0,
+            term_line_scratch: String::with_capacity(256),
+            term_spans_scratch: Vec::with_capacity(64),
+            quads_scratch: Vec::with_capacity(256),
             window,
         })
     }
@@ -1004,8 +1012,9 @@ impl GpuRenderer {
         .to_gpu_rgba(self.surface_is_srgb);
 
         let chrome_metrics = Metrics::new(FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL);
-        let mut quads =
-            Vec::with_capacity(32 + tab_layouts.iter().map(|t| t.items.len() * 2).sum::<usize>());
+        let mut quads = std::mem::take(&mut self.quads_scratch);
+        quads.clear();
+        quads.reserve(32 + tab_layouts.iter().map(|t| t.items.len() * 2).sum::<usize>());
 
         // 0. Sidebar background, switcher, and active mode chrome.
         if metrics.sidebar_visible && metrics.sidebar_w_px > 0.0 {
@@ -2451,17 +2460,17 @@ impl GpuRenderer {
                         let buf = &mut self.terminal_pane_buffers[pane_idx].row_buffers[row_idx];
                         buf.set_size(Some(row_logical_w), Some(term.line_height));
 
-                        let mut line_text = String::new();
-                        let mut spans: Vec<(Range<usize>, Attrs<'static>)> =
-                            Vec::with_capacity(row_snap.text_runs.len() * 2);
+                        let line_text = &mut self.term_line_scratch;
+                        line_text.clear();
+                        let spans = &mut self.term_spans_scratch;
+                        spans.clear();
                         let mut cur_col: u16 = 0;
 
                         for run in &row_snap.text_runs {
                             if run.col_start > cur_col {
                                 let gap_start = line_text.len();
-                                for _ in 0..(run.col_start - cur_col) {
-                                    line_text.push(' ');
-                                }
+                                let gap = (run.col_start - cur_col) as usize;
+                                line_text.extend(std::iter::repeat_n(' ', gap));
                                 let gap_end = line_text.len();
                                 spans.push((gap_start..gap_end, default_term_attrs.clone()));
                             }
@@ -3256,11 +3265,11 @@ impl GpuRenderer {
                 self.palette_input_buffer
                     .set_size(Some(input_logical_w), Some(LINE_HEIGHT_LOGICAL));
                 let (input_prefix, placeholder) = match palette.mode() {
-                    PaletteMode::Files => ("> ", "Search files... (> commands, : line, @ symbols)"),
+                    PaletteMode::Files => ("", "Search files... (> commands, : line, @ symbols)"),
                     PaletteMode::Commands => ("> ", "Type a command..."),
                     PaletteMode::GoToLine => (": ", "Go to line..."),
                     PaletteMode::Symbols => ("@ ", "Search symbols..."),
-                    PaletteMode::Themes => ("> ", "Select color theme..."),
+                    PaletteMode::Themes => ("Theme: ", "Select color theme..."),
                 };
                 if palette.query().is_empty() {
                     self.palette_input_buffer.set_rich_text(
@@ -4758,7 +4767,11 @@ impl GpuRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame);
-        self.atlas.trim();
+        self.quads_scratch = quads;
+        self.frame_count = self.frame_count.wrapping_add(1);
+        if self.frame_count.is_multiple_of(120) {
+            self.atlas.trim();
+        }
 
         RenderOutcome::Rendered
     }
