@@ -22,8 +22,8 @@ use lumen_ui::completion_popup::CompletionPopupState;
 use lumen_ui::confirm_modal::{ConfirmModalLayout, ConfirmModalState};
 use lumen_ui::drag_overlay::{DragOverlayLayout, DragOverlayState};
 use lumen_ui::editor_view::{
-    self, ChooserLayout, EditorScrollbarLayout, EditorView, FONT_SIZE_LOGICAL, FocusTarget,
-    GUTTER_DIFF_BAR_W_LOGICAL, GUTTER_DIFF_DELETE_TICK_H_LOGICAL,
+    self, ChooserLayout, EditorHScrollbarLayout, EditorScrollbarLayout, EditorView,
+    FONT_SIZE_LOGICAL, FocusTarget, GUTTER_DIFF_BAR_W_LOGICAL, GUTTER_DIFF_DELETE_TICK_H_LOGICAL,
     GUTTER_DIFF_DELETE_TICK_W_LOGICAL, GUTTER_PAD_X_LOGICAL, LINE_HEIGHT_LOGICAL, LayoutMetrics,
     LspStatus, PaneRect, SCROLL_BUFFER_LINES, STATUS_TEXT_PAD_X_LOGICAL, TOP_PAD_LOGICAL,
 };
@@ -69,6 +69,10 @@ pub struct PaneRenderInput<'a> {
     pub max_scroll_logical: f32,
     pub scrollbar_hovered: bool,
     pub scrollbar_dragging: bool,
+    pub scroll_x: f32,
+    pub max_scroll_x_logical: f32,
+    pub hscrollbar_hovered: bool,
+    pub hscrollbar_dragging: bool,
 }
 
 pub struct TerminalRenderInput<'a> {
@@ -1702,10 +1706,11 @@ impl GpuRenderer {
                         if seg.extends_past_eol && idx == last_idx {
                             end_adv += cell_w_logical * 0.5;
                         }
-                        if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
+                        if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane_scrolled(
                             view,
                             pane_rect,
                             input.scroll_y,
+                            input.scroll_x,
                             shaped_range.start + vrow,
                             start_adv,
                             end_adv,
@@ -1735,10 +1740,11 @@ impl GpuRenderer {
                 if seg.extends_past_eol {
                     end_adv += cell_w_logical * 0.5;
                 }
-                if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
+                if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane_scrolled(
                     view,
                     pane_rect,
                     input.scroll_y,
+                    input.scroll_x,
                     seg.line,
                     start_adv,
                     end_adv,
@@ -1800,14 +1806,17 @@ impl GpuRenderer {
                                 lend,
                                 cell_w_logical,
                             );
-                            if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
-                                view,
-                                pane_rect,
-                                input.scroll_y,
-                                shaped_range.start + vrow,
-                                start_adv,
-                                end_adv,
-                            ) {
+                            if let Some(rect) =
+                                editor_view::compute_highlight_rect_px_in_pane_scrolled(
+                                    view,
+                                    pane_rect,
+                                    input.scroll_y,
+                                    input.scroll_x,
+                                    shaped_range.start + vrow,
+                                    start_adv,
+                                    end_adv,
+                                )
+                            {
                                 quads.push(QuadInstance::new(rect, color));
                             }
                         }
@@ -1832,10 +1841,11 @@ impl GpuRenderer {
                         clamped_end,
                         cell_w_logical,
                     );
-                    if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane(
+                    if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane_scrolled(
                         view,
                         pane_rect,
                         input.scroll_y,
+                        input.scroll_x,
                         m.line,
                         start_adv,
                         end_adv,
@@ -1879,10 +1889,11 @@ impl GpuRenderer {
                             lend,
                             cell_w_logical,
                         );
-                        if let Some(rect) = editor_view::compute_underline_rect_px_in_pane(
+                        if let Some(rect) = editor_view::compute_underline_rect_px_in_pane_scrolled(
                             view,
                             pane_rect,
                             input.scroll_y,
+                            input.scroll_x,
                             shaped_range.start + vrow,
                             start_adv,
                             end_adv,
@@ -1912,10 +1923,11 @@ impl GpuRenderer {
                     clamped_end,
                     cell_w_logical,
                 );
-                if let Some(rect) = editor_view::compute_underline_rect_px_in_pane(
+                if let Some(rect) = editor_view::compute_underline_rect_px_in_pane_scrolled(
                     view,
                     pane_rect,
                     input.scroll_y,
+                    input.scroll_x,
                     diag.line,
                     start_adv,
                     end_adv,
@@ -1972,8 +1984,9 @@ impl GpuRenderer {
                 } else {
                     muted_color
                 };
-                if let Some(caret_rect) = view.caret_rect_px_in_pane(
+                if let Some(caret_rect) = view.caret_rect_px_in_pane_scrolled(
                     input.scroll_y,
+                    input.scroll_x,
                     pane_rect,
                     caret_line,
                     advance_logical,
@@ -1983,18 +1996,38 @@ impl GpuRenderer {
                 }
             }
 
-            // Always-visible code editor scrollbar track and thumb.
-            let editor_sb_layout = EditorScrollbarLayout::compute(
+            // Always-visible code editor vertical scrollbar track and thumb.
+            let editor_hsb_layout = EditorHScrollbarLayout::compute(
                 pane_rect.editor,
+                input.scroll_x,
+                input.max_scroll_x_logical,
+                scale,
+            );
+            let hsb_reserve_px = if editor_hsb_layout.is_some() {
+                ((editor_view::EDITOR_HSCROLLBAR_HEIGHT_LOGICAL
+                    + 2.0 * editor_view::EDITOR_HSCROLLBAR_MARGIN_LOGICAL)
+                    * scale)
+                    .round()
+            } else {
+                0.0
+            };
+            let v_editor_rect = [
+                pane_rect.editor[0],
+                pane_rect.editor[1],
+                pane_rect.editor[2],
+                (pane_rect.editor[3] - hsb_reserve_px).max(0.0),
+            ];
+            let editor_sb_layout = EditorScrollbarLayout::compute(
+                v_editor_rect,
                 input.scroll_y,
                 input.max_scroll_logical,
                 scale,
             );
             if let Some(track_rect) = editor_sb_layout
                 .map(|sb| sb.track_rect_px)
-                .or_else(|| EditorScrollbarLayout::track_rect(pane_rect.editor, scale))
+                .or_else(|| EditorScrollbarLayout::track_rect(v_editor_rect, scale))
             {
-                let [ex, ey, _ew, eh] = pane_rect.editor;
+                let [ex, ey, _ew, eh] = v_editor_rect;
                 let border_w = (1.0 * scale).round().max(1.0);
                 let sep_x = (track_rect[0] - (2.0 * scale).round()).max(ex);
                 let track_color = ThemeColor::rgba(
@@ -2049,6 +2082,54 @@ impl GpuRenderer {
                     .to_gpu_rgba(self.surface_is_srgb);
                     quads.push(QuadInstance::new(track_rect, idle_thumb_color));
                 }
+            }
+
+            // Horizontal code editor scrollbar when content overflows horizontally.
+            if let Some(hsb) = editor_hsb_layout {
+                let [ex, ey, ew, _eh] = pane_rect.editor;
+                let border_h = (1.0 * scale).round().max(1.0);
+                let sep_y = (hsb.track_rect_px[1] - (2.0 * scale).round()).max(ey);
+                let track_color = ThemeColor::rgba(
+                    resolved_theme.text_muted.r,
+                    resolved_theme.text_muted.g,
+                    resolved_theme.text_muted.b,
+                    56,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                let sep_color = ThemeColor::rgba(
+                    resolved_theme.border.r,
+                    resolved_theme.border.g,
+                    resolved_theme.border.b,
+                    200,
+                )
+                .to_gpu_rgba(self.surface_is_srgb);
+                quads.push(QuadInstance::new([ex, sep_y, ew, border_h], sep_color));
+                quads.push(QuadInstance::new(hsb.track_rect_px, track_color));
+
+                let thumb_color = if input.hscrollbar_dragging {
+                    ThemeColor::rgba(
+                        resolved_theme.accent.r,
+                        resolved_theme.accent.g,
+                        resolved_theme.accent.b,
+                        245,
+                    )
+                } else if input.hscrollbar_hovered {
+                    ThemeColor::rgba(
+                        resolved_theme.text_primary.r,
+                        resolved_theme.text_primary.g,
+                        resolved_theme.text_primary.b,
+                        225,
+                    )
+                } else {
+                    ThemeColor::rgba(
+                        resolved_theme.text_secondary.r,
+                        resolved_theme.text_secondary.g,
+                        resolved_theme.text_secondary.b,
+                        195,
+                    )
+                }
+                .to_gpu_rgba(self.surface_is_srgb);
+                quads.push(QuadInstance::new(hsb.thumb_rect_px, thumb_color));
             }
 
             let tab_layout = &tab_layouts[pane_idx];
@@ -2974,9 +3055,10 @@ impl GpuRenderer {
                 bottom: pane_bounds_bottom,
             };
 
+            let scroll_x_px = panes[pane_idx].scroll_x.max(0.0) * scale;
             text_areas.push(TextArea {
                 buffer: &pb.editor_buffer,
-                left: pane_rect.text_origin_x_px,
+                left: pane_rect.text_origin_x_px - scroll_x_px,
                 top: synced.text_top_px,
                 scale,
                 bounds: editor_bounds,
@@ -2987,7 +3069,7 @@ impl GpuRenderer {
             if synced.show_virtual_text {
                 text_areas.push(TextArea {
                     buffer: &pb.virtual_text_buffer,
-                    left: synced.virtual_text_left_px,
+                    left: synced.virtual_text_left_px - scroll_x_px,
                     top: synced.virtual_text_top_px,
                     scale,
                     bounds: editor_bounds,

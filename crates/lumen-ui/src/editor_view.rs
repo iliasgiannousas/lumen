@@ -29,6 +29,165 @@ pub const TERMINAL_RESIZE_HANDLE_LOGICAL: f32 = 4.0;
 pub const EDITOR_SCROLLBAR_WIDTH_LOGICAL: f32 = 8.0;
 pub const EDITOR_SCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
 pub const EDITOR_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 28.0;
+pub const EDITOR_HSCROLLBAR_HEIGHT_LOGICAL: f32 = 8.0;
+pub const EDITOR_HSCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
+pub const EDITOR_HSCROLLBAR_MIN_THUMB_LOGICAL: f32 = 28.0;
+const MAX_LINE_SCAN_FOR_HSCROLL: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorHScrollbarLayout {
+    pub track_rect_px: [f32; 4],
+    pub thumb_rect_px: [f32; 4],
+    pub hit_rect_px: [f32; 4],
+    pub scroll_x_logical: f32,
+    pub max_scroll_x_logical: f32,
+}
+
+impl EditorHScrollbarLayout {
+    pub fn track_rect(editor_rect_px: [f32; 4], scale_factor: f32) -> Option<[f32; 4]> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let [ex, ey, ew, eh] = editor_rect_px;
+        if !ex.is_finite() || !ey.is_finite() || !ew.is_finite() || !eh.is_finite() {
+            return None;
+        }
+        let margin_px = (EDITOR_HSCROLLBAR_MARGIN_LOGICAL * scale).round();
+        let v_reserve_px =
+            ((EDITOR_SCROLLBAR_WIDTH_LOGICAL + 2.0 * EDITOR_SCROLLBAR_MARGIN_LOGICAL) * scale)
+                .round();
+        let track_h_px = (EDITOR_HSCROLLBAR_HEIGHT_LOGICAL * scale).round().max(6.0);
+        let track_w_px = (ew - v_reserve_px - 2.0 * margin_px).max(0.0);
+        if eh < track_h_px + 2.0 * margin_px || track_w_px < 12.0 {
+            return None;
+        }
+
+        let track_x_px = ex + margin_px;
+        let track_y_px = ey + eh - track_h_px - margin_px;
+        Some([track_x_px, track_y_px, track_w_px, track_h_px])
+    }
+
+    pub fn compute(
+        editor_rect_px: [f32; 4],
+        scroll_x_logical: f32,
+        max_scroll_x_logical: f32,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        if !max_scroll_x_logical.is_finite() || max_scroll_x_logical <= f32::EPSILON {
+            return None;
+        }
+        let [_ex, ey, _ew, eh] = editor_rect_px;
+        let [track_x_px, track_y_px, track_w_px, track_h_px] =
+            Self::track_rect(editor_rect_px, scale)?;
+        let viewport_w_logical = track_w_px / scale;
+        if !viewport_w_logical.is_finite() || viewport_w_logical <= 0.0 {
+            return None;
+        }
+        let hit_pad_px = (4.0 * scale).round();
+        let hit_y_px = (track_y_px - hit_pad_px).max(ey);
+        let hit_h_px = (ey + eh - hit_y_px).max(0.0);
+
+        let content_w_logical = viewport_w_logical + max_scroll_x_logical;
+        let min_thumb_w_px = (EDITOR_HSCROLLBAR_MIN_THUMB_LOGICAL * scale)
+            .round()
+            .min(track_w_px);
+        let raw_thumb_w_px = (viewport_w_logical / content_w_logical) * track_w_px;
+        let thumb_w_px = raw_thumb_w_px.clamp(min_thumb_w_px, track_w_px);
+        let max_travel_px = (track_w_px - thumb_w_px).max(0.0);
+
+        let clamped_scroll = if scroll_x_logical.is_finite() {
+            scroll_x_logical.clamp(0.0, max_scroll_x_logical)
+        } else {
+            0.0
+        };
+        let left_ratio = (clamped_scroll / max_scroll_x_logical).clamp(0.0, 1.0);
+        let thumb_x_px = track_x_px + left_ratio * max_travel_px;
+
+        Some(Self {
+            track_rect_px: [track_x_px, track_y_px, track_w_px, track_h_px],
+            thumb_rect_px: [thumb_x_px, track_y_px, thumb_w_px, track_h_px],
+            hit_rect_px: [track_x_px, hit_y_px, track_w_px, hit_h_px],
+            scroll_x_logical: clamped_scroll,
+            max_scroll_x_logical,
+        })
+    }
+
+    pub fn hit_test_track(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [hx, hy, hw, hh] = self.hit_rect_px;
+        x_px >= hx && x_px < hx + hw && y_px >= hy && y_px < hy + hh
+    }
+
+    pub fn hit_test_thumb(&self, x_px: f32, y_px: f32) -> bool {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return false;
+        }
+        let [_, hy, _, hh] = self.hit_rect_px;
+        let [tx, _, tw, _] = self.thumb_rect_px;
+        x_px >= tx && x_px < tx + tw && y_px >= hy && y_px < hy + hh
+    }
+
+    pub fn scroll_x_for_thumb_left(&self, thumb_left_x_px: f32) -> f32 {
+        if !thumb_left_x_px.is_finite() || self.max_scroll_x_logical <= f32::EPSILON {
+            return 0.0;
+        }
+        let max_travel_px = (self.track_rect_px[2] - self.thumb_rect_px[2]).max(0.0);
+        if max_travel_px <= f32::EPSILON {
+            return 0.0;
+        }
+        let left_ratio =
+            ((thumb_left_x_px - self.track_rect_px[0]) / max_travel_px).clamp(0.0, 1.0);
+        (left_ratio * self.max_scroll_x_logical).clamp(0.0, self.max_scroll_x_logical)
+    }
+
+    pub fn scroll_x_for_click(&self, x_px: f32) -> f32 {
+        self.scroll_x_for_thumb_left(x_px - self.thumb_rect_px[2] * 0.5)
+    }
+}
+
+pub fn max_scroll_x_logical_for_pane(
+    doc: &Document,
+    pane: &PaneRect,
+    scale_factor: f32,
+    cell_w_logical: f32,
+    word_wrap: bool,
+) -> f32 {
+    if word_wrap {
+        return 0.0;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.1, 16.0)
+    } else {
+        1.0
+    };
+    let pane_right_x = pane.editor[0] + pane.editor[2];
+    let v_reserve_px =
+        ((EDITOR_SCROLLBAR_WIDTH_LOGICAL + 2.0 * EDITOR_SCROLLBAR_MARGIN_LOGICAL) * scale).round();
+    let viewport_w_logical =
+        ((pane_right_x - pane.text_origin_x_px - v_reserve_px).max(0.0)) / scale;
+    if viewport_w_logical <= 0.0 {
+        return 0.0;
+    }
+    let line_count = doc.len_lines().min(MAX_LINE_SCAN_FOR_HSCROLL);
+    let mut max_chars = 0usize;
+    for line_idx in 0..line_count {
+        let len = doc.line_len_chars(line_idx);
+        if len > max_chars {
+            max_chars = len;
+        }
+    }
+    let content_w_logical = max_chars as f32 * cell_w_logical + TEXT_PAD_X_LOGICAL * 2.0;
+    (content_w_logical - viewport_w_logical).max(0.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditorScrollbarLayout {
@@ -1170,6 +1329,25 @@ impl EditorView {
         cursor_advance_logical: f32,
         caret_w_logical: f32,
     ) -> Option<[f32; 4]> {
+        self.caret_rect_px_in_pane_scrolled(
+            scroll_y,
+            0.0,
+            pane,
+            cursor_line,
+            cursor_advance_logical,
+            caret_w_logical,
+        )
+    }
+
+    pub fn caret_rect_px_in_pane_scrolled(
+        &self,
+        scroll_y: f32,
+        scroll_x: f32,
+        pane: &PaneRect,
+        cursor_line: usize,
+        cursor_advance_logical: f32,
+        caret_w_logical: f32,
+    ) -> Option<[f32; 4]> {
         let pane_right_x = pane.editor[0] + pane.editor[2];
         if pane.editor_bottom_y_px <= pane.editor_top_y_px
             || pane_right_x <= pane.text_origin_x_px
@@ -1181,6 +1359,11 @@ impl EditorView {
 
         let scale = self.scale_factor_f32();
         let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+        let sx = if scroll_x.is_finite() {
+            scroll_x.max(0.0)
+        } else {
+            0.0
+        };
         let y_unclipped = pane.editor_top_y_px
             + (TOP_PAD_LOGICAL + cursor_line as f32 * self.line_height_logical - sy) * scale;
         let h_unclipped = self.line_height_logical * scale;
@@ -1197,12 +1380,13 @@ impl EditorView {
         } else {
             0.0
         };
-        let x = pane.text_origin_x_px + adv * scale;
-        if x + caret_w <= pane.text_origin_x_px || x >= pane_right_x {
+        let clip_left = pane.editor[0].max(0.0);
+        let x = pane.text_origin_x_px + (adv - sx) * scale;
+        if x + caret_w <= clip_left || x >= pane_right_x {
             return None;
         }
 
-        let x_clipped = x.max(pane.text_origin_x_px);
+        let x_clipped = x.max(clip_left);
         let w_clipped = (x + caret_w).min(pane_right_x) - x_clipped;
         if w_clipped <= 0.0 {
             return None;
@@ -2105,6 +2289,26 @@ pub fn compute_underline_rect_px_in_pane(
     start_advance_logical: f32,
     end_advance_logical: f32,
 ) -> Option<[f32; 4]> {
+    compute_underline_rect_px_in_pane_scrolled(
+        view,
+        pane,
+        scroll_y,
+        0.0,
+        line,
+        start_advance_logical,
+        end_advance_logical,
+    )
+}
+
+pub fn compute_underline_rect_px_in_pane_scrolled(
+    view: &EditorView,
+    pane: &PaneRect,
+    scroll_y: f32,
+    scroll_x: f32,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+) -> Option<[f32; 4]> {
     let pane_right_x = pane.editor[0] + pane.editor[2];
     if pane.editor_bottom_y_px <= pane.editor_top_y_px || pane_right_x <= pane.text_origin_x_px {
         return None;
@@ -2115,6 +2319,11 @@ pub fn compute_underline_rect_px_in_pane(
 
     let scale = view.scale_factor_f32();
     let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let sx = if scroll_x.is_finite() {
+        scroll_x.max(0.0)
+    } else {
+        0.0
+    };
     let line_height = view.line_height_logical();
     let cell_w = view.mono_cell_width_logical();
     let line_top_px =
@@ -2131,10 +2340,11 @@ pub fn compute_underline_rect_px_in_pane(
     let start_adv = start_advance_logical.max(0.0);
     let end_adv = end_advance_logical.max(start_adv);
     let span_logical = (end_adv - start_adv).max(cell_w);
-    let x_unclipped = pane.text_origin_x_px + start_adv * scale;
+    let x_unclipped = pane.text_origin_x_px + (start_adv - sx) * scale;
     let w_unclipped = span_logical * scale;
 
-    let x_start = x_unclipped.max(pane.text_origin_x_px);
+    let clip_left = pane.editor[0].max(0.0);
+    let x_start = x_unclipped.max(clip_left);
     let x_end = (x_unclipped + w_unclipped).min(pane_right_x);
     if x_end <= x_start {
         return None;
@@ -2151,6 +2361,26 @@ pub fn compute_highlight_rect_px_in_pane(
     start_advance_logical: f32,
     end_advance_logical: f32,
 ) -> Option<[f32; 4]> {
+    compute_highlight_rect_px_in_pane_scrolled(
+        view,
+        pane,
+        scroll_y,
+        0.0,
+        line,
+        start_advance_logical,
+        end_advance_logical,
+    )
+}
+
+pub fn compute_highlight_rect_px_in_pane_scrolled(
+    view: &EditorView,
+    pane: &PaneRect,
+    scroll_y: f32,
+    scroll_x: f32,
+    line: usize,
+    start_advance_logical: f32,
+    end_advance_logical: f32,
+) -> Option<[f32; 4]> {
     let pane_right_x = pane.editor[0] + pane.editor[2];
     if pane.editor_bottom_y_px <= pane.editor_top_y_px || pane_right_x <= pane.text_origin_x_px {
         return None;
@@ -2161,6 +2391,11 @@ pub fn compute_highlight_rect_px_in_pane(
 
     let scale = view.scale_factor_f32();
     let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+    let sx = if scroll_x.is_finite() {
+        scroll_x.max(0.0)
+    } else {
+        0.0
+    };
     let line_height = view.line_height_logical();
     let y_unclipped =
         pane.editor_top_y_px + (TOP_PAD_LOGICAL + line as f32 * line_height - sy) * scale;
@@ -2177,10 +2412,11 @@ pub fn compute_highlight_rect_px_in_pane(
     if end_adv <= start_adv {
         return None;
     }
-    let x_unclipped = pane.text_origin_x_px + start_adv * scale;
+    let x_unclipped = pane.text_origin_x_px + (start_adv - sx) * scale;
     let w_unclipped = (end_adv - start_adv) * scale;
 
-    let x_start = x_unclipped.max(pane.text_origin_x_px);
+    let clip_left = pane.editor[0].max(0.0);
+    let x_start = x_unclipped.max(clip_left);
     let x_end = (x_unclipped + w_unclipped).min(pane_right_x);
     if x_end <= x_start {
         return None;
@@ -2701,6 +2937,44 @@ mod tests {
         assert!((mid.scroll_y_for_thumb_top(max_top) - 800.0).abs() < 1e-3);
         assert!(
             (mid.scroll_y_for_click(mid.thumb_rect_px[1] + mid.thumb_rect_px[3] * 0.5) - 400.0)
+                .abs()
+                < 1e-3
+        );
+    }
+
+    #[test]
+    fn editor_hscrollbar_hidden_without_overflow_and_positions_thumb() {
+        let editor = [40.0, 28.0, 600.0, 200.0];
+        assert!(EditorHScrollbarLayout::compute(editor, 0.0, 0.0, 1.0).is_none());
+        assert!(EditorHScrollbarLayout::compute(editor, 0.0, -5.0, 1.0).is_none());
+        assert!(
+            EditorHScrollbarLayout::compute([0.0, 0.0, 20.0, 200.0], 0.0, 400.0, 1.0).is_none()
+        );
+
+        let left = EditorHScrollbarLayout::compute(editor, 0.0, 800.0, 1.0).unwrap();
+        let mid = EditorHScrollbarLayout::compute(editor, 400.0, 800.0, 1.0).unwrap();
+        let right = EditorHScrollbarLayout::compute(editor, 800.0, 800.0, 1.0).unwrap();
+        assert!(left.thumb_rect_px[0] < mid.thumb_rect_px[0]);
+        assert!(mid.thumb_rect_px[0] < right.thumb_rect_px[0]);
+        assert!((left.thumb_rect_px[0] - left.track_rect_px[0]).abs() < 1e-4);
+        assert!(
+            ((right.thumb_rect_px[0] + right.thumb_rect_px[2])
+                - (right.track_rect_px[0] + right.track_rect_px[2]))
+                .abs()
+                < 1e-4
+        );
+
+        let cy = left.thumb_rect_px[1] + 2.0;
+        assert!(left.hit_test_track(left.thumb_rect_px[0] + 2.0, cy));
+        assert!(left.hit_test_thumb(left.thumb_rect_px[0] + 2.0, cy));
+        assert!(!left.hit_test_thumb(right.thumb_rect_px[0] + 2.0, cy));
+        assert!(!left.hit_test_track(editor[0] + 10.0, editor[1] + 10.0));
+
+        assert!((mid.scroll_x_for_thumb_left(left.track_rect_px[0]) - 0.0).abs() < 1e-3);
+        let max_left = right.track_rect_px[0] + right.track_rect_px[2] - right.thumb_rect_px[2];
+        assert!((mid.scroll_x_for_thumb_left(max_left) - 800.0).abs() < 1e-3);
+        assert!(
+            (mid.scroll_x_for_click(mid.thumb_rect_px[0] + mid.thumb_rect_px[2] * 0.5) - 400.0)
                 .abs()
                 < 1e-3
         );
