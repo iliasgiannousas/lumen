@@ -849,7 +849,7 @@ mod close_tests {
         let mut index = WorkspaceIndex::new(PathBuf::from("."));
         let mut p = PaletteState::new();
         p.open(PaletteMode::Themes, &mut index);
-        assert_eq!(p.theme_matches().len(), 15);
+        assert_eq!(p.theme_matches().len(), 17);
         assert_eq!(p.selected_theme().unwrap().id, "lumen-amber");
 
         let act = p.handle_move_down();

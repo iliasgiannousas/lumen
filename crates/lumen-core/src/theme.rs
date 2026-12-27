@@ -885,7 +885,109 @@ const GRUVBOX_LIGHT_COLORS: ThemeColors = ThemeColors {
     ],
 };
 
-const BUILTIN_PRESETS: [ThemePresetInfo; 15] = [
+const COZY_BLACK_COLORS: ThemeColors = ThemeColors {
+    canvas_bg: Rgb::new(0x00, 0x00, 0x00),
+    surface: Rgb::new(0x0D, 0x0B, 0x0A),
+    border: Rgb::new(0x26, 0x21, 0x1D),
+    text_primary: Rgb::new(0xED, 0xE0, 0xD4),
+    text_muted: Rgb::new(0x7F, 0x72, 0x68),
+    text_secondary: Rgb::new(0xC4, 0xB3, 0xA4),
+    accent: Rgb::new(0xE8, 0xA8, 0x7C),
+    accent_soft: Rgb::new(0xF3, 0xC9, 0xA8),
+    selection_bg: Rgba::new(0xE8, 0xA8, 0x7C, 56),
+    selection_inactive_bg: Rgba::new(0x26, 0x21, 0x1D, 204),
+    search_match_bg: Rgba::new(0xE8, 0xA8, 0x7C, 56),
+    search_active_bg: Rgba::new(0xE8, 0xA8, 0x7C, 115),
+    keyword: Rgb::new(0xE8, 0xA8, 0x7C),
+    string: Rgb::new(0xB5, 0xC9, 0x9A),
+    comment: Rgb::new(0x7F, 0x72, 0x68),
+    function: Rgb::new(0xF0, 0xC9, 0x87),
+    type_name: Rgb::new(0x9E, 0xC1, 0xCF),
+    number: Rgb::new(0xDF, 0xA2, 0xA2),
+    variable: Rgb::new(0xED, 0xE0, 0xD4),
+    punctuation: Rgb::new(0xB5, 0xA4, 0x96),
+    error: Rgb::new(0xE0, 0x7A, 0x7A),
+    warning: Rgb::new(0xF0, 0xC9, 0x87),
+    info: Rgb::new(0x9E, 0xC1, 0xCF),
+    virtual_error: Rgb::new(0xE8, 0xA0, 0xA0),
+    virtual_warning: Rgb::new(0xB5, 0xA4, 0x96),
+    diff_added: Rgb::new(0xB5, 0xC9, 0x9A),
+    diff_modified: Rgb::new(0xF0, 0xC9, 0x87),
+    diff_deleted: Rgb::new(0xE0, 0x7A, 0x7A),
+    terminal_bg: Rgb::new(0x00, 0x00, 0x00),
+    terminal_fg: Rgb::new(0xED, 0xE0, 0xD4),
+    ansi: [
+        Rgb::new(0x1C, 0x18, 0x15),
+        Rgb::new(0xE0, 0x7A, 0x7A),
+        Rgb::new(0xB5, 0xC9, 0x9A),
+        Rgb::new(0xF0, 0xC9, 0x87),
+        Rgb::new(0x9E, 0xC1, 0xCF),
+        Rgb::new(0xD4, 0xA5, 0xC4),
+        Rgb::new(0x9D, 0xC4, 0xB8),
+        Rgb::new(0xD6, 0xC7, 0xB8),
+        Rgb::new(0x7F, 0x72, 0x68),
+        Rgb::new(0xEB, 0x98, 0x98),
+        Rgb::new(0xC9, 0xDA, 0xB2),
+        Rgb::new(0xF5, 0xD9, 0xA5),
+        Rgb::new(0xB4, 0xD1, 0xDC),
+        Rgb::new(0xE2, 0xBE, 0xD5),
+        Rgb::new(0xB4, 0xD4, 0xCA),
+        Rgb::new(0xF7, 0xEE, 0xE5),
+    ],
+};
+
+const CRIMSON_DARK_COLORS: ThemeColors = ThemeColors {
+    canvas_bg: Rgb::new(0x0D, 0x0B, 0x0C),
+    surface: Rgb::new(0x16, 0x12, 0x14),
+    border: Rgb::new(0x2E, 0x22, 0x26),
+    text_primary: Rgb::new(0xF5, 0xF5, 0xF5),
+    text_muted: Rgb::new(0x8C, 0x7A, 0x80),
+    text_secondary: Rgb::new(0xD1, 0xC7, 0xCA),
+    accent: Rgb::new(0xEF, 0x44, 0x44),
+    accent_soft: Rgb::new(0xFC, 0xA5, 0xA5),
+    selection_bg: Rgba::new(0xEF, 0x44, 0x44, 60),
+    selection_inactive_bg: Rgba::new(0x3A, 0x26, 0x2B, 204),
+    search_match_bg: Rgba::new(0xEF, 0x44, 0x44, 56),
+    search_active_bg: Rgba::new(0xEF, 0x44, 0x44, 115),
+    keyword: Rgb::new(0xEF, 0x44, 0x44),
+    string: Rgb::new(0xFC, 0xA5, 0xA5),
+    comment: Rgb::new(0x8C, 0x7A, 0x80),
+    function: Rgb::new(0xFF, 0xFF, 0xFF),
+    type_name: Rgb::new(0xFB, 0x71, 0x85),
+    number: Rgb::new(0xF8, 0x71, 0x71),
+    variable: Rgb::new(0xF5, 0xF5, 0xF5),
+    punctuation: Rgb::new(0xD1, 0xC7, 0xCA),
+    error: Rgb::new(0xFF, 0x4D, 0x4F),
+    warning: Rgb::new(0xFB, 0xBF, 0x24),
+    info: Rgb::new(0xE5, 0xE5, 0xE5),
+    virtual_error: Rgb::new(0xFC, 0xA5, 0xA5),
+    virtual_warning: Rgb::new(0xD1, 0xC7, 0xCA),
+    diff_added: Rgb::new(0x4A, 0xDE, 0x80),
+    diff_modified: Rgb::new(0xFB, 0xBF, 0x24),
+    diff_deleted: Rgb::new(0xEF, 0x44, 0x44),
+    terminal_bg: Rgb::new(0x0D, 0x0B, 0x0C),
+    terminal_fg: Rgb::new(0xF5, 0xF5, 0xF5),
+    ansi: [
+        Rgb::new(0x1C, 0x16, 0x18),
+        Rgb::new(0xEF, 0x44, 0x44),
+        Rgb::new(0x4A, 0xDE, 0x80),
+        Rgb::new(0xFB, 0xBF, 0x24),
+        Rgb::new(0x93, 0xC5, 0xFD),
+        Rgb::new(0xFB, 0x71, 0x85),
+        Rgb::new(0xE5, 0xE5, 0xE5),
+        Rgb::new(0xF5, 0xF5, 0xF5),
+        Rgb::new(0x6E, 0x5D, 0x62),
+        Rgb::new(0xF8, 0x71, 0x71),
+        Rgb::new(0x86, 0xEF, 0xAC),
+        Rgb::new(0xFD, 0xE6, 0x8A),
+        Rgb::new(0xBF, 0xDB, 0xFE),
+        Rgb::new(0xFD, 0xA4, 0xAF),
+        Rgb::new(0xF5, 0xF5, 0xF5),
+        Rgb::new(0xFF, 0xFF, 0xFF),
+    ],
+};
+
+const BUILTIN_PRESETS: [ThemePresetInfo; 17] = [
     ThemePresetInfo {
         id: "lumen-amber",
         display_name: "Lumen Amber",
@@ -1005,6 +1107,22 @@ const BUILTIN_PRESETS: [ThemePresetInfo; 15] = [
         accent: GRUVBOX_LIGHT_COLORS.accent,
         canvas_bg: GRUVBOX_LIGHT_COLORS.canvas_bg,
         colors: GRUVBOX_LIGHT_COLORS,
+    },
+    ThemePresetInfo {
+        id: "cozy-black",
+        display_name: "Cozy Black",
+        is_light: false,
+        accent: COZY_BLACK_COLORS.accent,
+        canvas_bg: COZY_BLACK_COLORS.canvas_bg,
+        colors: COZY_BLACK_COLORS,
+    },
+    ThemePresetInfo {
+        id: "crimson-dark",
+        display_name: "Crimson Dark",
+        is_light: false,
+        accent: CRIMSON_DARK_COLORS.accent,
+        canvas_bg: CRIMSON_DARK_COLORS.canvas_bg,
+        colors: CRIMSON_DARK_COLORS,
     },
 ];
 
@@ -1218,7 +1336,7 @@ mod tests {
     #[test]
     fn all_builtin_presets_resolve_cleanly_in_order() {
         let presets = list_theme_presets();
-        assert_eq!(presets.len(), 15);
+        assert_eq!(presets.len(), 17);
         let ids: Vec<&str> = presets.iter().map(|p| p.id).collect();
         assert_eq!(
             ids,
@@ -1238,12 +1356,14 @@ mod tests {
                 "catppuccin-latte",
                 "solarized-light",
                 "gruvbox-light",
+                "cozy-black",
+                "crimson-dark",
             ]
         );
         assert!(!presets[0].is_light);
         assert!(presets[4].is_light);
         assert_eq!(presets.iter().filter(|p| p.is_light).count(), 4);
-        assert_eq!(presets.iter().filter(|p| !p.is_light).count(), 11);
+        assert_eq!(presets.iter().filter(|p| !p.is_light).count(), 13);
 
         let cfg = ThemeConfig::default();
         for preset in presets {

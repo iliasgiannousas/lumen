@@ -317,9 +317,9 @@ Run `Config: Open keybindings.toml`, `Config: Reload keybindings.toml`, or `Conf
 
 ### Color Themes
 
-Lumen ships with 15 built-in themes:
+Lumen ships with 17 built-in themes:
 
-- **Dark (11):** `lumen-amber` (default), `lumen-slate`, `nord-minimal`, `gruvbox-dark`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `one-dark`, `rose-pine`, `solarized-dark`, `everforest-dark`
+- **Dark (13):** `lumen-amber` (default), `lumen-slate`, `nord-minimal`, `gruvbox-dark`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `one-dark`, `rose-pine`, `solarized-dark`, `everforest-dark`, `cozy-black`, `crimson-dark`
 - **Light (4):** `lumen-light`, `catppuccin-latte`, `solarized-light`, `gruvbox-light`
 
 Run `Theme: Select Color Theme...` from the Command Palette (`Ctrl+Shift+P`) to browse and live-preview themes before confirming. You can also set the base preset and override individual hex color tokens under `[theme]` in `config.toml`:

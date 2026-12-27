@@ -638,7 +638,7 @@ show_status_bar = true
 [theme]
 # Built-in presets: "lumen-amber", "lumen-slate", "nord-minimal", "gruvbox-dark", "lumen-light",
 # "catppuccin-mocha", "tokyo-night", "dracula", "one-dark", "rose-pine", "solarized-dark",
-# "everforest-dark", "catppuccin-latte", "solarized-light", "gruvbox-light"
+# "everforest-dark", "catppuccin-latte", "solarized-light", "gruvbox-light", "cozy-black", "crimson-dark"
 preset = "lumen-amber"
 # Optional hex overrides (any omitted key inherits from the selected preset):
 # canvas_bg = "#0E1015"

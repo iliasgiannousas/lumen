@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn resolved_theme_all_presets_and_override() {
         let presets = lumen_core::list_theme_presets();
-        assert_eq!(presets.len(), 15);
+        assert_eq!(presets.len(), 17);
         for p in presets {
             let cfg = lumen_core::ThemeConfig {
                 preset: p.id.to_string(),
