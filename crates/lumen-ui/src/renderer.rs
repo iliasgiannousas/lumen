@@ -2319,46 +2319,73 @@ impl GpuRenderer {
                         quads.push(QuadInstance::new(sel_rect, sel_color));
                     }
 
-                    // Scrollbar track and thumb (rendered when scrollback history exists).
-                    if let Some(sb) = TerminalScrollbarLayout::compute(
+                    // Always-visible terminal scrollbar track and thumb.
+                    let scrollbar_layout = TerminalScrollbarLayout::compute(
                         grid.body_rect_px,
                         term.snapshot.scrollback_len,
                         term.snapshot.scrollback_offset,
                         term.snapshot.rows as usize,
                         scale,
-                    ) {
+                    );
+                    if let Some(track_rect) = scrollbar_layout
+                        .map(|sb| sb.track_rect_px)
+                        .or_else(|| TerminalScrollbarLayout::track_rect(grid.body_rect_px, scale))
+                    {
+                        let border_w = (1.0 * scale).round().max(1.0);
+                        let sep_x = (track_rect[0] - (2.0 * scale).round()).max(bx);
                         let track_color = ThemeColor::rgba(
                             resolved_theme.text_muted.r,
                             resolved_theme.text_muted.g,
                             resolved_theme.text_muted.b,
-                            36,
+                            56,
                         )
                         .to_gpu_rgba(self.surface_is_srgb);
-                        let thumb_color = if term.scrollbar_dragging {
-                            ThemeColor::rgba(
-                                resolved_theme.accent.r,
-                                resolved_theme.accent.g,
-                                resolved_theme.accent.b,
-                                220,
-                            )
-                        } else if term.scrollbar_hovered {
-                            ThemeColor::rgba(
-                                resolved_theme.text_primary.r,
-                                resolved_theme.text_primary.g,
-                                resolved_theme.text_primary.b,
-                                170,
-                            )
+                        let sep_color = ThemeColor::rgba(
+                            resolved_theme.border.r,
+                            resolved_theme.border.g,
+                            resolved_theme.border.b,
+                            200,
+                        )
+                        .to_gpu_rgba(self.surface_is_srgb);
+                        quads.push(QuadInstance::new([sep_x, by, border_w, bh], sep_color));
+                        quads.push(QuadInstance::new(track_rect, track_color));
+
+                        if let Some(sb) = scrollbar_layout {
+                            let thumb_color = if term.scrollbar_dragging {
+                                ThemeColor::rgba(
+                                    resolved_theme.accent.r,
+                                    resolved_theme.accent.g,
+                                    resolved_theme.accent.b,
+                                    245,
+                                )
+                            } else if term.scrollbar_hovered {
+                                ThemeColor::rgba(
+                                    resolved_theme.text_primary.r,
+                                    resolved_theme.text_primary.g,
+                                    resolved_theme.text_primary.b,
+                                    225,
+                                )
+                            } else {
+                                ThemeColor::rgba(
+                                    resolved_theme.text_secondary.r,
+                                    resolved_theme.text_secondary.g,
+                                    resolved_theme.text_secondary.b,
+                                    195,
+                                )
+                            }
+                            .to_gpu_rgba(self.surface_is_srgb);
+                            quads.push(QuadInstance::new(sb.thumb_rect_px, thumb_color));
                         } else {
-                            ThemeColor::rgba(
+                            // Subtle full-height thumb indicator when there is no scrollback history yet.
+                            let idle_thumb_color = ThemeColor::rgba(
                                 resolved_theme.text_muted.r,
                                 resolved_theme.text_muted.g,
                                 resolved_theme.text_muted.b,
-                                135,
+                                95,
                             )
+                            .to_gpu_rgba(self.surface_is_srgb);
+                            quads.push(QuadInstance::new(track_rect, idle_thumb_color));
                         }
-                        .to_gpu_rgba(self.surface_is_srgb);
-                        quads.push(QuadInstance::new(sb.track_rect_px, track_color));
-                        quads.push(QuadInstance::new(sb.thumb_rect_px, thumb_color));
                     }
 
                     // Non-blinking Warm Amber cursor (solid when focused, hollow when unfocused, hidden on DECTCEM hide).

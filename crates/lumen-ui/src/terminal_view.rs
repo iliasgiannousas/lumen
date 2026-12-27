@@ -5,9 +5,11 @@ use crate::editor_view::{FONT_SIZE_LOGICAL, LINE_HEIGHT_LOGICAL, MONO_CELL_WIDTH
 
 pub const TERMINAL_PAD_X_LOGICAL: f32 = 8.0;
 pub const TERMINAL_PAD_Y_LOGICAL: f32 = 6.0;
-pub const TERMINAL_SCROLLBAR_WIDTH_LOGICAL: f32 = 6.0;
+pub const TERMINAL_SCROLLBAR_WIDTH_LOGICAL: f32 = 8.0;
 pub const TERMINAL_SCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
-pub const TERMINAL_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 20.0;
+pub const TERMINAL_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 24.0;
+pub const TERMINAL_SCROLLBAR_GUTTER_LOGICAL: f32 =
+    TERMINAL_SCROLLBAR_WIDTH_LOGICAL + 2.0 * TERMINAL_SCROLLBAR_MARGIN_LOGICAL;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerminalScrollbarLayout {
@@ -20,6 +22,28 @@ pub struct TerminalScrollbarLayout {
 }
 
 impl TerminalScrollbarLayout {
+    pub fn track_rect(body_rect_px: [f32; 4], scale_factor: f32) -> Option<[f32; 4]> {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let [bx, by, bw, bh] = body_rect_px;
+        if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() {
+            return None;
+        }
+        let margin_px = (TERMINAL_SCROLLBAR_MARGIN_LOGICAL * scale).round();
+        let track_w_px = (TERMINAL_SCROLLBAR_WIDTH_LOGICAL * scale).round().max(6.0);
+        let track_h_px = (bh - 2.0 * margin_px).max(0.0);
+        if bw < track_w_px + 2.0 * margin_px || track_h_px < 4.0 {
+            return None;
+        }
+
+        let track_x_px = bx + bw - track_w_px - margin_px;
+        let track_y_px = by + margin_px;
+        Some([track_x_px, track_y_px, track_w_px, track_h_px])
+    }
+
     pub fn compute(
         body_rect_px: [f32; 4],
         scrollback_len: usize,
@@ -35,19 +59,9 @@ impl TerminalScrollbarLayout {
         } else {
             1.0
         };
-        let [bx, by, bw, bh] = body_rect_px;
-        if !bx.is_finite() || !by.is_finite() || !bw.is_finite() || !bh.is_finite() {
-            return None;
-        }
-        let margin_px = (TERMINAL_SCROLLBAR_MARGIN_LOGICAL * scale).round();
-        let track_w_px = (TERMINAL_SCROLLBAR_WIDTH_LOGICAL * scale).round().max(4.0);
-        let track_h_px = (bh - 2.0 * margin_px).max(0.0);
-        if bw < track_w_px + 2.0 * margin_px || track_h_px < 4.0 {
-            return None;
-        }
-
-        let track_x_px = bx + bw - track_w_px - margin_px;
-        let track_y_px = by + margin_px;
+        let [bx, by, bw, _bh] = body_rect_px;
+        let [track_x_px, track_y_px, track_w_px, track_h_px] =
+            Self::track_rect(body_rect_px, scale)?;
         let hit_pad_px = (4.0 * scale).round();
         let hit_x_px = (track_x_px - hit_pad_px).max(bx);
         let hit_w_px = (bx + bw - hit_x_px).max(0.0);
@@ -68,7 +82,7 @@ impl TerminalScrollbarLayout {
         Some(Self {
             track_rect_px: [track_x_px, track_y_px, track_w_px, track_h_px],
             thumb_rect_px: [track_x_px, thumb_y_px, track_w_px, thumb_h_px],
-            hit_rect_px: [hit_x_px, by, hit_w_px, bh],
+            hit_rect_px: [hit_x_px, by, hit_w_px, body_rect_px[3]],
             scrollback_len,
             scrollback_offset: clamped_offset,
             visible_rows,
@@ -185,6 +199,9 @@ impl TerminalGridMetrics {
         let clean_rect = [bx, by, bw, bh];
 
         let pad_x_px = (TERMINAL_PAD_X_LOGICAL * scale).round();
+        let pad_right_px = (TERMINAL_SCROLLBAR_GUTTER_LOGICAL * scale)
+            .round()
+            .max(pad_x_px);
         let pad_y_px = (TERMINAL_PAD_Y_LOGICAL * scale).round();
         let origin_x_px = bx + pad_x_px;
         let origin_y_px = by + pad_y_px;
@@ -192,7 +209,7 @@ impl TerminalGridMetrics {
         let cell_w_px = (cell_w_logical * scale).max(1.0);
         let cell_h_px = (lh * scale).max(1.0);
 
-        let inner_w_px = (bw - 2.0 * pad_x_px).max(0.0);
+        let inner_w_px = (bw - pad_x_px - pad_right_px).max(0.0);
         let inner_h_px = (bh - 2.0 * pad_y_px).max(0.0);
 
         let cols = ((inner_w_px / cell_w_px).floor().max(1.0)).min(u16::MAX as f32) as u16;
@@ -855,10 +872,16 @@ mod tests {
         let mid = TerminalScrollbarLayout::compute(body, 100, 50, 20, 1.0).unwrap();
 
         // Track sits inside right margin.
-        assert_eq!(bottom.track_rect_px[0], 402.0);
+        assert_eq!(bottom.track_rect_px[0], 400.0);
         assert_eq!(bottom.track_rect_px[1], 22.0);
-        assert_eq!(bottom.track_rect_px[2], 6.0);
+        assert_eq!(bottom.track_rect_px[2], 8.0);
         assert_eq!(bottom.track_rect_px[3], 200.0);
+
+        // Track rect is always computable when body has enough room, even without scrollback.
+        assert_eq!(
+            TerminalScrollbarLayout::track_rect(body, 1.0),
+            Some([400.0, 22.0, 8.0, 200.0])
+        );
 
         // Thumb at bottom when offset == 0, at top when offset == scrollback_len.
         let bottom_edge = bottom.thumb_rect_px[1] + bottom.thumb_rect_px[3];
