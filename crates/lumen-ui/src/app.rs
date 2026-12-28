@@ -23928,7 +23928,10 @@ command = "does.not.exist"
         ));
         assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
         assert!(!app.peek_widget.is_visible());
-        assert_eq!(app.active_doc().path().unwrap(), file_b.as_path());
+        assert_eq!(
+            normalize_path(app.active_doc().path().unwrap()),
+            normalize_path(&file_b)
+        );
 
         // Problems panel toggle + diagnostic jump.
         app.lsp_ui
@@ -23950,7 +23953,10 @@ command = "does.not.exist"
         assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
         assert_eq!(app.focus_target, FocusTarget::ProblemsPanel);
         assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
-        assert_eq!(app.active_doc().path().unwrap(), file_a.as_path());
+        assert_eq!(
+            normalize_path(app.active_doc().path().unwrap()),
+            normalize_path(&file_a)
+        );
         assert_eq!(app.active_doc().line_col(), (2, 8));
 
         // Inlay hints shift caret_rect_px_for_pane & toggle cleanly.
@@ -24004,7 +24010,10 @@ command = "does.not.exist"
             None
         ));
         assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
-        assert_eq!(app.active_doc().path().unwrap(), file_b.as_path());
+        assert_eq!(
+            normalize_path(app.active_doc().path().unwrap()),
+            normalize_path(&file_b)
+        );
 
         // Hierarchy popup navigation & direction switch.
         app.hierarchy_popup.open_with_roots(
@@ -24046,7 +24055,10 @@ command = "does.not.exist"
         ));
         assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
         assert!(!app.hierarchy_popup.is_visible());
-        assert_eq!(app.active_doc().path().unwrap(), file_a.as_path());
+        assert_eq!(
+            normalize_path(app.active_doc().path().unwrap()),
+            normalize_path(&file_a)
+        );
     }
 
     #[test]
@@ -24155,6 +24167,7 @@ command = "does.not.exist"
         run(&["init"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "Test User"]);
+        run(&["config", "core.autocrlf", "false"]);
     }
 
     #[test]

@@ -89,6 +89,7 @@ fn init_test_repo(dir: &Path) {
     run_git(dir, &["init", "-b", "main"]);
     run_git(dir, &["config", "user.email", "test@lumen.dev"]);
     run_git(dir, &["config", "user.name", "Lumen Test"]);
+    run_git(dir, &["config", "core.autocrlf", "false"]);
 }
 
 #[test]
@@ -470,9 +471,13 @@ fn real_git_local_bare_remote_push_and_pull() {
     run_git(&repo_a, &["push", "-u", "origin", "main"]);
 
     // Clone to repo_b
-    run_git(dir.path(), &["clone", &bare_str, "repo_b"]);
+    run_git(
+        dir.path(),
+        &["clone", "-c", "core.autocrlf=false", &bare_str, "repo_b"],
+    );
     run_git(&repo_b, &["config", "user.email", "b@lumen.dev"]);
     run_git(&repo_b, &["config", "user.name", "User B"]);
+    run_git(&repo_b, &["config", "core.autocrlf", "false"]);
 
     // Push from repo_b using git_push
     fs::write(repo_b.join("README.md"), "v2 from b\n").unwrap();

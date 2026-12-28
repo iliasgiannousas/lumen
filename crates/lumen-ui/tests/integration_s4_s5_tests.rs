@@ -86,6 +86,7 @@ fn init_repo(repo: &Path) {
     run_git(repo, &["init"]);
     run_git(repo, &["config", "user.email", "tester@example.com"]);
     run_git(repo, &["config", "user.name", "Tester"]);
+    run_git(repo, &["config", "core.autocrlf", "false"]);
 }
 
 fn submit_and_wait(worker: &GitWorker, task: GitTask) -> GitTaskResult {
