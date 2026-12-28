@@ -2489,6 +2489,118 @@ pub fn compute_selection_line_segments_for_range(
     segments
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OccurrenceHighlight {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+}
+
+const MAX_SELECTION_HIGHLIGHT_LEN_CHARS: usize = 256;
+
+fn is_occurrence_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+pub fn compute_selection_occurrence_highlights(
+    doc: &Document,
+    selections: &[lumen_core::Selection],
+    primary_index: usize,
+    visible_range: Range<usize>,
+) -> Vec<OccurrenceHighlight> {
+    if visible_range.is_empty() || selections.is_empty() {
+        return Vec::new();
+    }
+    let primary = selections[primary_index.min(selections.len() - 1)];
+    if primary.is_empty() {
+        return Vec::new();
+    }
+    let rope = doc.rope();
+    let doc_len = doc.len_chars();
+    let (raw_a, raw_b) = primary.range();
+    let sel_start = raw_a.min(raw_b).min(doc_len);
+    let sel_end = raw_a.max(raw_b).min(doc_len);
+    if sel_start >= sel_end || sel_end - sel_start > MAX_SELECTION_HIGHLIGHT_LEN_CHARS {
+        return Vec::new();
+    }
+    let needle = rope.slice(sel_start..sel_end).to_string();
+    if needle.is_empty() || needle.contains(['\n', '\r']) || needle.chars().all(char::is_whitespace)
+    {
+        return Vec::new();
+    }
+
+    let needle_chars = needle.chars().count();
+    let is_word_needle = needle.chars().all(is_occurrence_word_char);
+    let whole_word = is_word_needle
+        && (sel_start == 0 || !is_occurrence_word_char(rope.char(sel_start - 1)))
+        && (sel_end >= doc_len || !is_occurrence_word_char(rope.char(sel_end)));
+
+    let end_line = visible_range.end.min(doc.len_lines());
+    let mut highlights = Vec::new();
+
+    for line in visible_range.start..end_line {
+        let Some(line_str) = doc.line_str(line) else {
+            continue;
+        };
+        if line_str.len() < needle.len() {
+            continue;
+        }
+        let line_start_char = rope.line_to_char(line);
+        let mut byte_pos = 0usize;
+        let mut char_pos = 0usize;
+
+        while byte_pos <= line_str.len().saturating_sub(needle.len()) {
+            let Some(rel) = line_str[byte_pos..].find(&needle) else {
+                break;
+            };
+            let match_byte = byte_pos + rel;
+            let col_start = char_pos + line_str[byte_pos..match_byte].chars().count();
+            let col_end = col_start + needle_chars;
+            let match_end_byte = match_byte + needle.len();
+
+            let boundary_ok = if whole_word {
+                let before_ok = line_str[..match_byte]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_occurrence_word_char(c));
+                let after_ok = line_str[match_end_byte..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_occurrence_word_char(c));
+                before_ok && after_ok
+            } else {
+                true
+            };
+
+            let match_char_start = line_start_char + col_start;
+            let match_char_end = line_start_char + col_end;
+            let overlaps_selection = selections.iter().any(|sel| {
+                let (sa, sb) = sel.range();
+                let s_start = sa.min(sb).min(doc_len);
+                let s_end = sa.max(sb).min(doc_len);
+                match_char_start < s_end && match_char_end > s_start
+            });
+
+            if boundary_ok && !overlaps_selection {
+                highlights.push(OccurrenceHighlight {
+                    line,
+                    col_start,
+                    col_end,
+                });
+                byte_pos = match_end_byte;
+                char_pos = col_end;
+            } else {
+                let step_ch = line_str[match_byte..].chars().next();
+                let step = step_ch.map_or(1, char::len_utf8);
+                byte_pos = match_byte + step;
+                char_pos = col_start + usize::from(step_ch.is_some());
+            }
+        }
+    }
+
+    highlights
+}
+
 pub fn virtual_text_fits_pane(
     pane: &PaneRect,
     scale_factor: f32,

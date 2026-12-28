@@ -1753,6 +1753,137 @@ impl GpuRenderer {
                 }
             }
 
+            if input.is_active_pane
+                && focus_target == FocusTarget::Editor
+                && !visible_range.is_empty()
+            {
+                let occurrences = editor_view::compute_selection_occurrence_highlights(
+                    input.doc,
+                    selections,
+                    primary_index,
+                    visible_range.clone(),
+                );
+                if !occurrences.is_empty() {
+                    let (fill_alpha, border_alpha) = if resolved_theme.is_light {
+                        (26u8, 56u8)
+                    } else {
+                        (32u8, 64u8)
+                    };
+                    let occ_base = resolved_theme.text_primary;
+                    let occ_fill = ThemeColor::rgba(occ_base.r, occ_base.g, occ_base.b, fill_alpha)
+                        .to_gpu_rgba(self.surface_is_srgb);
+                    let occ_border =
+                        ThemeColor::rgba(occ_base.r, occ_base.g, occ_base.b, border_alpha)
+                            .to_gpu_rgba(self.surface_is_srgb);
+                    let border_px = scale.max(1.0);
+                    let push_occ_rect = |quads: &mut Vec<QuadInstance>, rect: [f32; 4]| {
+                        let [x, y, w, h] = rect;
+                        if w <= 0.0 || h <= 0.0 {
+                            return;
+                        }
+                        quads.push(QuadInstance::new(rect, occ_fill));
+                        let b = border_px.min(w * 0.5).min(h * 0.5);
+                        quads.push(QuadInstance::new([x, y, w, b], occ_border));
+                        quads.push(QuadInstance::new([x, y + h - b, w, b], occ_border));
+                        let inner_h = (h - 2.0 * b).max(0.0);
+                        if inner_h > 0.0 {
+                            quads.push(QuadInstance::new([x, y + b, b, inner_h], occ_border));
+                            quads.push(QuadInstance::new(
+                                [x + w - b, y + b, b, inner_h],
+                                occ_border,
+                            ));
+                        }
+                    };
+
+                    let mut cached_line_idx: Option<usize> = None;
+                    let mut cached_line_str = String::new();
+
+                    for occ in occurrences {
+                        if !shaped_range.contains(&occ.line) {
+                            continue;
+                        }
+                        if cached_line_idx != Some(occ.line) {
+                            cached_line_str = input.doc.line_str(occ.line).unwrap_or_default();
+                            cached_line_idx = Some(occ.line);
+                        }
+                        let line_char_len = cached_line_str.chars().count();
+                        let clamped_start = occ.col_start.min(line_char_len);
+                        let clamped_end = occ.col_end.min(line_char_len).max(clamped_start);
+                        if clamped_end <= clamped_start {
+                            continue;
+                        }
+                        let line_offset = occ.line - shaped_range.start;
+                        if let Some(ref wl) = synced.wrap_layout {
+                            for (vrow, lstart, lend) in
+                                wl.map_span(line_offset, clamped_start, clamped_end)
+                            {
+                                let slice = wl.row_byte_slice(&cached_line_str, line_offset, vrow);
+                                let start_byte = editor_view::line_local_byte_offset(slice, lstart);
+                                let end_byte = editor_view::line_local_byte_offset(slice, lend);
+                                let start_adv = measure_cursor_advance(
+                                    &pb.editor_buffer,
+                                    vrow,
+                                    start_byte,
+                                    lstart,
+                                    cell_w_logical,
+                                );
+                                let end_adv = measure_cursor_advance(
+                                    &pb.editor_buffer,
+                                    vrow,
+                                    end_byte,
+                                    lend,
+                                    cell_w_logical,
+                                );
+                                if let Some(rect) =
+                                    editor_view::compute_highlight_rect_px_in_pane_scrolled(
+                                        view,
+                                        pane_rect,
+                                        input.scroll_y,
+                                        input.scroll_x,
+                                        shaped_range.start + vrow,
+                                        start_adv,
+                                        end_adv,
+                                    )
+                                {
+                                    push_occ_rect(&mut quads, rect);
+                                }
+                            }
+                            continue;
+                        }
+                        let visible_line_idx = line_offset;
+                        let start_byte =
+                            editor_view::line_local_byte_offset(&cached_line_str, clamped_start);
+                        let end_byte =
+                            editor_view::line_local_byte_offset(&cached_line_str, clamped_end);
+                        let start_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            visible_line_idx,
+                            start_byte,
+                            clamped_start,
+                            cell_w_logical,
+                        );
+                        let end_adv = measure_cursor_advance(
+                            &pb.editor_buffer,
+                            visible_line_idx,
+                            end_byte,
+                            clamped_end,
+                            cell_w_logical,
+                        );
+                        if let Some(rect) = editor_view::compute_highlight_rect_px_in_pane_scrolled(
+                            view,
+                            pane_rect,
+                            input.scroll_y,
+                            input.scroll_x,
+                            occ.line,
+                            start_adv,
+                            end_adv,
+                        ) {
+                            push_occ_rect(&mut quads, rect);
+                        }
+                    }
+                }
+            }
+
             if input.show_search_highlights && search_overlay.is_open() && !visible_range.is_empty()
             {
                 let matches = search_overlay.matches();
