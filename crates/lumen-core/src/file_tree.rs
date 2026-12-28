@@ -5,8 +5,60 @@ use std::path::{Component, Path, PathBuf};
 
 use ignore::Match;
 use ignore::gitignore::Gitignore;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::normalize_path;
+
+const MAX_FILTER_SCAN_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitIgnoreMode {
+    #[default]
+    Hide,
+    Dim,
+    Show,
+}
+
+impl GitIgnoreMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dim" => Self::Dim,
+            "show" => Self::Show,
+            _ => Self::Hide,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hide => "hide",
+            Self::Dim => "dim",
+            Self::Show => "show",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hide => "Hide Ignored",
+            Self::Dim => "Dim Ignored",
+            Self::Show => "Show Ignored",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Hide => Self::Dim,
+            Self::Dim => Self::Show,
+            Self::Show => Self::Hide,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeRowMeta {
+    pub is_ignored: bool,
+    pub is_dotfile: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeRow {
@@ -23,8 +75,12 @@ pub struct FileTree {
     extra_roots: Vec<PathBuf>,
     expanded: HashSet<PathBuf>,
     rows: Vec<TreeRow>,
+    row_meta: Vec<TreeRowMeta>,
     selected_index: usize,
     scroll_offset: usize,
+    gitignore_mode: GitIgnoreMode,
+    show_dotfiles: bool,
+    filter_query: String,
 }
 
 struct DirChild {
@@ -32,6 +88,17 @@ struct DirChild {
     name: String,
     name_lower: String,
     is_dir: bool,
+    is_ignored: bool,
+    is_dotfile: bool,
+}
+
+struct FilterNode {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+    meta: TreeRowMeta,
+    matched_self: bool,
+    children: Vec<FilterNode>,
 }
 
 impl FileTree {
@@ -41,8 +108,12 @@ impl FileTree {
             extra_roots: Vec::new(),
             expanded: HashSet::new(),
             rows: Vec::new(),
+            row_meta: Vec::new(),
             selected_index: 0,
             scroll_offset: 0,
+            gitignore_mode: GitIgnoreMode::Hide,
+            show_dotfiles: true,
+            filter_query: String::new(),
         };
         tree.rebuild_rows();
         tree
@@ -54,6 +125,75 @@ impl FileTree {
 
     pub fn extra_roots(&self) -> &[PathBuf] {
         &self.extra_roots
+    }
+
+    pub fn gitignore_mode(&self) -> GitIgnoreMode {
+        self.gitignore_mode
+    }
+
+    pub fn set_gitignore_mode(&mut self, mode: GitIgnoreMode) {
+        if self.gitignore_mode == mode {
+            return;
+        }
+        let prev_selected = self.rows.get(self.selected_index).map(|r| r.path.clone());
+        self.gitignore_mode = mode;
+        self.rebuild_rows();
+        self.restore_selection_or_clamp(prev_selected.as_deref());
+    }
+
+    pub fn cycle_gitignore_mode(&mut self) -> GitIgnoreMode {
+        let next = self.gitignore_mode.next();
+        self.set_gitignore_mode(next);
+        next
+    }
+
+    pub fn show_dotfiles(&self) -> bool {
+        self.show_dotfiles
+    }
+
+    pub fn set_show_dotfiles(&mut self, show: bool) {
+        if self.show_dotfiles == show {
+            return;
+        }
+        let prev_selected = self.rows.get(self.selected_index).map(|r| r.path.clone());
+        self.show_dotfiles = show;
+        self.rebuild_rows();
+        self.restore_selection_or_clamp(prev_selected.as_deref());
+    }
+
+    pub fn toggle_dotfiles(&mut self) -> bool {
+        let next = !self.show_dotfiles;
+        self.set_show_dotfiles(next);
+        next
+    }
+
+    pub fn filter_query(&self) -> &str {
+        &self.filter_query
+    }
+
+    pub fn set_filter_query(&mut self, query: impl Into<String>) {
+        let next = query.into();
+        if self.filter_query == next {
+            return;
+        }
+        let prev_selected = self.rows.get(self.selected_index).map(|r| r.path.clone());
+        self.filter_query = next;
+        self.rebuild_rows();
+        self.restore_selection_or_clamp(prev_selected.as_deref());
+    }
+
+    pub fn clear_filter(&mut self) {
+        if !self.filter_query.is_empty() {
+            self.set_filter_query(String::new());
+        }
+    }
+
+    pub fn row_meta(&self, idx: usize) -> Option<TreeRowMeta> {
+        self.row_meta.get(idx).copied()
+    }
+
+    pub fn rows_meta(&self) -> &[TreeRowMeta] {
+        &self.row_meta
     }
 
     /// Adds an additional root folder to the workspace tree.
@@ -313,6 +453,17 @@ impl FileTree {
         }
     }
 
+    fn restore_selection_or_clamp(&mut self, prev_selected: Option<&Path>) {
+        if let Some(prev) = prev_selected
+            && let Some(pos) = self.rows.iter().position(|r| r.path == prev)
+        {
+            self.selected_index = pos;
+        } else {
+            self.clamp_selected();
+        }
+        self.clamp_scroll_bounds();
+    }
+
     fn clamp_selected(&mut self) {
         if self.rows.is_empty() {
             self.selected_index = 0;
@@ -331,6 +482,14 @@ impl FileTree {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        self.row_meta.clear();
+
+        let query = self.filter_query.trim().to_string();
+        if !query.is_empty() {
+            self.rebuild_filtered_rows(&query);
+            return;
+        }
+
         if self.extra_roots.is_empty() {
             let mut ignore_stack = Vec::new();
             self.read_dir_into_rows(&self.root.clone(), 0, &mut ignore_stack);
@@ -340,11 +499,8 @@ impl FileTree {
             .chain(self.extra_roots.iter().cloned())
             .collect();
         for root in roots {
-            let name = root
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
+            let name = root_display_name(&root);
+            let is_dotfile = name.starts_with('.');
             let is_expanded = self.expanded.contains(&root);
             self.rows.push(TreeRow {
                 path: root.clone(),
@@ -353,9 +509,202 @@ impl FileTree {
                 is_dir: true,
                 is_expanded,
             });
+            self.row_meta.push(TreeRowMeta {
+                is_ignored: false,
+                is_dotfile,
+            });
             if is_expanded {
                 let mut ignore_stack = Vec::new();
                 self.read_dir_into_rows(&root, 1, &mut ignore_stack);
+            }
+        }
+    }
+
+    fn rebuild_filtered_rows(&mut self, query: &str) {
+        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+        let mut haystack_buf = Vec::new();
+        let mut visited_count = 0usize;
+
+        if self.extra_roots.is_empty() {
+            let root = self.root.clone();
+            let mut ignore_stack = Vec::new();
+            let nodes = self.collect_filtered_children(
+                &root,
+                &root,
+                &mut ignore_stack,
+                &pattern,
+                &mut matcher,
+                &mut haystack_buf,
+                &mut visited_count,
+            );
+            self.emit_filter_nodes(&nodes, 0);
+            return;
+        }
+
+        let roots: Vec<PathBuf> = std::iter::once(self.root.clone())
+            .chain(self.extra_roots.iter().cloned())
+            .collect();
+        for root in roots {
+            let name = root_display_name(&root);
+            let is_dotfile = name.starts_with('.');
+            let mut ignore_stack = Vec::new();
+            let children = self.collect_filtered_children(
+                &root,
+                &root,
+                &mut ignore_stack,
+                &pattern,
+                &mut matcher,
+                &mut haystack_buf,
+                &mut visited_count,
+            );
+            let hay = Utf32Str::new(&name, &mut haystack_buf);
+            let matched_root = pattern.score(hay, &mut matcher).is_some();
+            if matched_root || !children.is_empty() {
+                self.rows.push(TreeRow {
+                    path: root,
+                    name,
+                    depth: 0,
+                    is_dir: true,
+                    is_expanded: !children.is_empty(),
+                });
+                self.row_meta.push(TreeRowMeta {
+                    is_ignored: false,
+                    is_dotfile,
+                });
+                self.emit_filter_nodes(&children, 1);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_filtered_children(
+        &self,
+        root: &Path,
+        dir: &Path,
+        ignore_stack: &mut Vec<Gitignore>,
+        pattern: &Pattern,
+        matcher: &mut Matcher,
+        haystack_buf: &mut Vec<char>,
+        visited_count: &mut usize,
+    ) -> Vec<FilterNode> {
+        if *visited_count >= MAX_FILTER_SCAN_ENTRIES {
+            return Vec::new();
+        }
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+
+        let mut pushed_gitignore = false;
+        let gi_path = dir.join(".gitignore");
+        if gi_path.is_file() {
+            let (gi, _err) = Gitignore::new(&gi_path);
+            ignore_stack.push(gi);
+            pushed_gitignore = true;
+        }
+
+        let mut children = Vec::new();
+        for entry_res in read_dir {
+            if *visited_count >= MAX_FILTER_SCAN_ENTRIES {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let entry_path = entry.path();
+            let ft = entry.file_type().ok();
+            let is_symlink = ft.as_ref().is_some_and(fs::FileType::is_symlink);
+            let is_dir = match ft {
+                Some(t) if t.is_symlink() => entry_path.is_dir(),
+                Some(t) => t.is_dir(),
+                None => entry_path.is_dir(),
+            };
+
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_dir && matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+            let is_dotfile = name.starts_with('.');
+            if !self.show_dotfiles && is_dotfile {
+                continue;
+            }
+            let ignored = is_ignored(&entry_path, is_dir, ignore_stack);
+            if self.gitignore_mode == GitIgnoreMode::Hide
+                && ignored
+                && !(!is_dir && is_env_file(&name))
+            {
+                continue;
+            }
+
+            *visited_count += 1;
+
+            let rel_str = entry_path
+                .strip_prefix(root)
+                .unwrap_or(&entry_path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let hay = Utf32Str::new(&rel_str, haystack_buf);
+            let matched_self = pattern.score(hay, matcher).is_some();
+
+            let sub_children = if is_dir && !is_symlink {
+                self.collect_filtered_children(
+                    root,
+                    &entry_path,
+                    ignore_stack,
+                    pattern,
+                    matcher,
+                    haystack_buf,
+                    visited_count,
+                )
+            } else {
+                Vec::new()
+            };
+
+            if matched_self || !sub_children.is_empty() {
+                children.push(FilterNode {
+                    path: entry_path,
+                    name,
+                    is_dir,
+                    meta: TreeRowMeta {
+                        is_ignored: ignored,
+                        is_dotfile,
+                    },
+                    matched_self,
+                    children: sub_children,
+                });
+            }
+        }
+
+        children.sort_by(|a, b| {
+            (!a.is_dir)
+                .cmp(&(!b.is_dir))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        if pushed_gitignore {
+            ignore_stack.pop();
+        }
+
+        children
+    }
+
+    fn emit_filter_nodes(&mut self, nodes: &[FilterNode], depth: usize) {
+        for node in nodes {
+            if !node.matched_self && node.children.is_empty() {
+                continue;
+            }
+            let is_expanded = node.is_dir && !node.children.is_empty();
+            self.rows.push(TreeRow {
+                path: node.path.clone(),
+                name: node.name.clone(),
+                depth,
+                is_dir: node.is_dir,
+                is_expanded,
+            });
+            self.row_meta.push(node.meta);
+            if is_expanded {
+                self.emit_filter_nodes(&node.children, depth + 1);
             }
         }
     }
@@ -389,7 +738,15 @@ impl FileTree {
             if is_dir && matches!(name.as_str(), ".git" | "target" | "node_modules") {
                 continue;
             }
-            if !(!is_dir && is_env_file(&name)) && is_ignored(&entry_path, is_dir, ignore_stack) {
+            let is_dotfile = name.starts_with('.');
+            if !self.show_dotfiles && is_dotfile {
+                continue;
+            }
+            let ignored = is_ignored(&entry_path, is_dir, ignore_stack);
+            if self.gitignore_mode == GitIgnoreMode::Hide
+                && ignored
+                && !(!is_dir && is_env_file(&name))
+            {
                 continue;
             }
 
@@ -399,6 +756,8 @@ impl FileTree {
                 name,
                 name_lower,
                 is_dir,
+                is_ignored: ignored,
+                is_dotfile,
             });
         }
 
@@ -419,6 +778,10 @@ impl FileTree {
                 is_dir: child.is_dir,
                 is_expanded,
             });
+            self.row_meta.push(TreeRowMeta {
+                is_ignored: child.is_ignored,
+                is_dotfile: child.is_dotfile,
+            });
             if is_expanded {
                 self.read_dir_into_rows(&child_path, depth + 1, ignore_stack);
             }
@@ -428,6 +791,13 @@ impl FileTree {
             ignore_stack.pop();
         }
     }
+}
+
+fn root_display_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
 fn is_env_file(name: &str) -> bool {

@@ -5,45 +5,111 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_core::bookmarks::BookmarkStore;
+use lumen_core::editing::CaseTransform;
+use lumen_core::encoding::FileEncoding;
+use lumen_core::file_ops::{
+    create_file, delete_path, duplicate_path, find_buffers_under_path, move_path,
+    remap_open_buffers, rename_path, reveal_in_os_file_manager,
+};
+use lumen_core::file_tree::GitIgnoreMode;
+use lumen_core::file_watcher::{FileWatchEvent, FileWatcher};
+use lumen_core::folding::{FoldState, VisualLineMap, compute_tree_sitter_folds};
+use lumen_core::git::GitFileStatusKind;
+use lumen_core::git_diff::{compute_hunks, to_git_relative_path};
+use lumen_core::git_scm::{
+    GitBlameLine, GitBranchInfo, GitTask, GitTaskResult, GitWorker, discover_repo_root,
+    format_blame_annotation, git_show_head_content, git_show_index_content,
+};
+use lumen_core::merge_conflict::{
+    ConflictChoice, ConflictRegion, next_conflict_line, parse_conflicts, prev_conflict_line,
+    resolve_conflict_at_line,
+};
+use lumen_core::pane::{ClosedTabEntry, ClosedTabHistory, PaneTabState};
+use lumen_core::project_search::{
+    ProjectSearchOptions, apply_project_replace, build_replace_preview,
+    run_project_search_with_progress_ex,
+};
+use lumen_core::recent_workspaces::RecentWorkspacesStore;
+use lumen_core::semantic_tokens::{DocumentHighlightItem, InlayHintItem, SemanticTokenSpan};
+use lumen_core::snippets::{SnippetLibrary, SnippetSession};
+use lumen_core::symbols_fallback::{
+    StickyScrollHeader, enclosing_symbols_at, extract_tree_sitter_outline,
+    sticky_scroll_headers_with_doc,
+};
 use lumen_core::{
     BufferId, BufferManager, CommandId, DEFAULT_MAX_PER_FILE, DiagnosticStore, DiffMarkers,
     Document, FileSearchGroup, FileTree, GitHeadStatus, LumenConfig, MatchSpan, NavLocation,
     NavigationHistory, OutlineSymbol, PaneState, PaneViewState, ProjectStore, SavedLayout,
     SavedPane, SavedTerminalNode, SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState,
     SavedWorkspaceNode, SavedWorkspacePane, SearchOptions, Selection, SessionState, SplitAxis,
-    SyntaxHighlighter, TrustStore, Utf16TextEdit, WorkspaceDividerLayout, WorkspaceIndex,
-    WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str, char_col_to_utf16,
-    compute_line_diff_guarded, delete_session, detect_git_branch, load_session, normalize_path,
-    parse_hover_markdown, run_project_search_with_progress, save_last_workspace, save_session,
-    strip_lsp_snippet, utf16_to_char_col,
+    SyntaxHighlighter, TrustStore, Utf16TextEdit, WhitespaceRenderMode, WorkspaceDividerLayout,
+    WorkspaceIndex, WorkspaceLeafLayout, WorkspaceSplitNode, apply_utf16_edits_to_str,
+    char_col_to_utf16, compute_line_diff_guarded, delete_session, detect_git_branch, load_session,
+    normalize_path, parse_hover_markdown, save_last_workspace, save_session, strip_lsp_snippet,
+    trim_trailing_whitespace, utf16_to_char_col,
 };
 use lumen_lsp::{
-    CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, LspEvent, LspManager,
-    LspServerKind, OpenDocument, RangeDto, language_id_for_language, language_id_for_path,
-    lsp_types, resolve_lsp_server_config, server_kind_for_language, server_kind_for_path,
+    CodeActionItem, CommandDto, CompletionCandidate, HierarchyItemInfo, HoverInfo, LocationTarget,
+    LspEvent, LspManager, LspServerKind, OpenDocument, PositionEncoding, RangeDto,
+    SignatureHelpInfo, WorkspaceSymbolItem, decode_semantic_tokens_data, language_id_for_language,
+    language_id_for_path, lsp_types, resolve_lsp_server_config, server_kind_for_language,
+    server_kind_for_path,
 };
 use lumen_term::TerminalSession;
+use lumen_ui::breadcrumbs::{BREADCRUMBS_HEIGHT_LOGICAL, BreadcrumbsLayout};
 use lumen_ui::code_action_popup::CodeActionPopupState;
 use lumen_ui::completion_popup::{CompletionPopupLayout, CompletionPopupState};
 use lumen_ui::confirm_modal::{ConfirmModalState, PendingConfirmAction};
+use lumen_ui::diff_view::{
+    InlineHunkDiffAction, InlineHunkDiffLayout, InlineHunkDiffState, SideBySideDiffHitTarget,
+    SideBySideDiffLayout, SideBySideDiffState,
+};
 use lumen_ui::drag_overlay::DragOverlayState;
+use lumen_ui::editing_overlay::{
+    OverlayViewportParams, compute_fold_indicators, hit_test_fold_gutter,
+};
 use lumen_ui::editor_view::{
     ChooserLayout, DRAG_AUTOSCROLL_INTERVAL_MS, EditorHScrollbarLayout, EditorScrollbarLayout,
     EditorView, FocusTarget, LayoutMetrics, LspStatus, PaneRect, TOP_PAD_LOGICAL,
-    compute_drag_auto_scroll_delta, editor_text_clip_bounds_px, max_scroll_x_logical_for_pane,
+    compute_drag_auto_scroll_delta, editor_text_clip_bounds_px, format_status_bar_with_git_diff_ex,
+    max_scroll_x_logical_for_pane,
+};
+use lumen_ui::hierarchy_popup::{
+    HierarchyAction, HierarchyDirection, HierarchyHitTarget, HierarchyKind, HierarchyPopupState,
 };
 use lumen_ui::hover_tooltip::{HoverDiagnosticHeader, HoverTooltipLayout, HoverTooltipState};
+use lumen_ui::outline_panel::{OutlineHitTarget, OutlinePanelLayout, OutlinePanelState};
 use lumen_ui::palette::{PaletteAction, PaletteMode, PaletteState};
 use lumen_ui::path_input::{PathInputMode, PathInputState};
+use lumen_ui::peek_widget::{
+    PeekAction, PeekMode, PeekTargetItem, PeekWidgetLayout, PeekWidgetState,
+};
+use lumen_ui::problems_panel::{
+    BottomPanelTab, ProblemsAction, ProblemsHitTarget, ProblemsPanelState,
+};
 use lumen_ui::project_search_ui::{
-    ProjectSearchAction, ProjectSearchHitTarget, ProjectSearchLayout, ProjectSearchPanelState,
-    SidebarMode, SidebarModeSwitcherLayout,
+    ProjectReplacePreviewRow, ProjectSearchAction, ProjectSearchHitTargetV2,
+    ProjectSearchInputField, ProjectSearchLayout, ProjectSearchPanelState, SidebarMode,
+    SidebarModeSwitcherLayoutV2,
 };
 use lumen_ui::projects_panel::{ProjectsHitTarget, ProjectsPanelLayout, ProjectsPanelState};
 use lumen_ui::rename_popup::{RenamePopupLayout, RenamePopupState};
-use lumen_ui::search_overlay::{SearchOverlayAction, SearchOverlayState};
-use lumen_ui::sidebar::{SIDEBAR_ROW_HEIGHT_LOGICAL, SidebarLayout};
-use lumen_ui::tabs::{TabBarLayout, split_badge_partition};
+use lumen_ui::scm_panel::{
+    SourceControlHitTarget, SourceControlPanelLayout, SourceControlPanelState, SourceControlRow,
+};
+use lumen_ui::search_overlay::{
+    SearchOverlayAction, SearchOverlayField, SearchOverlayHitTarget, SearchOverlayState,
+};
+use lumen_ui::settings_panel::{
+    SettingsHitTarget, SettingsPageLayout, SettingsPageState, SettingsScope,
+};
+use lumen_ui::sidebar::{
+    SIDEBAR_ROW_HEIGHT_LOGICAL, SidebarLayout, SidebarRichHitTarget, SidebarRichOptions,
+};
+use lumen_ui::signature_help::SignatureHelpState;
+use lumen_ui::sticky_scroll::StickyScrollLayout;
+use lumen_ui::tabs::{TabBarLayout, TabDragState, TabDragVisual, split_badge_partition};
 use lumen_ui::terminal_view::{
     TerminalGridMetrics, TerminalPaneRect, TerminalScrollbarLayout, TerminalSelection,
     TerminalSplitAxis, TerminalSplitNode, find_word_bounds, is_terminal_toggle_shortcut,
@@ -58,7 +124,9 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::renderer::{
-    ChooserRenderInput, GpuRenderer, PaneRenderInput, RenderOutcome, TerminalRenderInput,
+    ActionConfirmRenderInfo, ActionInputRenderInfo, BranchPickerRenderInfo, ChooserRenderInput,
+    DiffPaneRenderInput, GpuRenderer, PaneRenderInput, RenderAux, RenderOutcome,
+    SettingsPaneRenderInput, TerminalRenderInput, compute_conflict_lens_buttons,
 };
 
 const MAX_RECOVERY_REDRAWS: u8 = 2;
@@ -71,9 +139,97 @@ struct StatusFlash {
     is_error: bool,
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AppWindowId(pub u64);
+
+static NEXT_APP_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_app_window_id() -> AppWindowId {
+    AppWindowId(NEXT_APP_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
+}
+
 #[derive(Debug, Clone)]
-pub enum LumenEvent {
+struct WindowSpawnRequest {
+    doc: Document,
+    scroll_y: f32,
+    workspace_root: PathBuf,
+    focus_settings: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BranchPickerModalState {
+    repo_root: PathBuf,
+    query: String,
+    branches: Vec<GitBranchInfo>,
+    selected: usize,
+}
+
+impl BranchPickerModalState {
+    fn filtered_branches(&self) -> Vec<&GitBranchInfo> {
+        let q = self.query.trim().to_ascii_lowercase();
+        self.branches
+            .iter()
+            .filter(|b| q.is_empty() || b.name.to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn clamp_selection(&mut self) {
+        let len = self.filtered_branches().len();
+        if len == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(len - 1);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ActionInputMode {
+    CreateBranch { repo_root: PathBuf },
+    NewFile { parent_dir: PathBuf },
+    RenameTreePath { old_path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+struct ActionInputModalState {
+    mode: ActionInputMode,
+    value: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingActionConfirm {
+    DiscardFile {
+        repo_root: PathBuf,
+        rel_path: String,
+        is_untracked: bool,
+    },
+    DiscardHunk {
+        repo_root: PathBuf,
+        rel_path: String,
+        hunk: lumen_core::git_diff::DiffHunk,
+    },
+    DeleteTreePath {
+        path: PathBuf,
+        is_dir: bool,
+    },
+    ExternalReloadDirty {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActionConfirmModalState {
+    pending: PendingActionConfirm,
+    title: String,
+    message: String,
+    confirm_label: String,
+    cancel_label: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum WindowLumenEvent {
     Lsp {
         kind: LspServerKind,
         session_id: u64,
@@ -107,6 +263,14 @@ pub enum LumenEvent {
         path: PathBuf,
         buffer_id: BufferId,
         pane_id: usize,
+        line: usize,
+        col: usize,
+    },
+    DocumentHighlightDwell {
+        generation: u64,
+        kind: LspServerKind,
+        path: PathBuf,
+        buffer_id: BufferId,
         line: usize,
         col: usize,
     },
@@ -181,13 +345,44 @@ pub enum LumenEvent {
         path: Option<PathBuf>,
         unavailable: bool,
     },
+    GitWorkerResult {
+        task_id: u64,
+        result: GitTaskResult,
+    },
+    FileWatchEvents(Vec<FileWatchEvent>),
+}
+
+#[derive(Debug)]
+pub enum LumenEvent {
+    ForWindow {
+        app_window_id: AppWindowId,
+        event: Box<WindowLumenEvent>,
+    },
+}
+
+impl LumenEvent {
+    #[allow(dead_code)]
+    pub fn app_window_id(&self) -> AppWindowId {
+        match self {
+            Self::ForWindow { app_window_id, .. } => *app_window_id,
+        }
+    }
+
+    pub fn into_parts(self) -> (AppWindowId, WindowLumenEvent) {
+        match self {
+            Self::ForWindow {
+                app_window_id,
+                event,
+            } => (app_window_id, *event),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct SearchRequest {
     generation: u64,
     root: PathBuf,
-    options: SearchOptions,
+    options: ProjectSearchOptions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -208,16 +403,25 @@ struct GitDiffRequest {
 
 #[derive(Clone)]
 enum SearchEventSink {
-    Proxy(EventLoopProxy<LumenEvent>),
+    Proxy {
+        app_window_id: AppWindowId,
+        proxy: EventLoopProxy<LumenEvent>,
+    },
     #[cfg(test)]
-    Channel(mpsc::Sender<LumenEvent>),
+    Channel(mpsc::Sender<WindowLumenEvent>),
 }
 
 impl SearchEventSink {
-    fn send(&self, event: LumenEvent) {
+    fn send(&self, event: WindowLumenEvent) {
         match self {
-            Self::Proxy(proxy) => {
-                let _ = proxy.send_event(event);
+            Self::Proxy {
+                app_window_id,
+                proxy,
+            } => {
+                let _ = proxy.send_event(LumenEvent::ForWindow {
+                    app_window_id: *app_window_id,
+                    event: Box::new(event),
+                });
             }
             #[cfg(test)]
             Self::Channel(tx) => {
@@ -255,7 +459,7 @@ fn spawn_project_search_worker(
                 let batch_gen = Arc::clone(&latest_generation);
                 let batch_sink = sink.clone();
 
-                let result = run_project_search_with_progress(
+                let result = run_project_search_with_progress_ex(
                     &req.root,
                     &req.options,
                     || cancel_gen.load(Ordering::Acquire) != req_gen,
@@ -263,7 +467,7 @@ fn spawn_project_search_worker(
                         if batch_gen.load(Ordering::Acquire) != req_gen || batch.is_empty() {
                             return;
                         }
-                        batch_sink.send(LumenEvent::ProjectSearchProgress {
+                        batch_sink.send(WindowLumenEvent::ProjectSearchProgress {
                             generation: req_gen,
                             groups: batch.to_vec(),
                             done: false,
@@ -280,7 +484,7 @@ fn spawn_project_search_worker(
                 match result {
                     Ok(report) => {
                         if !report.cancelled {
-                            sink.send(LumenEvent::ProjectSearchProgress {
+                            sink.send(WindowLumenEvent::ProjectSearchProgress {
                                 generation: req_gen,
                                 groups: Vec::new(),
                                 done: true,
@@ -290,7 +494,7 @@ fn spawn_project_search_worker(
                         }
                     }
                     Err(err) => {
-                        sink.send(LumenEvent::ProjectSearchProgress {
+                        sink.send(WindowLumenEvent::ProjectSearchProgress {
                             generation: req_gen,
                             groups: Vec::new(),
                             done: true,
@@ -334,7 +538,7 @@ fn spawn_git_diff_worker(
                 }
 
                 let is_untracked = res.status == GitHeadStatus::Untracked;
-                sink.send(LumenEvent::GitHeadLoaded {
+                sink.send(WindowLumenEvent::GitHeadLoaded {
                     buffer_id: req.buffer_id,
                     path: req.path,
                     generation: req.generation,
@@ -370,6 +574,16 @@ enum UiDebounceMsg {
     },
     CancelHover,
     CancelCompletion,
+    DocumentHighlight {
+        generation: u64,
+        kind: LspServerKind,
+        path: PathBuf,
+        buffer_id: BufferId,
+        line: usize,
+        col: usize,
+        delay_ms: u64,
+    },
+    CancelDocumentHighlight,
     ScheduleDragScroll {
         delay_ms: u64,
     },
@@ -381,8 +595,9 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
     let _ = std::thread::Builder::new()
         .name("lumen-ui-debounce".to_string())
         .spawn(move || {
-            let mut pending_hover: Option<(Instant, LumenEvent)> = None;
-            let mut pending_completion: Option<(Instant, LumenEvent)> = None;
+            let mut pending_hover: Option<(Instant, WindowLumenEvent)> = None;
+            let mut pending_completion: Option<(Instant, WindowLumenEvent)> = None;
+            let mut pending_doc_hl: Option<(Instant, WindowLumenEvent)> = None;
             let mut pending_drag_scroll: Option<Instant> = None;
             loop {
                 let now = Instant::now();
@@ -400,18 +615,26 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                 {
                     sink.send(ev);
                 }
+                if pending_doc_hl
+                    .as_ref()
+                    .is_some_and(|(deadline, _)| *deadline <= now)
+                    && let Some((_, ev)) = pending_doc_hl.take()
+                {
+                    sink.send(ev);
+                }
                 if pending_drag_scroll
                     .as_ref()
                     .is_some_and(|deadline| *deadline <= now)
                 {
                     pending_drag_scroll = None;
-                    sink.send(LumenEvent::DragScrollTick);
+                    sink.send(WindowLumenEvent::DragScrollTick);
                 }
 
                 let mut next_deadline: Option<Instant> = None;
                 for d in [
                     pending_hover.as_ref().map(|(t, _)| *t),
                     pending_completion.as_ref().map(|(t, _)| *t),
+                    pending_doc_hl.as_ref().map(|(t, _)| *t),
                     pending_drag_scroll,
                 ]
                 .into_iter()
@@ -453,7 +676,7 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                     } => {
                         pending_hover = Some((
                             Instant::now() + Duration::from_millis(delay_ms),
-                            LumenEvent::HoverDwell {
+                            WindowLumenEvent::HoverDwell {
                                 generation,
                                 kind,
                                 path,
@@ -476,7 +699,7 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                     } => {
                         pending_completion = Some((
                             Instant::now() + Duration::from_millis(delay_ms),
-                            LumenEvent::CompletionDwell {
+                            WindowLumenEvent::CompletionDwell {
                                 generation,
                                 kind,
                                 path,
@@ -489,6 +712,28 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                     }
                     UiDebounceMsg::CancelHover => pending_hover = None,
                     UiDebounceMsg::CancelCompletion => pending_completion = None,
+                    UiDebounceMsg::DocumentHighlight {
+                        generation,
+                        kind,
+                        path,
+                        buffer_id,
+                        line,
+                        col,
+                        delay_ms,
+                    } => {
+                        pending_doc_hl = Some((
+                            Instant::now() + Duration::from_millis(delay_ms),
+                            WindowLumenEvent::DocumentHighlightDwell {
+                                generation,
+                                kind,
+                                path,
+                                buffer_id,
+                                line,
+                                col,
+                            },
+                        ));
+                    }
+                    UiDebounceMsg::CancelDocumentHighlight => pending_doc_hl = None,
                     UiDebounceMsg::ScheduleDragScroll { delay_ms } => {
                         pending_drag_scroll =
                             Some(Instant::now() + Duration::from_millis(delay_ms));
@@ -597,6 +842,21 @@ fn selection_changed_by(doc: &mut Document, f: impl FnOnce(&mut Document)) -> bo
     doc.selections() != before.as_slice()
 }
 
+#[derive(Debug, Clone)]
+struct PendingKindRequest {
+    kind: LspServerKind,
+    request_id: u64,
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBufferRequest {
+    kind: LspServerKind,
+    request_id: u64,
+    generation: u64,
+    buffer_id: BufferId,
+}
+
 #[allow(dead_code, clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 enum LspEventAction {
@@ -653,6 +913,66 @@ enum LspEventAction {
         timed_out: bool,
         error: Option<String>,
     },
+    ReferencesResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    ImplementationResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    TypeDefinitionResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    WorkspaceSymbolsResult {
+        request_id: u64,
+        symbols: Vec<WorkspaceSymbolItem>,
+        error: Option<String>,
+    },
+    SignatureHelpResult {
+        request_id: u64,
+        info: Option<SignatureHelpInfo>,
+        error: Option<String>,
+    },
+    InlayHintsResult {
+        request_id: u64,
+        path: PathBuf,
+        hints: Vec<InlayHintItem>,
+        error: Option<String>,
+    },
+    DocumentHighlightResult {
+        request_id: u64,
+        path: PathBuf,
+        highlights: Vec<DocumentHighlightItem>,
+        error: Option<String>,
+    },
+    SemanticTokensResult {
+        request_id: u64,
+        path: PathBuf,
+        data: Vec<u32>,
+        result_id: Option<String>,
+        error: Option<String>,
+    },
+    CallHierarchyResult {
+        request_id: u64,
+        items: Vec<HierarchyItemInfo>,
+        error: Option<String>,
+    },
+    TypeHierarchyResult {
+        request_id: u64,
+        items: Vec<HierarchyItemInfo>,
+        error: Option<String>,
+    },
+    OrganizeImportsResult {
+        request_id: u64,
+        edits: Vec<Utf16TextEdit>,
+        error: Option<String>,
+    },
+    DiagnosticsUpdated,
 }
 
 #[derive(Debug, Default)]
@@ -758,7 +1078,7 @@ impl LspUiState {
                         error_count: state.diagnostic_store.total_error_count(),
                     };
                 }
-                LspEventAction::Redraw
+                LspEventAction::DiagnosticsUpdated
             }
             LspEvent::DefinitionResult { request_id, target } => {
                 if state.pending_definition_id != Some(request_id) {
@@ -849,6 +1169,113 @@ impl LspUiState {
                 request_id,
                 edits,
                 timed_out,
+                error,
+            },
+            LspEvent::ReferencesResult {
+                request_id,
+                targets,
+                error,
+            } => LspEventAction::ReferencesResult {
+                request_id,
+                targets,
+                error,
+            },
+            LspEvent::ImplementationResult {
+                request_id,
+                targets,
+                error,
+            } => LspEventAction::ImplementationResult {
+                request_id,
+                targets,
+                error,
+            },
+            LspEvent::TypeDefinitionResult {
+                request_id,
+                targets,
+                error,
+            } => LspEventAction::TypeDefinitionResult {
+                request_id,
+                targets,
+                error,
+            },
+            LspEvent::WorkspaceSymbolsResult {
+                request_id,
+                symbols,
+                error,
+            } => LspEventAction::WorkspaceSymbolsResult {
+                request_id,
+                symbols,
+                error,
+            },
+            LspEvent::SignatureHelpResult {
+                request_id,
+                info,
+                error,
+            } => LspEventAction::SignatureHelpResult {
+                request_id,
+                info,
+                error,
+            },
+            LspEvent::InlayHintsResult {
+                request_id,
+                path,
+                hints,
+                error,
+            } => LspEventAction::InlayHintsResult {
+                request_id,
+                path,
+                hints,
+                error,
+            },
+            LspEvent::DocumentHighlightResult {
+                request_id,
+                path,
+                highlights,
+                error,
+            } => LspEventAction::DocumentHighlightResult {
+                request_id,
+                path,
+                highlights,
+                error,
+            },
+            LspEvent::SemanticTokensResult {
+                request_id,
+                path,
+                data,
+                result_id,
+                error,
+            } => LspEventAction::SemanticTokensResult {
+                request_id,
+                path,
+                data,
+                result_id,
+                error,
+            },
+            LspEvent::CallHierarchyResult {
+                request_id,
+                items,
+                error,
+            } => LspEventAction::CallHierarchyResult {
+                request_id,
+                items,
+                error,
+            },
+            LspEvent::TypeHierarchyResult {
+                request_id,
+                items,
+                error,
+            } => LspEventAction::TypeHierarchyResult {
+                request_id,
+                items,
+                error,
+            },
+            LspEvent::OrganizeImportsResult {
+                request_id,
+                edits,
+                error,
+            } => LspEventAction::OrganizeImportsResult {
+                request_id,
+                edits,
                 error,
             },
             LspEvent::Error { message } => {
@@ -970,6 +1397,7 @@ impl LspUiState {
                 self.status = LspStatus::Error;
                 LspEventAction::Redraw
             }
+            _ => LspEventAction::Ignored,
         }
     }
 }
@@ -1032,9 +1460,21 @@ enum WorkspacePaneKind {
     },
     Code(PaneState),
     Terminal(TerminalPaneState),
+    Diff {
+        state: Box<SideBySideDiffState>,
+        previous_code: Option<PaneState>,
+    },
+    Settings {
+        state: Box<SettingsPageState>,
+        previous_code: Option<PaneState>,
+    },
 }
 
-pub struct App {
+pub struct AppWindow {
+    app_window_id: AppWindowId,
+    window_id: Option<WindowId>,
+    close_requested: bool,
+    pending_spawns: Vec<WindowSpawnRequest>,
     buffers: BufferManager,
     workspace_tree: WorkspaceSplitNode,
     workspace_panes: HashMap<u64, WorkspacePaneKind>,
@@ -1121,6 +1561,53 @@ pub struct App {
     nav_history: NavigationHistory,
     session_disabled: bool,
     event_sink: Option<SearchEventSink>,
+    // Section 1: Folding & Snippets
+    folds_by_buffer: HashMap<BufferId, FoldState>,
+    snippet_library: SnippetLibrary,
+    snippet_session: Option<SnippetSession>,
+    // Section 2: LSP & Code Intelligence
+    signature_help: SignatureHelpState,
+    signature_help_generation: Arc<AtomicU64>,
+    pending_signature_help: Option<PendingBufferRequest>,
+    inlay_hints_enabled: bool,
+    inlay_hints_by_buffer: HashMap<BufferId, Vec<InlayHintItem>>,
+    inlay_hints_generation: Arc<AtomicU64>,
+    pending_inlay_hints: Option<PendingBufferRequest>,
+    document_highlights_by_buffer: HashMap<BufferId, Vec<DocumentHighlightItem>>,
+    doc_highlight_generation: Arc<AtomicU64>,
+    pending_doc_highlight: Option<PendingBufferRequest>,
+    semantic_tokens_by_buffer: HashMap<BufferId, Vec<SemanticTokenSpan>>,
+    semantic_tokens_generation: Arc<AtomicU64>,
+    pending_semantic_tokens: Option<PendingBufferRequest>,
+    peek_widget: PeekWidgetState,
+    pending_references: Option<PendingKindRequest>,
+    pending_implementation: Option<PendingKindRequest>,
+    pending_type_definition: Option<PendingKindRequest>,
+    pending_peek_definition: Option<PendingKindRequest>,
+    hierarchy_popup: HierarchyPopupState,
+    pending_hierarchy_prepare: Option<PendingKindRequest>,
+    pending_hierarchy_children: Option<PendingKindRequest>,
+    pending_hierarchy_dir_switch: Option<PendingKindRequest>,
+    bottom_panel_tab: BottomPanelTab,
+    problems_panel: ProblemsPanelState,
+    pending_workspace_symbols: Vec<PendingKindRequest>,
+    workspace_symbols_generation: Arc<AtomicU64>,
+    workspace_symbols_acc: Vec<WorkspaceSymbolItem>,
+    last_workspace_symbols_query: Option<String>,
+    pending_organize_imports: Option<PendingBufferRequest>,
+    // Section 3: Outline, Tabs, Bookmarks, Zen (NO Minimap)
+    outline_panel: OutlinePanelState,
+    outline_symbols_by_buffer: HashMap<BufferId, Vec<OutlineSymbol>>,
+    tab_states_by_pane: HashMap<u64, PaneTabState>,
+    closed_tab_history: ClosedTabHistory,
+    tab_drag: Option<TabDragState>,
+    tab_drag_moved: bool,
+    last_sidebar_click: Option<(Instant, usize)>,
+    bookmarks: BookmarkStore,
+    last_line_count_by_buffer: HashMap<BufferId, usize>,
+    zen_mode: bool,
+    zen_saved_sidebar_visible: Option<bool>,
+    zen_saved_terminal_visible: Option<bool>,
     terminal_panes: Vec<TerminalPaneState>,
     terminal_split_tree: Option<TerminalSplitNode>,
     terminal_focused_pane_id: Option<u64>,
@@ -1145,6 +1632,28 @@ pub struct App {
     next_git_generation: u64,
     git_latest_gen: Arc<Mutex<HashMap<BufferId, u64>>>,
     git_tx: Option<mpsc::Sender<GitDiffRequest>>,
+    // Section 4: Git & Source Control
+    scm_panel: SourceControlPanelState,
+    git_scm_worker: Option<GitWorker>,
+    pending_git_discards: HashMap<u64, (PathBuf, bool)>,
+    git_repo_root: Option<PathBuf>,
+    git_tree_statuses: HashMap<PathBuf, GitFileStatusKind>,
+    inline_hunk_diff: InlineHunkDiffState,
+    git_blame_enabled: bool,
+    git_blame_cache: HashMap<(PathBuf, usize), Option<GitBlameLine>>,
+    branch_picker: Option<BranchPickerModalState>,
+    action_input: Option<ActionInputModalState>,
+    action_confirm: Option<ActionConfirmModalState>,
+    // Section 5: File Watching, Tree CRUD & Drag-Drop, Recent Workspaces, Settings
+    file_watcher: Option<FileWatcher>,
+    dirty_external_conflicts: Vec<PathBuf>,
+    recent_workspaces_store: RecentWorkspacesStore,
+    file_tree_filter_active: bool,
+    tree_drag_source: Option<PathBuf>,
+    tree_drag_start_y: f32,
+    tree_drag_active: bool,
+    tree_drop_target: Option<PathBuf>,
+    settings_search_focused: bool,
     modifiers: ModifiersState,
     renderer: Option<GpuRenderer>,
     recovery_redraws: u8,
@@ -1184,13 +1693,23 @@ fn winit_key_to_chord(
                 | '\''
                 | '['
                 | ']' => KeyToken::Char(ch),
-                '+' | '|' | '~' | '>' | '_' => match physical_key {
+                '+' | '|' | '~' | '>' | '_' | '{' | '}' | '?' | '<' => match physical_key {
                     Some(PhysicalKey::Code(KeyCode::Equal)) => KeyToken::Char('='),
                     Some(PhysicalKey::Code(KeyCode::Backslash)) => KeyToken::Char('\\'),
                     Some(PhysicalKey::Code(KeyCode::Backquote)) => KeyToken::Char('`'),
                     Some(PhysicalKey::Code(KeyCode::Period)) => KeyToken::Char('.'),
                     Some(PhysicalKey::Code(KeyCode::Minus)) => KeyToken::Char('-'),
-                    _ => return None,
+                    Some(PhysicalKey::Code(KeyCode::BracketLeft)) => KeyToken::Char('['),
+                    Some(PhysicalKey::Code(KeyCode::BracketRight)) => KeyToken::Char(']'),
+                    Some(PhysicalKey::Code(KeyCode::Slash)) => KeyToken::Char('/'),
+                    Some(PhysicalKey::Code(KeyCode::Comma)) => KeyToken::Char(','),
+                    _ => match ch {
+                        '{' => KeyToken::Char('['),
+                        '}' => KeyToken::Char(']'),
+                        '?' => KeyToken::Char('/'),
+                        '<' => KeyToken::Char(','),
+                        _ => return None,
+                    },
                 },
                 _ => match physical_key {
                     Some(PhysicalKey::Code(KeyCode::Backquote)) => KeyToken::Char('`'),
@@ -1198,6 +1717,10 @@ fn winit_key_to_chord(
                     Some(PhysicalKey::Code(KeyCode::Period)) => KeyToken::Char('.'),
                     Some(PhysicalKey::Code(KeyCode::Equal)) => KeyToken::Char('='),
                     Some(PhysicalKey::Code(KeyCode::Minus)) => KeyToken::Char('-'),
+                    Some(PhysicalKey::Code(KeyCode::BracketLeft)) => KeyToken::Char('['),
+                    Some(PhysicalKey::Code(KeyCode::BracketRight)) => KeyToken::Char(']'),
+                    Some(PhysicalKey::Code(KeyCode::Slash)) => KeyToken::Char('/'),
+                    Some(PhysicalKey::Code(KeyCode::Comma)) => KeyToken::Char(','),
                     _ => return None,
                 },
             }
@@ -1240,17 +1763,19 @@ fn winit_key_to_chord(
     })
 }
 
-impl Drop for App {
+impl Drop for AppWindow {
     fn drop(&mut self) {
         self.shutdown_terminal();
         self.shutdown_git_worker();
+        self.git_scm_worker.take();
+        self.file_watcher.take();
         self.shutdown_search_worker();
         self.ui_debounce_tx.take();
         self.lsp_manager.shutdown_all();
     }
 }
 
-impl App {
+impl AppWindow {
     #[allow(dead_code)]
     pub fn new(
         doc: Document,
@@ -1266,6 +1791,7 @@ impl App {
         lsp_proxy: EventLoopProxy<LumenEvent>,
         options: StartupOptions,
     ) -> Self {
+        let app_window_id = next_app_window_id();
         let (mut global_config, global_only_warning) = lumen_core::load_config();
         global_config.sanitize();
         let (trust_store, trust_warning) = TrustStore::load();
@@ -1296,7 +1822,9 @@ impl App {
             buffers.get(initial_id).and_then(Document::path),
             &workspace_root,
         );
-        let file_tree = FileTree::new(&workspace_root);
+        let mut file_tree = FileTree::new(&workspace_root);
+        file_tree.set_show_dotfiles(config.ui.show_dotfiles);
+        file_tree.set_gitignore_mode(GitIgnoreMode::from_str_lossy(&config.ui.gitignore_mode));
         let (resolved_theme, theme_warnings) =
             ResolvedTheme::from_config_with_warnings(&config.theme);
         let (keymap, keymap_warnings) = lumen_core::load_keybindings();
@@ -1305,7 +1833,10 @@ impl App {
         let (project_store, _projects_warning) = ProjectStore::load();
         let projects_panel = ProjectsPanelState::new();
         let search_generation = Arc::new(AtomicU64::new(0));
-        let event_sink = SearchEventSink::Proxy(lsp_proxy.clone());
+        let event_sink = SearchEventSink::Proxy {
+            app_window_id,
+            proxy: lsp_proxy.clone(),
+        };
         let search_tx = Some(spawn_project_search_worker(
             event_sink.clone(),
             Arc::clone(&search_generation),
@@ -1320,15 +1851,44 @@ impl App {
         {
             let proxy = lsp_proxy.clone();
             lsp_manager.set_event_handler(move |kind, session_id, event| {
-                let _ = proxy.send_event(LumenEvent::Lsp {
-                    kind,
-                    session_id,
-                    event,
+                let _ = proxy.send_event(LumenEvent::ForWindow {
+                    app_window_id,
+                    event: Box::new(WindowLumenEvent::Lsp {
+                        kind,
+                        session_id,
+                        event,
+                    }),
                 });
             });
         }
 
+        let inlay_hints_enabled = config.lsp.inlay_hints;
+        let git_blame_enabled = config.git.blame_inline;
+        let snippet_library = SnippetLibrary::load_default(Some(&workspace_root));
+        let git_repo_root = discover_repo_root(&workspace_root).ok();
+        let git_scm_worker = Some(GitWorker::new());
+        let file_watcher = if options.bench_exit_after_frame {
+            None
+        } else {
+            let watcher_sink = event_sink.clone();
+            let w = FileWatcher::start_with_callback(Duration::from_millis(500), move |event| {
+                watcher_sink.send(WindowLumenEvent::FileWatchEvents(vec![event]));
+            });
+            w.set_enabled(config.editor.watch_external_changes);
+            w.watch_workspace_root(&workspace_root);
+            Some(w)
+        };
+        let (mut recent_workspaces_store, _) = RecentWorkspacesStore::load();
+        if workspace_root.is_dir() && !options.bench_exit_after_frame {
+            recent_workspaces_store.record_open(&workspace_root);
+            let _ = recent_workspaces_store.save();
+        }
+
         let mut app = Self {
+            app_window_id,
+            window_id: None,
+            close_requested: false,
+            pending_spawns: Vec::new(),
             buffers,
             workspace_tree,
             workspace_panes,
@@ -1415,6 +1975,50 @@ impl App {
             nav_history: NavigationHistory::new(),
             session_disabled: options.no_session || options.bench_exit_after_frame,
             event_sink: Some(event_sink),
+            folds_by_buffer: HashMap::new(),
+            snippet_library,
+            snippet_session: None,
+            signature_help: SignatureHelpState::new(),
+            signature_help_generation: Arc::new(AtomicU64::new(0)),
+            pending_signature_help: None,
+            inlay_hints_enabled,
+            inlay_hints_by_buffer: HashMap::new(),
+            inlay_hints_generation: Arc::new(AtomicU64::new(0)),
+            pending_inlay_hints: None,
+            document_highlights_by_buffer: HashMap::new(),
+            doc_highlight_generation: Arc::new(AtomicU64::new(0)),
+            pending_doc_highlight: None,
+            semantic_tokens_by_buffer: HashMap::new(),
+            semantic_tokens_generation: Arc::new(AtomicU64::new(0)),
+            pending_semantic_tokens: None,
+            peek_widget: PeekWidgetState::new(),
+            pending_references: None,
+            pending_implementation: None,
+            pending_type_definition: None,
+            pending_peek_definition: None,
+            hierarchy_popup: HierarchyPopupState::new(),
+            pending_hierarchy_prepare: None,
+            pending_hierarchy_children: None,
+            pending_hierarchy_dir_switch: None,
+            bottom_panel_tab: BottomPanelTab::Terminal,
+            problems_panel: ProblemsPanelState::new(),
+            pending_workspace_symbols: Vec::new(),
+            workspace_symbols_generation: Arc::new(AtomicU64::new(0)),
+            workspace_symbols_acc: Vec::new(),
+            last_workspace_symbols_query: None,
+            pending_organize_imports: None,
+            outline_panel: OutlinePanelState::new(),
+            outline_symbols_by_buffer: HashMap::new(),
+            tab_states_by_pane: HashMap::new(),
+            closed_tab_history: ClosedTabHistory::default(),
+            tab_drag: None,
+            tab_drag_moved: false,
+            last_sidebar_click: None,
+            bookmarks: BookmarkStore::new(),
+            last_line_count_by_buffer: HashMap::new(),
+            zen_mode: false,
+            zen_saved_sidebar_visible: None,
+            zen_saved_terminal_visible: None,
             terminal_panes: Vec::new(),
             terminal_split_tree: None,
             terminal_focused_pane_id: None,
@@ -1439,6 +2043,26 @@ impl App {
             next_git_generation: 0,
             git_latest_gen,
             git_tx,
+            scm_panel: SourceControlPanelState::new(),
+            git_scm_worker,
+            pending_git_discards: HashMap::new(),
+            git_repo_root,
+            git_tree_statuses: HashMap::new(),
+            inline_hunk_diff: InlineHunkDiffState::default(),
+            git_blame_enabled,
+            git_blame_cache: HashMap::new(),
+            branch_picker: None,
+            action_input: None,
+            action_confirm: None,
+            file_watcher,
+            dirty_external_conflicts: Vec::new(),
+            recent_workspaces_store,
+            file_tree_filter_active: false,
+            tree_drag_source: None,
+            tree_drag_start_y: 0.0,
+            tree_drag_active: false,
+            tree_drop_target: None,
+            settings_search_focused: false,
             modifiers: ModifiersState::empty(),
             renderer: None,
             recovery_redraws: 0,
@@ -1449,6 +2073,10 @@ impl App {
         };
         app.apply_config_to_view();
         app.request_git_head_for_buffer(initial_id);
+        app.sync_file_watcher_paths();
+        if !options.bench_exit_after_frame {
+            app.request_scm_refresh();
+        }
         if let Some(w) = warning {
             app.set_status_flash(w, Duration::from_secs(6));
         } else if let Some(tw) = theme_warnings.first() {
@@ -1556,6 +2184,25 @@ impl App {
         (panes, dividers)
     }
 
+    fn terminal_header_problems_badge_rect(
+        &self,
+        metrics: &LayoutMetrics,
+        header_rect_px: [f32; 4],
+        pane_number: usize,
+    ) -> [f32; 4] {
+        let [hx, hy, hw, hh] = header_rect_px;
+        let scale = metrics.scale_factor.max(0.1);
+        let cell_w_px = self.editor_view.mono_cell_width_logical() * scale;
+        let prefix_chars = format!("#{pane_number} TERMINAL").chars().count();
+        let badge_chars = format!(" | {}", self.problems_panel.problems_tab_label())
+            .chars()
+            .count();
+        let text_left_px = hx + 10.0 * scale;
+        let start_x = (text_left_px + prefix_chars as f32 * cell_w_px).min(hx + hw);
+        let end_x = (start_x + badge_chars as f32 * cell_w_px).min(hx + hw);
+        [start_x, hy, (end_x - start_x).max(0.0), hh]
+    }
+
     fn terminal_pane_by_id(&self, id: u64) -> Option<&TerminalPaneState> {
         self.terminal_panes.iter().find(|p| p.id == id)
     }
@@ -1645,12 +2292,12 @@ impl App {
                     .is_ok()
                     && let Some(ref s) = dirty_sink
                 {
-                    s.send(LumenEvent::TerminalOutput);
+                    s.send(WindowLumenEvent::TerminalOutput);
                 }
             },
             move |exit_code| {
                 if let Some(ref s) = exit_sink {
-                    s.send(LumenEvent::TerminalExited { exit_code });
+                    s.send(WindowLumenEvent::TerminalExited { exit_code });
                 }
             },
         )?;
@@ -1996,6 +2643,22 @@ impl App {
         if self.last_hover_target.is_some_and(|k| k.0 == buffer_id) {
             self.last_hover_target = None;
         }
+        self.folds_by_buffer.remove(&buffer_id);
+        self.inlay_hints_by_buffer.remove(&buffer_id);
+        self.document_highlights_by_buffer.remove(&buffer_id);
+        self.doc_highlight_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(tx) = &self.ui_debounce_tx {
+            let _ = tx.send(UiDebounceMsg::CancelDocumentHighlight);
+        }
+        self.last_line_count_by_buffer.remove(&buffer_id);
+        self.semantic_tokens_by_buffer.remove(&buffer_id);
+        self.outline_symbols_by_buffer.remove(&buffer_id);
+        if self.signature_help.buffer_id == Some(buffer_id) {
+            self.signature_help.close();
+        }
+        if self.active_buffer_id() == buffer_id {
+            self.snippet_session = None;
+        }
     }
 
     fn remove_git_diff_state(&mut self, buffer_id: BufferId) {
@@ -2073,6 +2736,14 @@ impl App {
     fn is_buffer_open_anywhere(&self, id: BufferId) -> bool {
         self.workspace_panes.values().any(|kind| match kind {
             WorkspacePaneKind::Code(pane) => pane.tabs.contains(&id),
+            WorkspacePaneKind::Diff {
+                previous_code: Some(pane),
+                ..
+            }
+            | WorkspacePaneKind::Settings {
+                previous_code: Some(pane),
+                ..
+            } => pane.tabs.contains(&id),
             _ => false,
         })
     }
@@ -2239,31 +2910,47 @@ impl App {
         } else {
             None
         };
+        let mut clamp_targets: Vec<(u64, Vec<(BufferId, f32)>)> = Vec::with_capacity(leaves.len());
+        let scale = self.editor_view.scale_factor_f32();
         for leaf in leaves {
             if Some(leaf.pane_id) == active_code_id {
                 continue;
             }
-            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&leaf.pane_id)
+            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get(&leaf.pane_id)
             else {
                 continue;
             };
-            let active_lines = self
-                .buffers
-                .get(pane.active_buffer_id())
-                .map_or(1, Document::len_lines);
-            let pane_rect =
+            let active_buf = pane.active_buffer_id();
+            let active_lines = self.buffers.get(active_buf).map_or(1, Document::len_lines);
+            let raw_pane_rect =
                 self.editor_view
                     .build_pane_rect(leaf.rect_px, active_lines, tab_bar_override);
+            let (pane_rect, _, _) =
+                self.pane_insets_for_id(leaf.pane_id, active_buf, &raw_pane_rect, scale);
             let pane_h = self.editor_view.editor_height_logical_for_pane(&pane_rect);
-            for (&buf_id, view_state) in pane.view_states.iter_mut() {
+            let mut per_buf = Vec::with_capacity(pane.view_states.len());
+            for &buf_id in pane.view_states.keys() {
                 let total_lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
+                let vis_lines = self
+                    .fold_map_for(buf_id, total_lines)
+                    .map_or(total_lines, |fm| fm.visual_line_count());
                 let max_scroll = self
                     .editor_view
-                    .max_scroll_logical_for_height(pane_h, total_lines);
-                if !view_state.scroll_y.is_finite() || view_state.scroll_y < 0.0 {
-                    view_state.scroll_y = 0.0;
-                } else {
-                    view_state.scroll_y = view_state.scroll_y.min(max_scroll);
+                    .max_scroll_logical_for_height(pane_h, vis_lines);
+                per_buf.push((buf_id, max_scroll));
+            }
+            clamp_targets.push((leaf.pane_id, per_buf));
+        }
+        for (pane_id, per_buf) in clamp_targets {
+            if let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id) {
+                for (buf_id, max_scroll) in per_buf {
+                    if let Some(view_state) = pane.view_states.get_mut(&buf_id) {
+                        if !view_state.scroll_y.is_finite() || view_state.scroll_y < 0.0 {
+                            view_state.scroll_y = 0.0;
+                        } else {
+                            view_state.scroll_y = view_state.scroll_y.min(max_scroll);
+                        }
+                    }
                 }
             }
         }
@@ -2362,10 +3049,18 @@ impl App {
             }
             FocusTarget::SidebarFiles
             | FocusTarget::SidebarProjects
+            | FocusTarget::SidebarOutline
+            | FocusTarget::SidebarSourceControl
             | FocusTarget::ProjectSearchResults => lumen_core::KeyContext::Sidebar,
             FocusTarget::ProjectSearchInput | FocusTarget::Search => lumen_core::KeyContext::Search,
             FocusTarget::Palette => lumen_core::KeyContext::Palette,
-            FocusTarget::Editor | FocusTarget::PaneChooser => lumen_core::KeyContext::Editor,
+            FocusTarget::Editor => lumen_core::KeyContext::Editor,
+            FocusTarget::ProblemsPanel
+            | FocusTarget::Settings
+            | FocusTarget::DiffView
+            | FocusTarget::PeekWidget
+            | FocusTarget::HierarchyPopup
+            | FocusTarget::PaneChooser => lumen_core::KeyContext::Global,
         }
     }
 
@@ -2437,7 +3132,7 @@ impl App {
     }
 
     fn sidebar_content_top_y_px(&self, metrics: &LayoutMetrics) -> f32 {
-        SidebarModeSwitcherLayout::compute(metrics, self.sidebar_mode)
+        SidebarModeSwitcherLayoutV2::compute(metrics, self.sidebar_mode)
             .map_or(metrics.editor_top_y_px, |sw| sw.content_top_y_px())
     }
 
@@ -2450,7 +3145,11 @@ impl App {
     fn project_search_visible_rows(&self) -> usize {
         let metrics = self.current_layout_metrics();
         let content_top_y = self.sidebar_content_top_y_px(&metrics);
-        ProjectSearchLayout::max_visible_rows_below_y(&metrics, content_top_y)
+        ProjectSearchLayout::max_visible_rows_for_state(
+            &self.project_search,
+            &metrics,
+            content_top_y,
+        )
     }
 
     fn projects_visible_rows(&self) -> usize {
@@ -2480,6 +3179,7 @@ impl App {
             SidebarMode::Files => self.clamp_file_tree_scroll(),
             SidebarMode::Search => self.clamp_project_search_scroll(),
             SidebarMode::Projects => self.clamp_projects_scroll(),
+            _ => {}
         }
     }
 
@@ -2530,16 +3230,24 @@ impl App {
     fn trigger_project_search(&mut self) {
         let generation = self.project_search.begin_search();
         self.search_generation.store(generation, Ordering::Release);
+        if self.project_search.is_replace_mode() {
+            self.refresh_project_replace_preview();
+        } else {
+            self.project_search.clear_replace_plan();
+        }
         if self.project_search.query().is_empty() {
             return;
         }
         if let Some(tx) = &self.search_tx {
-            let options = SearchOptions {
-                query: self.project_search.query().to_string(),
-                case_sensitive: self.project_search.case_sensitive(),
-                use_regex: self.project_search.use_regex(),
-                max_total_matches: self.config.search.max_results,
-                max_per_file: DEFAULT_MAX_PER_FILE,
+            let options = ProjectSearchOptions {
+                base: SearchOptions {
+                    query: self.project_search.query().to_string(),
+                    case_sensitive: self.project_search.case_sensitive(),
+                    use_regex: self.project_search.use_regex(),
+                    max_total_matches: self.config.search.max_results,
+                    max_per_file: DEFAULT_MAX_PER_FILE,
+                },
+                whole_word: self.project_search.whole_word(),
             };
             let _ = tx.send(SearchRequest {
                 generation,
@@ -2547,6 +3255,96 @@ impl App {
                 options,
             });
         }
+    }
+
+    fn refresh_project_replace_preview(&mut self) {
+        if !self.project_search.is_replace_mode() || self.project_search.query().is_empty() {
+            self.project_search.clear_replace_plan();
+            return;
+        }
+        let options = ProjectSearchOptions {
+            base: SearchOptions {
+                query: self.project_search.query().to_string(),
+                case_sensitive: self.project_search.case_sensitive(),
+                use_regex: self.project_search.use_regex(),
+                max_total_matches: self.config.search.max_results,
+                max_per_file: DEFAULT_MAX_PER_FILE,
+            },
+            whole_word: self.project_search.whole_word(),
+        };
+        let root = self.workspace_index.root().to_path_buf();
+        let replacement = self.project_search.replace_query().to_string();
+        match build_replace_preview(&root, &options, &replacement) {
+            Ok(plan) => self.project_search.set_replace_plan(plan),
+            Err(err) => {
+                self.project_search.clear_replace_plan();
+                self.set_error_flash(err, Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn apply_project_replace_action(&mut self, target_file: Option<&Path>) {
+        if self.project_search.replace_plan().is_none() {
+            self.refresh_project_replace_preview();
+        }
+        let Some(plan) = self.project_search.replace_plan().cloned() else {
+            return;
+        };
+        match self.apply_project_replace_action_inner(&plan, target_file) {
+            Ok(res) => {
+                // Sync any open buffers whose paths were modified.
+                for mod_path in &res.modified_paths {
+                    if let Some(buf_id) = self.buffers.find_by_path(mod_path)
+                        && let Some(file_plan) = plan.files.iter().find(|f| f.path == *mod_path)
+                        && let Some(doc) = self.buffers.get_mut(buf_id)
+                    {
+                        doc.select_all();
+                        if file_plan.replaced_text.is_empty() {
+                            doc.delete();
+                        } else {
+                            doc.insert_str(&file_plan.replaced_text);
+                        }
+                        if let Some(p) = doc.path() {
+                            let text = doc.text();
+                            self.lsp_manager.route_did_change(p, &text);
+                        }
+                    }
+                }
+                self.set_status_flash(
+                    format!(
+                        "Replaced {} occurrence(s) in {} file(s)",
+                        res.replacements_applied, res.files_modified
+                    ),
+                    Duration::from_secs(4),
+                );
+                self.trigger_project_search();
+            }
+            Err(err) => {
+                self.set_error_flash(format!("Replace failed: {err}"), Duration::from_secs(5));
+            }
+        }
+    }
+
+    fn apply_project_replace_action_inner(
+        &mut self,
+        plan: &lumen_core::project_search::ProjectReplacePlan,
+        target_file: Option<&Path>,
+    ) -> std::io::Result<lumen_core::project_search::ProjectReplaceApplyResult> {
+        for file in &plan.files {
+            if let Some(target) = target_file
+                && file.path != target
+            {
+                continue;
+            }
+            self.begin_watcher_self_write(&file.path);
+        }
+        let res = apply_project_replace(plan, target_file);
+        if let Ok(ref applied) = res {
+            for mod_path in &applied.modified_paths {
+                self.record_watcher_self_write(mod_path);
+            }
+        }
+        res
     }
 
     fn apply_config_to_view(&mut self) {
@@ -2567,12 +3365,24 @@ impl App {
             .set_show_status_bar(self.config.ui.show_status_bar, total_lines);
         self.editor_view
             .set_terminal(self.terminal_visible, self.config.terminal.height);
+        self.file_tree
+            .set_show_dotfiles(self.config.ui.show_dotfiles);
+        self.file_tree
+            .set_gitignore_mode(GitIgnoreMode::from_str_lossy(
+                &self.config.ui.gitignore_mode,
+            ));
+        self.git_blame_enabled = self.config.git.blame_inline;
+        if let Some(w) = &mut self.file_watcher {
+            w.set_enabled(self.config.editor.watch_external_changes);
+        }
         self.terminal_cell_w_logical = None;
         if !self.config.ui.sidebar_visible
             && matches!(
                 self.focus_target,
                 FocusTarget::SidebarFiles
                     | FocusTarget::SidebarProjects
+                    | FocusTarget::SidebarOutline
+                    | FocusTarget::SidebarSourceControl
                     | FocusTarget::ProjectSearchInput
                     | FocusTarget::ProjectSearchResults
             )
@@ -2619,8 +3429,16 @@ impl App {
         let Some(path) = self.effective_config_path() else {
             return;
         };
+        self.begin_watcher_self_write(&path);
         if let Err(err) = lumen_core::save_config_to_path(&self.global_config, &path) {
+            if path.exists() {
+                self.record_watcher_self_write(&path);
+            } else {
+                self.record_watcher_self_delete(&path);
+            }
             self.set_status_flash(format!("Config save failed: {err}"), Duration::from_secs(5));
+        } else {
+            self.record_watcher_self_write(&path);
         }
     }
 
@@ -2646,6 +3464,8 @@ impl App {
         self.has_workspace_config = merged.has_workspace_config;
         self.restricted_workspace_keys = merged.restricted_keys;
         self.lsp_manager.set_config(self.config.lsp.clone());
+        self.snippet_library = SnippetLibrary::load_default(Some(&ws_root));
+        self.inlay_hints_enabled = self.config.lsp.inlay_hints;
         self.apply_config_to_view();
         if self.config.git.diff_markers {
             for buf_id in self.buffers.buffer_ids().to_vec() {
@@ -2740,6 +3560,13 @@ impl App {
     }
 
     fn request_close_active_tab(&mut self) {
+        if matches!(
+            self.workspace_panes.get(&self.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Diff { .. } | WorkspacePaneKind::Settings { .. })
+        ) {
+            self.close_diff_or_settings_pane();
+            return;
+        }
         let Some(active_id_pane) = self.active_code_pane_id() else {
             return;
         };
@@ -2830,12 +3657,24 @@ impl App {
         if !self.session_disabled && self.config.session.restore_on_startup {
             self.restore_session();
         }
+        self.record_recent_workspace(&new_root);
+        self.git_repo_root = discover_repo_root(&new_root).ok();
+        self.git_tree_statuses.clear();
+        self.git_blame_cache.clear();
+        self.scm_panel.set_report(None);
+        if let Some(w) = &mut self.file_watcher {
+            w.set_workspace_roots(std::slice::from_ref(&new_root));
+        }
+        self.sync_file_watcher_paths();
+        self.request_scm_refresh();
         if self.is_default_empty_untitled_pane() {
             self.show_initial_chooser();
         } else {
             self.focus_target = match self.workspace_panes.get(&self.workspace_focused_pane_id) {
                 Some(WorkspacePaneKind::Chooser { .. }) => FocusTarget::PaneChooser,
                 Some(WorkspacePaneKind::Terminal(_)) => FocusTarget::WorkspaceTerminal,
+                Some(WorkspacePaneKind::Diff { .. }) => FocusTarget::DiffView,
+                Some(WorkspacePaneKind::Settings { .. }) => FocusTarget::Settings,
                 _ => FocusTarget::Editor,
             };
         }
@@ -2914,7 +3753,7 @@ impl App {
                         Ok(path) => (path, false),
                         Err(()) => (None, true),
                     };
-                sink.send(LumenEvent::PathPickerResult {
+                sink.send(WindowLumenEvent::PathPickerResult {
                     mode,
                     path,
                     unavailable,
@@ -2947,7 +3786,7 @@ impl App {
                     Ok(path) => (path, false),
                     Err(()) => (None, true),
                 };
-                sink.send(LumenEvent::PathPickerResult {
+                sink.send(WindowLumenEvent::PathPickerResult {
                     mode,
                     path,
                     unavailable,
@@ -2981,7 +3820,7 @@ impl App {
                         Ok(path) => (path, false),
                         Err(()) => (None, true),
                     };
-                sink.send(LumenEvent::PathPickerResult {
+                sink.send(WindowLumenEvent::PathPickerResult {
                     mode: PathInputMode::NewFolder,
                     path,
                     unavailable,
@@ -3013,7 +3852,7 @@ impl App {
                         Ok(path) => (path, false),
                         Err(()) => (None, true),
                     };
-                sink.send(LumenEvent::PathPickerResult {
+                sink.send(WindowLumenEvent::PathPickerResult {
                     mode: PathInputMode::TerminalShell,
                     path,
                     unavailable,
@@ -3090,6 +3929,21 @@ impl App {
             PaletteAction::OpenSymbol { line, col_utf16 } => {
                 self.palette_symbols_buffer = None;
                 self.open_symbol_from_palette(line, col_utf16);
+                true
+            }
+            PaletteAction::OpenWorkspaceSymbol { path, line, col } => {
+                self.open_workspace_symbol_from_palette(&path, line, col);
+                true
+            }
+            PaletteAction::OpenRecentWorkspace(path) => {
+                if path.is_dir() {
+                    self.request_switch_workspace(path);
+                } else {
+                    self.set_error_flash(
+                        format!("Workspace folder not found: {}", path.display()),
+                        Duration::from_secs(4),
+                    );
+                }
                 true
             }
             PaletteAction::OpenFile(path) => {
@@ -3363,10 +4217,26 @@ impl App {
                 quit_after_save,
                 switch_workspace_after,
             } => {
+                self.begin_watcher_self_write(&resolved);
                 let save_res = match self.buffers.get_mut(buffer_id) {
                     Some(doc) => doc.save_file_as(&resolved),
-                    None => return,
+                    None => {
+                        if resolved.exists() {
+                            self.record_watcher_self_write(&resolved);
+                        } else {
+                            self.record_watcher_self_delete(&resolved);
+                        }
+                        return;
+                    }
                 };
+                if save_res.is_ok() {
+                    self.record_watcher_self_write(&resolved);
+                    self.sync_file_watcher_paths();
+                } else if resolved.exists() {
+                    self.record_watcher_self_write(&resolved);
+                } else {
+                    self.record_watcher_self_delete(&resolved);
+                }
                 match save_res {
                     Ok(()) => {
                         self.file_tree.refresh();
@@ -3535,11 +4405,20 @@ impl App {
 
     fn after_tab_changed(&mut self) {
         self.dismiss_lsp_popups();
-        if self.search_overlay.is_open() {
-            let active_buf = self.active_buffer_id();
-            if let Some(doc) = self.buffers.get(active_buf) {
-                self.search_overlay.refresh(doc);
-            }
+        self.snippet_session = None;
+        let active_buf = self.active_buffer_id();
+        self.refresh_folds_for_buffer(active_buf);
+        self.refresh_outline_for_buffer(active_buf);
+        if self.inlay_hints_enabled {
+            self.request_inlay_hints_for_buffer(active_buf);
+        }
+        if self.config.lsp.semantic_tokens {
+            self.request_semantic_tokens_for_buffer(active_buf);
+        }
+        if self.search_overlay.is_open()
+            && let Some(doc) = self.buffers.get(active_buf)
+        {
+            self.search_overlay.refresh(doc);
         }
         self.refresh_git_branch();
         self.update_window_title();
@@ -3680,23 +4559,65 @@ impl App {
         let Some(active_pane_id) = self.active_code_pane_id() else {
             return;
         };
-        let closed_buffer_id = {
-            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&active_pane_id)
-            else {
+        self.close_tab_in_pane_at(active_pane_id, None);
+    }
+
+    fn close_tab_in_pane_at(&mut self, pane_id: u64, tab_idx_opt: Option<usize>) {
+        let (closed_buffer_id, closed_entry) = {
+            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id) else {
                 return;
             };
-            let idx = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
+            let idx = tab_idx_opt
+                .unwrap_or(pane.active_tab)
+                .min(pane.tabs.len().saturating_sub(1));
+            let target_id = pane.tabs[idx];
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            let was_pinned = tab_state.is_pinned(target_id);
+            let vs = pane
+                .view_states
+                .get(&target_id)
+                .cloned()
+                .unwrap_or_default();
+            let (doc_path, doc_title, doc_cursor) = self
+                .buffers
+                .get(target_id)
+                .map(|d| {
+                    (
+                        d.path().map(Path::to_path_buf),
+                        d.file_name().to_string(),
+                        d.cursor_char(),
+                    )
+                })
+                .unwrap_or((None, "untitled".to_string(), vs.cursor));
+            let entry = doc_path.map(|p| ClosedTabEntry {
+                path: Some(p),
+                title: doc_title,
+                pane_id: pane_id as usize,
+                tab_index: idx,
+                was_pinned,
+                scroll_y: vs.scroll_y,
+                cursor: doc_cursor,
+            });
             let closed_id = pane.tabs.remove(idx);
             pane.view_states.remove(&closed_id);
+            tab_state.pinned.retain(|&p| p != closed_id);
+            if tab_state.preview_tab == Some(closed_id) {
+                tab_state.preview_tab = None;
+            }
             if pane.tabs.is_empty() {
                 let new_id = self.buffers.new_untitled();
                 pane.tabs.push(new_id);
                 pane.active_tab = 0;
+            } else if idx < pane.active_tab {
+                pane.active_tab -= 1;
             } else {
                 pane.active_tab = pane.active_tab.min(pane.tabs.len() - 1);
             }
-            closed_id
+            (closed_id, entry)
         };
+        if let Some(entry) = closed_entry {
+            self.closed_tab_history.push(entry);
+        }
         if !self.is_buffer_open_anywhere(closed_buffer_id) {
             self.remove_git_diff_state(closed_buffer_id);
             self.on_buffer_closed(closed_buffer_id);
@@ -3790,6 +4711,7 @@ impl App {
                 self.last_active_code_pane_id = Some(pane_id);
                 self.focus_target = FocusTarget::Editor;
                 self.restore_active_pane_view_state();
+                self.sync_file_watcher_paths();
                 self.after_tab_changed();
                 true
             }
@@ -3862,6 +4784,10 @@ impl App {
                 Some(WorkspacePaneKind::Chooser { .. }) => {
                     self.focus_target = FocusTarget::PaneChooser
                 }
+                Some(WorkspacePaneKind::Diff { .. }) => self.focus_target = FocusTarget::DiffView,
+                Some(WorkspacePaneKind::Settings { .. }) => {
+                    self.focus_target = FocusTarget::Settings
+                }
                 None => {}
             }
             return false;
@@ -3880,6 +4806,12 @@ impl App {
             }
             Some(WorkspacePaneKind::Chooser { .. }) => {
                 self.focus_target = FocusTarget::PaneChooser;
+            }
+            Some(WorkspacePaneKind::Diff { .. }) => {
+                self.focus_target = FocusTarget::DiffView;
+            }
+            Some(WorkspacePaneKind::Settings { .. }) => {
+                self.focus_target = FocusTarget::Settings;
             }
             None => {}
         }
@@ -3994,7 +4926,9 @@ impl App {
                 WorkspacePaneKind::Terminal(mut term) => {
                     term.session.kill();
                 }
-                WorkspacePaneKind::Chooser { .. } => {}
+                WorkspacePaneKind::Chooser { .. }
+                | WorkspacePaneKind::Diff { .. }
+                | WorkspacePaneKind::Settings { .. } => {}
             }
         }
         let remaining = self.workspace_leaf_ids();
@@ -4015,6 +4949,12 @@ impl App {
                 }
                 Some(WorkspacePaneKind::Chooser { .. }) => {
                     self.focus_target = FocusTarget::PaneChooser;
+                }
+                Some(WorkspacePaneKind::Diff { .. }) => {
+                    self.focus_target = FocusTarget::DiffView;
+                }
+                Some(WorkspacePaneKind::Settings { .. }) => {
+                    self.focus_target = FocusTarget::Settings;
                 }
                 None => {}
             }
@@ -4128,15 +5068,79 @@ impl App {
                     return prev_focus != self.focus_target || prev_pane != leaf.pane_id;
                 }
             }
-            let tabs = self.buffers.tab_infos_for(&pane.tabs, pane.active_tab);
-            let layout = TabBarLayout::compute_in_rect(&tabs, tabs_rect, scale);
+            let tab_state = self
+                .tab_states_by_pane
+                .get(&leaf.pane_id)
+                .cloned()
+                .unwrap_or_default();
+            let metas = pane.tab_metas_for(&self.buffers, &tab_state);
+            let layout = TabBarLayout::compute_meta_in_rect(
+                &metas,
+                tabs_rect,
+                scale,
+                self.config.ui.file_icons,
+            );
+            if let Some(close_idx) = layout.hit_test_close(x_px as f32, y_px as f32) {
+                if leaf.pane_id != self.workspace_focused_pane_id {
+                    self.focus_workspace_pane_id(leaf.pane_id);
+                }
+                self.close_tab_in_pane_at(leaf.pane_id, Some(close_idx));
+                self.focus_target = FocusTarget::Editor;
+                return true;
+            }
+            if let Some(pin_idx) = layout.hit_test_pin(x_px as f32, y_px as f32) {
+                if leaf.pane_id != self.workspace_focused_pane_id {
+                    self.focus_workspace_pane_id(leaf.pane_id);
+                }
+                let pane_id = leaf.pane_id;
+                let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+                if let Some(WorkspacePaneKind::Code(p)) = self.workspace_panes.get_mut(&pane_id) {
+                    p.toggle_pin_tab(pin_idx, tab_state);
+                }
+                self.focus_target = FocusTarget::Editor;
+                return true;
+            }
             if let Some(tab_idx) = layout.hit_test(x_px as f32, y_px as f32) {
                 let prev_focus = self.focus_target;
                 if leaf.pane_id != self.workspace_focused_pane_id {
                     self.focus_workspace_pane_id(leaf.pane_id);
                 }
                 self.focus_target = FocusTarget::Editor;
-                return self.switch_to_tab(tab_idx) || prev_focus != self.focus_target;
+                let switched = self.switch_to_tab(tab_idx);
+                // Promote preview tab if clicking an already-active preview tab twice rapidly.
+                if let Some(item) = layout.items.iter().find(|it| it.index == tab_idx) {
+                    let now = Instant::now();
+                    let double_click = self.last_click_pane == Some(leaf_idx)
+                        && self.last_click_char == Some(tab_idx)
+                        && self
+                            .last_click_time
+                            .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(400));
+                    let mut promoted = false;
+                    if double_click {
+                        let tab_state = self.tab_states_by_pane.entry(leaf.pane_id).or_default();
+                        if let Some(WorkspacePaneKind::Code(p)) =
+                            self.workspace_panes.get(&leaf.pane_id)
+                            && let Some(&bid) = p.tabs.get(tab_idx)
+                        {
+                            promoted = tab_state.promote_if_preview(bid);
+                        }
+                    }
+                    self.last_click_time = Some(now);
+                    self.last_click_char = Some(tab_idx);
+                    self.last_click_pane = Some(leaf_idx);
+                    self.tab_drag = Some(TabDragState {
+                        source_index: tab_idx,
+                        tab_id: leaf.pane_id,
+                        is_pinned: item.is_pinned,
+                        current_x_px: x_px as f32,
+                        current_y_px: y_px as f32,
+                        grab_offset_x_px: (x_px as f32 - item.rect_px[0]).max(0.0),
+                        tab_width_px: item.rect_px[2],
+                    });
+                    self.tab_drag_moved = false;
+                    return switched || prev_focus != self.focus_target || promoted;
+                }
+                return switched || prev_focus != self.focus_target;
             }
         }
         false
@@ -4293,6 +5297,9 @@ impl App {
         self.dismiss_completion_popup();
         self.dismiss_hover_tooltip();
         self.code_action_popup.close();
+        self.signature_help.close();
+        self.peek_widget.close();
+        self.hierarchy_popup.close();
         if self.pending_code_actions.is_some()
             || self.pending_resolve_action.is_some()
             || self.pending_execute_command.is_some()
@@ -4536,6 +5543,46 @@ impl App {
             return;
         }
         self.dismiss_completion_popup();
+        if item.is_snippet {
+            let doc = self.active_doc_mut();
+            let (start_char, end_char) = if let Some(range) = item.text_edit_range {
+                let max_line = doc.len_lines().saturating_sub(1);
+                let sl = (range.start_line as usize).min(max_line);
+                let el = (range.end_line as usize).min(max_line);
+                let s_line_str = doc.line_str(sl).unwrap_or_default();
+                let e_line_str = doc.line_str(el).unwrap_or_default();
+                let s_col = lumen_core::utf16_to_char_col(&s_line_str, range.start_character);
+                let e_col = lumen_core::utf16_to_char_col(&e_line_str, range.end_character);
+                let s_char = doc.rope().line_to_char(sl) + s_col;
+                let e_char = doc.rope().line_to_char(el) + e_col;
+                (s_char.min(e_char), s_char.max(e_char))
+            } else {
+                let (line, col) = doc.line_col();
+                let line_str = doc.line_str(line).unwrap_or_default();
+                let chars: Vec<char> = line_str.chars().collect();
+                let mut start_col = col.min(chars.len());
+                while start_col > 0
+                    && (chars[start_col - 1].is_alphanumeric() || chars[start_col - 1] == '_')
+                {
+                    start_col -= 1;
+                }
+                if item.insert_text.starts_with('$')
+                    && start_col > 0
+                    && chars.get(start_col - 1) == Some(&'$')
+                {
+                    start_col -= 1;
+                }
+                let line_base = doc.rope().line_to_char(line);
+                (line_base + start_col, line_base + col)
+            };
+            doc.set_selections_clamped(&[Selection::new(start_char, end_char)], 0);
+            let session = SnippetSession::start(doc, &item.insert_text);
+            self.snippet_session = session.filter(SnippetSession::is_active);
+            self.sync_after_editor_change(true);
+            self.update_window_title();
+            self.request_redraw();
+            return;
+        }
         let (insert_text, snippet_offset) = if item.is_snippet {
             strip_lsp_snippet(&item.insert_text)
         } else {
@@ -4596,14 +5643,18 @@ impl App {
         let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get(&pane_id) else {
             return 0.0;
         };
-        let Some(pane_rect) = self.code_pane_rect_for_id(pane_id) else {
+        let Some(raw_pane_rect) = self.code_pane_rect_for_id(pane_id) else {
             return 0.0;
         };
         let buf_id = pane.active_buffer_id();
+        let pane_rect = self.effective_pane_rect_for_id(pane_id, &raw_pane_rect);
         let total_lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
+        let vis_lines = self
+            .fold_map_for(buf_id, total_lines)
+            .map_or(total_lines, |fm| fm.visual_line_count());
         let vs = pane.view_states.get(&buf_id).cloned().unwrap_or_default();
         self.editor_view
-            .clamp_scroll_for_pane(vs.scroll_y, &pane_rect, total_lines)
+            .clamp_scroll_for_pane(vs.scroll_y, &pane_rect, vis_lines)
     }
 
     fn caret_rect_px_for_pane(
@@ -4616,12 +5667,45 @@ impl App {
         if pane_idx >= metrics.pane_count.min(2) {
             return None;
         }
-        let pane = metrics.panes[pane_idx];
-        let scroll = self.pane_scroll_y_for(pane_idx);
+        let raw_pane = metrics.panes[pane_idx];
+        let order = self.workspace_leaf_ids();
+        let pane_id = order.get(pane_idx).copied();
+        let (pane, buf_id) = if let Some(pid) = pane_id
+            && let Some(WorkspacePaneKind::Code(c)) = self.workspace_panes.get(&pid)
+        {
+            let bid = c.active_buffer_id();
+            let (effective, _, _) =
+                self.pane_insets_for_id(pid, bid, &raw_pane, metrics.scale_factor);
+            (effective, Some(bid))
+        } else {
+            (raw_pane, None)
+        };
+        let scroll_y = self.pane_scroll_y_for(pane_idx);
+        let scroll_x = pane_id
+            .and_then(|pid| self.editor_scroll_x_by_pane.get(&pid).copied())
+            .unwrap_or(0.0);
         let cell_w = self.editor_view.mono_cell_width_logical();
         let advance = col_chars as f32 * cell_w;
-        self.editor_view
-            .caret_rect_px_in_pane(scroll, &pane, line, advance, cell_w)
+        let fold_map = buf_id.and_then(|bid| {
+            let len_lines = self.buffers.get(bid).map_or(1, Document::len_lines);
+            self.fold_map_for(bid, len_lines)
+        });
+        let hints = buf_id.map_or(&[][..], |bid| self.inlay_hints_for(bid));
+        let line_text = buf_id
+            .and_then(|bid| self.buffers.get(bid))
+            .and_then(|doc| doc.line_str(line));
+        self.editor_view.caret_rect_px_in_pane_scrolled_for_line(
+            scroll_y,
+            scroll_x,
+            &pane,
+            line,
+            col_chars,
+            advance,
+            cell_w,
+            fold_map.as_ref(),
+            hints,
+            line_text.as_deref(),
+        )
     }
 
     fn completion_popup_layout_for(&self) -> Option<CompletionPopupLayout> {
@@ -4669,6 +5753,62 @@ impl App {
         ]);
         Some(
             self.hover_tooltip
+                .layout(anchor, pane.editor, metrics.scale_factor),
+        )
+    }
+
+    fn peek_widget_layout(&self, metrics: &LayoutMetrics) -> Option<PeekWidgetLayout> {
+        if !self.peek_widget.is_visible() {
+            return None;
+        }
+        let pane_id = self.active_code_pane_id()?;
+        let raw_pane = self.code_pane_rect_for_id(pane_id)?;
+        let pane = self.effective_pane_rect_for_id(pane_id, &raw_pane);
+        let buf_id = match self.workspace_panes.get(&pane_id) {
+            Some(WorkspacePaneKind::Code(c)) => c.active_buffer_id(),
+            _ => self.active_buffer_id(),
+        };
+        let scroll_y = if pane_id == self.workspace_focused_pane_id {
+            self.get_active_scroll_y()
+        } else {
+            self.workspace_panes
+                .get(&pane_id)
+                .and_then(|k| match k {
+                    WorkspacePaneKind::Code(c) => c.view_states.get(&buf_id).map(|vs| vs.scroll_y),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        };
+        let scroll_x = self
+            .editor_scroll_x_by_pane
+            .get(&pane_id)
+            .copied()
+            .unwrap_or(0.0);
+        let cell_w = self.editor_view.mono_cell_width_logical();
+        let line = self.peek_widget.anchor_line;
+        let col = self.peek_widget.anchor_col;
+        let advance = col as f32 * cell_w;
+        let doc = self.buffers.get(buf_id);
+        let fold_map = doc.and_then(|d| self.fold_map_for(buf_id, d.len_lines()));
+        let hints = self.inlay_hints_for(buf_id);
+        let line_str = doc.and_then(|d| d.line_str(line));
+        let anchor = self
+            .editor_view
+            .caret_rect_px_in_pane_scrolled_for_line(
+                scroll_y,
+                scroll_x,
+                &pane,
+                line,
+                col,
+                advance,
+                cell_w,
+                fold_map.as_ref(),
+                hints,
+                line_str.as_deref(),
+            )
+            .unwrap_or([pane.editor[0] + 8.0, pane.editor[1] + 24.0, 4.0, 18.0]);
+        Some(
+            self.peek_widget
                 .layout(anchor, pane.editor, metrics.scale_factor),
         )
     }
@@ -4831,24 +5971,58 @@ impl App {
         let doc = self.buffers.get(buf_id)?;
         let path = doc.path()?;
         let kind = server_kind_for_path(path)?;
-        let pane_rect = metrics.panes[pane_idx];
+        let raw_pane_rect = metrics.panes[pane_idx];
+        let (pane_rect, _, _) =
+            self.pane_insets_for_id(pane_id, buf_id, &raw_pane_rect, metrics.scale_factor);
+        if (x as f32) < pane_rect.text_origin_x_px
+            || (x as f32) > pane_rect.editor[0] + pane_rect.editor[2]
+            || (y as f32) < pane_rect.editor_top_y_px
+            || (y as f32) > pane_rect.editor_bottom_y_px
+        {
+            return None;
+        }
         let scroll = self.pane_scroll_y_for(pane_idx);
-        let (line, col) = self
-            .editor_view
-            .pixel_to_line_col_in_pane(&pane_rect, scroll, doc, x, y);
+        let scroll_x = self
+            .editor_scroll_x_by_pane
+            .get(&pane_id)
+            .copied()
+            .unwrap_or(0.0);
+        let fold_map = self.fold_map_for(buf_id, doc.len_lines());
+        let hints = self.inlay_hints_for(buf_id);
+        let (line, col) = self.editor_view.pixel_to_line_col_in_pane_ex(
+            &pane_rect,
+            scroll,
+            scroll_x,
+            doc,
+            x,
+            y,
+            fold_map.as_ref(),
+            hints,
+        );
         let line_len = doc.line_len_chars(line);
+        let line_str = doc.line_str(line).unwrap_or_default();
+        let vis_line_len = lumen_ui::editor_view::doc_col_to_visual_col_with_inlays_for_line(
+            hints,
+            line,
+            Some(line_str.as_str()),
+            line_len,
+        );
         let scale = self.editor_view.scale_factor_f32().max(0.1);
         let cell_w = self.editor_view.mono_cell_width_logical();
-        let rel_x_logical = ((x as f32 - pane_rect.text_origin_x_px) / scale).max(0.0);
+        let rel_x_logical =
+            ((x as f32 - pane_rect.text_origin_x_px) / scale + scroll_x.max(0.0)).max(0.0);
         let raw_col = rel_x_logical / cell_w;
-        if line_len == 0 || raw_col > line_len as f32 + 0.25 {
+        if line_len == 0 || raw_col > vis_line_len as f32 + 0.25 {
             return None;
         }
         let rel_y = (y as f32 - pane_rect.editor_top_y_px) / scale + scroll - TOP_PAD_LOGICAL;
         if rel_y < 0.0 {
             return None;
         }
-        let max_content_y = doc.len_lines() as f32 * self.editor_view.line_height_logical();
+        let vis_total_lines = fold_map
+            .as_ref()
+            .map_or(doc.len_lines(), VisualLineMap::visual_line_count);
+        let max_content_y = vis_total_lines as f32 * self.editor_view.line_height_logical();
         if rel_y > max_content_y {
             return None;
         }
@@ -5225,6 +6399,23 @@ impl App {
                 self.symbols_generation.fetch_add(1, Ordering::AcqRel);
             }
         }
+
+        if self.palette.is_open() && self.palette.mode() == PaletteMode::WorkspaceSymbols {
+            let cur_q = self.palette.query().to_string();
+            if prev_mode != PaletteMode::WorkspaceSymbols
+                || self.last_workspace_symbols_query.as_deref() != Some(cur_q.as_str())
+            {
+                self.last_workspace_symbols_query = Some(cur_q);
+                self.fetch_workspace_symbols();
+            }
+        } else if prev_mode == PaletteMode::WorkspaceSymbols {
+            self.last_workspace_symbols_query = None;
+            for p in self.pending_workspace_symbols.drain(..) {
+                self.lsp_manager.cancel_request(p.kind, p.request_id);
+            }
+            self.workspace_symbols_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn open_symbols_palette(&mut self) {
@@ -5285,12 +6476,16 @@ impl App {
     fn apply_document_symbols_result(
         &mut self,
         generation: u64,
-        _buffer_id: BufferId,
+        buffer_id: BufferId,
         symbols: Vec<OutlineSymbol>,
         error: Option<String>,
     ) {
         if generation != self.symbols_generation.load(Ordering::Acquire) {
             return;
+        }
+        if error.is_none() && self.buffers.contains(buffer_id) {
+            self.outline_symbols_by_buffer
+                .insert(buffer_id, symbols.clone());
         }
         if !self.palette.is_open() || self.palette.mode() != PaletteMode::Symbols {
             return;
@@ -5637,8 +6832,10 @@ impl App {
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             let updated = apply_utf16_edits_to_str(&content, &edits)
                 .map_err(|e| format!("invalid edit in {}: {e}", path.display()))?;
+            self.begin_watcher_self_write(&path);
             Self::write_text_atomic_sibling(&path, &updated)
                 .map_err(|e| format!("write failed for {}: {e}", path.display()))?;
+            self.record_watcher_self_write(&path);
         }
         self.clamp_all_pane_scrolls();
         self.file_tree.refresh();
@@ -5754,9 +6951,27 @@ impl App {
     }
 
     fn save_buffer_with_note(&mut self, buffer_id: BufferId, note: Option<String>) {
+        let trim_ws = self.config.editor.trim_trailing_whitespace_on_save;
+        let insert_nl = self.config.editor.insert_final_newline;
+        let target_path = self
+            .buffers
+            .get(buffer_id)
+            .and_then(|d| d.path().map(Path::to_path_buf));
+        if let Some(ref p) = target_path {
+            self.begin_watcher_self_write(p);
+        }
         let save_res = match self.buffers.get_mut(buffer_id) {
-            Some(doc) => doc.save_file(),
-            None => return,
+            Some(doc) => doc.save_file_with_options(trim_ws, insert_nl),
+            None => {
+                if let Some(ref p) = target_path {
+                    if p.exists() {
+                        self.record_watcher_self_write(p);
+                    } else {
+                        self.record_watcher_self_delete(p);
+                    }
+                }
+                return;
+            }
         };
         match save_res {
             Ok(()) => {
@@ -5764,6 +6979,10 @@ impl App {
                     .buffers
                     .get(buffer_id)
                     .and_then(|d| d.path().map(Path::to_path_buf));
+                if let Some(path) = saved_path.as_deref() {
+                    self.record_watcher_self_write(path);
+                }
+                self.sync_file_watcher_paths();
                 let saved_text = self.buffers.get(buffer_id).map(Document::text);
                 if let (Some(path), Some(text)) = (saved_path.as_deref(), saved_text.as_deref()) {
                     self.lsp_manager.route_did_save(path, Some(text));
@@ -5798,6 +7017,13 @@ impl App {
                 }
             }
             Err(err) => {
+                if let Some(ref p) = target_path {
+                    if p.exists() {
+                        self.record_watcher_self_write(p);
+                    } else {
+                        self.record_watcher_self_delete(p);
+                    }
+                }
                 eprintln!("lumen: failed to save file: {err}");
                 self.set_error_flash(format!("Save failed: {err}"), Duration::from_secs(5));
             }
@@ -6288,6 +7514,8 @@ impl App {
 
     fn apply_session_state(&mut self, state: SessionState) {
         let initial_id = self.buffers.buffer_ids().first().copied();
+        let restored_bookmarks = state.to_bookmark_store();
+        let saved_pinned_tabs = state.pinned_tabs.clone();
         let SessionState {
             extra_roots,
             layout: saved_layout,
@@ -6298,6 +7526,8 @@ impl App {
             focused_pane_id: saved_focused_pane_id,
             ..
         } = state;
+        self.bookmarks = restored_bookmarks;
+        self.tab_states_by_pane.clear();
         for extra in extra_roots {
             self.file_tree.add_root(extra);
         }
@@ -6312,6 +7542,7 @@ impl App {
             let tree = self.restore_workspace_node(
                 saved_tree,
                 saved_focused_pane_id,
+                &saved_pinned_tabs,
                 &mut next_id,
                 &mut new_panes,
                 &mut focused_id,
@@ -6363,8 +7594,9 @@ impl App {
         } else {
             match saved_layout {
                 SavedLayout::Single(pane) => {
-                    let restored =
+                    let mut restored =
                         self.restore_saved_pane(pane, 1, &mut skipped, &mut restored_any);
+                    self.apply_saved_pins_to_pane(1, &mut restored, &saved_pinned_tabs, Some(0));
                     self.workspace_tree = WorkspaceSplitNode::Leaf(1);
                     self.workspace_panes.clear();
                     self.workspace_panes
@@ -6379,18 +7611,20 @@ impl App {
                     panes,
                     active_pane,
                 } => {
-                    let p0 = self.restore_saved_pane(
+                    let mut p0 = self.restore_saved_pane(
                         panes[0].clone(),
                         1,
                         &mut skipped,
                         &mut restored_any,
                     );
-                    let p1 = self.restore_saved_pane(
+                    self.apply_saved_pins_to_pane(1, &mut p0, &saved_pinned_tabs, Some(0));
+                    let mut p1 = self.restore_saved_pane(
                         panes[1].clone(),
                         2,
                         &mut skipped,
                         &mut restored_any,
                     );
+                    self.apply_saved_pins_to_pane(2, &mut p1, &saved_pinned_tabs, None);
                     let clamped_ratio = if ratio.is_finite() {
                         ratio.clamp(lumen_core::MIN_SPLIT_RATIO, lumen_core::MAX_SPLIT_RATIO)
                     } else {
@@ -6435,6 +7669,12 @@ impl App {
         }
         if let Some(term_state) = saved_terminal {
             self.restore_terminal_session_state(term_state);
+        }
+        self.last_line_count_by_buffer.clear();
+        for &bid in self.buffers.buffer_ids() {
+            if let Some(doc) = self.buffers.get(bid) {
+                self.last_line_count_by_buffer.insert(bid, doc.len_lines());
+            }
         }
         self.restore_active_pane_view_state();
         self.refresh_git_branch();
@@ -6568,11 +7808,46 @@ impl App {
         }
     }
 
+    fn apply_saved_pins_to_pane(
+        &mut self,
+        assigned_pane_id: u64,
+        pane: &mut PaneState,
+        saved_pinned_tabs: &[lumen_core::session::SavedPanePins],
+        fallback_saved_id: Option<usize>,
+    ) {
+        let entry = saved_pinned_tabs
+            .iter()
+            .find(|p| p.pane_id == assigned_pane_id as usize)
+            .or_else(|| {
+                fallback_saved_id
+                    .and_then(|fid| saved_pinned_tabs.iter().find(|p| p.pane_id == fid))
+            });
+        let Some(entry) = entry else {
+            return;
+        };
+        let mut tab_state = PaneTabState::default();
+        for pin_path in &entry.tabs {
+            let norm_pin = normalize_path(pin_path);
+            if let Some(idx) = pane.tabs.iter().position(|&bid| {
+                self.buffers
+                    .get(bid)
+                    .and_then(Document::path)
+                    .is_some_and(|p| normalize_path(p) == norm_pin)
+            }) {
+                pane.pin_tab(idx, &mut tab_state);
+            }
+        }
+        if !tab_state.pinned.is_empty() {
+            self.tab_states_by_pane.insert(assigned_pane_id, tab_state);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn restore_workspace_node(
         &mut self,
         node: SavedWorkspaceNode,
         saved_focused: Option<usize>,
+        saved_pinned_tabs: &[lumen_core::session::SavedPanePins],
         next_id: &mut u64,
         panes: &mut HashMap<u64, WorkspacePaneKind>,
         focused_id: &mut Option<u64>,
@@ -6590,11 +7865,17 @@ impl App {
                 }
                 let kind = match pane {
                     SavedWorkspacePane::Code(saved_pane) => {
-                        let restored = self.restore_saved_pane(
+                        let mut restored = self.restore_saved_pane(
                             saved_pane,
                             assigned_id as usize,
                             skipped,
                             restored_any,
+                        );
+                        self.apply_saved_pins_to_pane(
+                            assigned_id,
+                            &mut restored,
+                            saved_pinned_tabs,
+                            Some(id),
                         );
                         if first_code_id.is_none() {
                             *first_code_id = Some(assigned_id);
@@ -6636,6 +7917,7 @@ impl App {
                 let first_node = self.restore_workspace_node(
                     *first,
                     saved_focused,
+                    saved_pinned_tabs,
                     next_id,
                     panes,
                     focused_id,
@@ -6647,6 +7929,7 @@ impl App {
                 let second_node = self.restore_workspace_node(
                     *second,
                     saved_focused,
+                    saved_pinned_tabs,
                     next_id,
                     panes,
                     focused_id,
@@ -6676,13 +7959,25 @@ impl App {
                     Some(WorkspacePaneKind::Code(p)) => SavedWorkspacePane::Code(
                         self.saved_pane_for(active_code_id == Some(*id), p),
                     ),
+                    Some(WorkspacePaneKind::Diff {
+                        previous_code: Some(p),
+                        ..
+                    })
+                    | Some(WorkspacePaneKind::Settings {
+                        previous_code: Some(p),
+                        ..
+                    }) => SavedWorkspacePane::Code(
+                        self.saved_pane_for(active_code_id == Some(*id), p),
+                    ),
                     Some(WorkspacePaneKind::Terminal(_)) => SavedWorkspacePane::Terminal,
                     Some(WorkspacePaneKind::Chooser { selected_index, .. }) => {
                         SavedWorkspacePane::Chooser {
                             selected: (*selected_index).min(1),
                         }
                     }
-                    None => SavedWorkspacePane::Chooser { selected: 0 },
+                    Some(WorkspacePaneKind::Diff { .. })
+                    | Some(WorkspacePaneKind::Settings { .. })
+                    | None => SavedWorkspacePane::Chooser { selected: 0 },
                 };
                 SavedWorkspaceNode::Leaf {
                     id: *id as usize,
@@ -6752,6 +8047,40 @@ impl App {
             }
         };
         let terminal = self.build_saved_terminal_session();
+        let mut pinned_tabs: Vec<lumen_core::session::SavedPanePins> = Vec::new();
+        for pane_id in self.workspace_leaf_ids() {
+            let Some(tab_state) = self.tab_states_by_pane.get(&pane_id) else {
+                continue;
+            };
+            let code_pane = match self.workspace_panes.get(&pane_id) {
+                Some(WorkspacePaneKind::Code(p)) => Some(p),
+                Some(WorkspacePaneKind::Diff {
+                    previous_code: Some(p),
+                    ..
+                })
+                | Some(WorkspacePaneKind::Settings {
+                    previous_code: Some(p),
+                    ..
+                }) => Some(p),
+                _ => None,
+            };
+            let Some(p) = code_pane else {
+                continue;
+            };
+            let pinned_paths: Vec<PathBuf> = p
+                .tabs
+                .iter()
+                .copied()
+                .filter(|bid| tab_state.is_pinned(*bid))
+                .filter_map(|bid| self.buffers.get(bid)?.path().map(Path::to_path_buf))
+                .collect();
+            if !pinned_paths.is_empty() {
+                pinned_tabs.push(lumen_core::session::SavedPanePins {
+                    pane_id: pane_id as usize,
+                    tabs: pinned_paths,
+                });
+            }
+        }
         SessionState::new(
             workspace_root.to_path_buf(),
             layout,
@@ -6764,6 +8093,8 @@ impl App {
             Some(saved_workspace_tree),
             Some(self.workspace_focused_pane_id as usize),
         )
+        .with_pinned_tabs(pinned_tabs)
+        .with_bookmarks(&self.bookmarks)
     }
 
     fn build_saved_terminal_session(&self) -> Option<SavedTerminalSession> {
@@ -6938,6 +8269,21 @@ impl App {
     }
 
     fn open_document_path(&mut self, path: &Path, ensure_top_visible: bool) -> bool {
+        self.open_document_path_ex(path, ensure_top_visible, false)
+    }
+
+    fn open_document_path_ex(
+        &mut self,
+        path: &Path,
+        ensure_top_visible: bool,
+        as_preview: bool,
+    ) -> bool {
+        if matches!(
+            self.workspace_panes.get(&self.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Diff { .. } | WorkspacePaneKind::Settings { .. })
+        ) {
+            self.restore_suspended_code_in_focused_pane();
+        }
         if matches!(
             self.workspace_panes.get(&self.workspace_focused_pane_id),
             Some(WorkspacePaneKind::Chooser { .. })
@@ -6954,9 +8300,15 @@ impl App {
             .is_some_and(|d| d.path().is_none() && d.len_chars() == 0);
         match self.buffers.open_or_focus_with_status(path) {
             Ok((buf_id, already_open)) => {
+                if !already_open {
+                    let lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
+                    self.last_line_count_by_buffer.insert(buf_id, lines);
+                }
                 if buf_id != outgoing_id {
                     self.save_active_pane_view_state();
+                    let mut displaced_preview: Option<BufferId> = None;
                     let (had_tab_in_pane, out_idx) = {
+                        let tab_state = self.tab_states_by_pane.entry(active_pane_id).or_default();
                         let Some(WorkspacePaneKind::Code(pane)) =
                             self.workspace_panes.get_mut(&active_pane_id)
                         else {
@@ -6966,24 +8318,63 @@ impl App {
                         let out_idx = if replace_empty_untitled {
                             if let Some(oi) = pane.tabs.iter().position(|&id| id == outgoing_id) {
                                 if had {
-                                    pane.open_or_focus_tab(buf_id);
-                                    pane.close_tab(oi);
+                                    if as_preview {
+                                        displaced_preview =
+                                            pane.open_preview_tab(buf_id, tab_state);
+                                    } else {
+                                        pane.open_permanent_tab(buf_id, tab_state);
+                                    }
+                                    if displaced_preview != Some(outgoing_id)
+                                        && let Some(cur_oi) =
+                                            pane.tabs.iter().position(|&id| id == outgoing_id)
+                                    {
+                                        pane.close_tab_with_state(cur_oi, tab_state);
+                                    }
                                 } else {
                                     pane.tabs[oi] = buf_id;
                                     pane.active_tab = oi;
                                     pane.view_states.remove(&outgoing_id);
+                                    if as_preview {
+                                        if let Some(old_prev) = tab_state.preview_tab
+                                            && old_prev != outgoing_id
+                                            && old_prev != buf_id
+                                            && let Some(pi) =
+                                                pane.tabs.iter().position(|&id| id == old_prev)
+                                        {
+                                            pane.close_tab_with_state(pi, tab_state);
+                                            displaced_preview = Some(old_prev);
+                                        }
+                                        tab_state.preview_tab = Some(buf_id);
+                                    }
                                 }
                                 Some(oi)
                             } else {
-                                pane.open_or_focus_tab(buf_id);
+                                if as_preview {
+                                    displaced_preview = pane.open_preview_tab(buf_id, tab_state);
+                                } else {
+                                    pane.open_permanent_tab(buf_id, tab_state);
+                                }
                                 None
                             }
                         } else {
-                            pane.open_or_focus_tab(buf_id);
+                            if as_preview {
+                                displaced_preview = pane.open_preview_tab(buf_id, tab_state);
+                            } else {
+                                pane.open_permanent_tab(buf_id, tab_state);
+                            }
                             None
                         };
+                        pane.normalize_pinned_order(tab_state);
                         (had, out_idx)
                     };
+                    if let Some(prev_id) = displaced_preview
+                        && prev_id != outgoing_id
+                        && !self.is_buffer_open_anywhere(prev_id)
+                    {
+                        self.remove_git_diff_state(prev_id);
+                        self.on_buffer_closed(prev_id);
+                        self.buffers.close_buffer(prev_id);
+                    }
                     if out_idx.is_some() && !self.is_buffer_open_anywhere(outgoing_id) {
                         self.remove_git_diff_state(outgoing_id);
                         self.on_buffer_closed(outgoing_id);
@@ -6996,11 +8387,13 @@ impl App {
                         if ensure_top_visible {
                             let pane_rect = self.active_pane_rect();
                             let total_lines = self.active_doc().len_lines();
-                            let next = self.editor_view.ensure_cursor_visible_in_pane(
+                            let fold_map = self.active_fold_map();
+                            let next = self.editor_view.ensure_cursor_visible_in_pane_with_folds(
                                 self.get_active_scroll_y(),
                                 0,
                                 &pane_rect,
                                 total_lines,
+                                fold_map.as_ref(),
                             );
                             self.set_active_scroll_y(next);
                         }
@@ -7020,7 +8413,12 @@ impl App {
                     if !already_open || !self.git_diffs.contains_key(&buf_id) {
                         self.request_git_head_for_buffer(buf_id);
                     }
+                } else if !as_preview
+                    && let Some(tab_state) = self.tab_states_by_pane.get_mut(&active_pane_id)
+                {
+                    tab_state.promote_if_preview(buf_id);
                 }
+                self.sync_file_watcher_paths();
                 self.after_tab_changed();
                 true
             }
@@ -7029,6 +8427,1563 @@ impl App {
                 false
             }
         }
+    }
+
+    fn sync_file_watcher_paths(&mut self) {
+        let Some(w) = &mut self.file_watcher else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .buffers
+            .iter()
+            .filter_map(|(_, doc)| doc.path().map(Path::to_path_buf))
+            .collect();
+        w.set_watched_files(&paths);
+    }
+
+    fn begin_watcher_self_write(&self, path: &Path) {
+        if let Some(w) = &self.file_watcher {
+            w.begin_self_write(path);
+        }
+    }
+
+    fn record_watcher_self_write(&mut self, path: &Path) {
+        if let Some(w) = &mut self.file_watcher {
+            w.record_self_write(path);
+        }
+    }
+
+    fn record_watcher_self_delete(&mut self, path: &Path) {
+        if let Some(w) = &mut self.file_watcher {
+            w.record_self_delete(path);
+        }
+    }
+
+    fn reload_clean_buffer_from_disk(&mut self, path: &Path) -> bool {
+        let Some(buf_id) = self.buffers.find_by_path(path) else {
+            return false;
+        };
+        let Some((is_dirty, old_cursor)) = self
+            .buffers
+            .get(buf_id)
+            .map(|d| (d.is_dirty(), d.cursor_char()))
+        else {
+            return false;
+        };
+        if is_dirty {
+            return false;
+        }
+        self.force_reload_buffer_from_disk(path, old_cursor)
+    }
+
+    fn force_reload_buffer_from_disk(&mut self, path: &Path, prev_cursor: usize) -> bool {
+        let Some(buf_id) = self.buffers.find_by_path(path) else {
+            return false;
+        };
+        let Ok(mut fresh) = Document::open_file(path) else {
+            return false;
+        };
+        let clamped_cursor = prev_cursor.min(fresh.len_chars());
+        fresh.set_cursor_char(clamped_cursor, false);
+        let new_text = fresh.text();
+        if let Some(doc) = self.buffers.get_mut(buf_id) {
+            *doc = fresh;
+        }
+        self.refresh_folds_for_buffer(buf_id);
+        self.refresh_outline_for_buffer(buf_id);
+        self.clamp_all_code_pane_views(buf_id);
+        self.clamp_all_pane_scrolls();
+        self.request_git_head_for_buffer(buf_id);
+        self.lsp_manager.route_did_change(path, &new_text);
+        self.update_window_title();
+        self.request_redraw();
+        true
+    }
+
+    fn queue_dirty_external_conflict(&mut self, path: PathBuf) {
+        let norm = normalize_path(&path);
+        if self
+            .dirty_external_conflicts
+            .iter()
+            .any(|p| normalize_path(p) == norm)
+        {
+            return;
+        }
+        self.dirty_external_conflicts.push(path);
+        self.show_next_dirty_external_conflict();
+    }
+
+    fn show_next_dirty_external_conflict(&mut self) {
+        if self.action_confirm.is_some() {
+            return;
+        }
+        while let Some(path) = self.dirty_external_conflicts.first().cloned() {
+            self.dirty_external_conflicts.remove(0);
+            let is_still_dirty = self
+                .buffers
+                .find_by_path(&path)
+                .and_then(|id| self.buffers.get(id))
+                .is_some_and(Document::is_dirty);
+            if !is_still_dirty {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            self.action_confirm = Some(ActionConfirmModalState {
+                pending: PendingActionConfirm::ExternalReloadDirty { path },
+                title: "File Changed On Disk".to_string(),
+                message: format!(
+                    "'{name}' changed on disk and has unsaved edits. Reload from disk?"
+                ),
+                confirm_label: "Reload".to_string(),
+                cancel_label: "Keep Local".to_string(),
+            });
+            self.request_redraw();
+            break;
+        }
+    }
+
+    fn handle_file_watch_events(&mut self, events: Vec<FileWatchEvent>) -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        let mut tree_changed = false;
+        let mut modified_paths: Vec<PathBuf> = Vec::new();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
+        for ev in events {
+            match ev {
+                FileWatchEvent::WorkspaceTreeChanged(_) => tree_changed = true,
+                FileWatchEvent::ModifiedOnDisk(p) => {
+                    if !modified_paths.iter().any(|x| x == &p) {
+                        modified_paths.push(p);
+                    }
+                }
+                FileWatchEvent::DeletedOnDisk(p) => {
+                    if !deleted_paths.iter().any(|x| x == &p) {
+                        deleted_paths.push(p);
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for path in modified_paths {
+            if let Some(buf_id) = self.buffers.find_by_path(&path)
+                && let Some(doc) = self.buffers.get(buf_id)
+            {
+                if doc.is_dirty() {
+                    self.queue_dirty_external_conflict(path);
+                    changed = true;
+                } else if self.reload_clean_buffer_from_disk(&path) {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    self.set_status_flash(
+                        format!("Reloaded {name} (changed on disk)"),
+                        Duration::from_secs(3),
+                    );
+                    changed = true;
+                }
+            }
+            tree_changed = true;
+        }
+        for path in deleted_paths {
+            if self.buffers.find_by_path(&path).is_some() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                self.set_status_flash(
+                    format!("File deleted on disk: {name}"),
+                    Duration::from_secs(4),
+                );
+                changed = true;
+            }
+            tree_changed = true;
+        }
+        if tree_changed {
+            self.file_tree.refresh();
+            self.clamp_file_tree_scroll();
+            self.workspace_index.rescan();
+            self.request_scm_refresh();
+            changed = true;
+        }
+        changed
+    }
+
+    fn record_recent_workspace(&mut self, root: &Path) {
+        if !root.is_dir() {
+            return;
+        }
+        self.recent_workspaces_store.record_open(root);
+        if !cfg!(test) {
+            let _ = self.recent_workspaces_store.save();
+        }
+    }
+
+    fn open_recent_workspaces_palette(&mut self) {
+        self.dismiss_lsp_popups();
+        self.update_palette_rows_limit();
+        if !cfg!(test) {
+            let (loaded, _) = RecentWorkspacesStore::load();
+            self.recent_workspaces_store = loaded;
+        }
+        self.palette
+            .set_recent_workspaces(self.recent_workspaces_store.entries().to_vec());
+        self.palette
+            .open(PaletteMode::RecentWorkspaces, &mut self.workspace_index);
+    }
+
+    fn effective_git_repo_root(&self) -> Option<PathBuf> {
+        if let Some(ref r) = self.git_repo_root
+            && r.exists()
+        {
+            return Some(r.clone());
+        }
+        if let Some(p) = self.active_doc().path()
+            && let Ok(root) = discover_repo_root(p)
+        {
+            return Some(root);
+        }
+        discover_repo_root(self.file_tree.root()).ok()
+    }
+
+    fn submit_git_task(&mut self, task: GitTask) {
+        self.submit_git_task_with_discard(task, None);
+    }
+
+    fn submit_git_task_with_discard(
+        &mut self,
+        task: GitTask,
+        discard_target: Option<(PathBuf, bool)>,
+    ) {
+        if let Some((ref abs, _)) = discard_target {
+            self.begin_watcher_self_write(abs);
+        }
+        if let Some(sink) = self.event_sink.clone() {
+            let worker = self.git_scm_worker.get_or_insert_with(GitWorker::new);
+            if let Some(task_id) = worker.submit(task, move |task_id, result| {
+                sink.send(WindowLumenEvent::GitWorkerResult { task_id, result });
+            }) {
+                if let Some(target) = discard_target {
+                    self.pending_git_discards.insert(task_id, target);
+                }
+            } else if let Some((abs, _)) = discard_target {
+                if abs.exists() {
+                    self.record_watcher_self_write(&abs);
+                } else {
+                    self.record_watcher_self_delete(&abs);
+                }
+            }
+        } else {
+            if let Some(target) = discard_target {
+                self.pending_git_discards.insert(0, target);
+            }
+            let result = lumen_core::git_scm::execute_git_task(task);
+            self.apply_git_worker_result(0, result);
+        }
+    }
+
+    fn request_scm_refresh(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.git_tree_statuses.clear();
+            self.scm_panel.set_report(None);
+            self.scm_panel.set_busy(false);
+            return;
+        };
+        self.git_repo_root = Some(repo_root.clone());
+        self.submit_git_task(GitTask::RefreshStatus { repo_root });
+    }
+
+    fn apply_git_worker_result(&mut self, task_id: u64, result: GitTaskResult) -> bool {
+        match result {
+            GitTaskResult::Status(Ok(report)) => {
+                if let Some(ref br) = report.branch
+                    && !br.is_empty()
+                {
+                    self.git_branch = Some(br.clone());
+                }
+                let root = self.git_repo_root.as_deref().unwrap_or(&report.repo_root);
+                self.git_tree_statuses = report
+                    .badge_map()
+                    .into_iter()
+                    .map(|(rel, kind)| (normalize_path(&root.join(&rel)), kind))
+                    .collect();
+                self.scm_panel.set_report(Some(report));
+                self.scm_panel.set_busy(false);
+                self.clamp_scm_scroll();
+                true
+            }
+            GitTaskResult::Status(Err(_)) => {
+                self.git_tree_statuses.clear();
+                self.scm_panel.set_report(None);
+                self.scm_panel.set_busy(false);
+                true
+            }
+            GitTaskResult::Action { message, status } => {
+                self.scm_panel.set_busy(false);
+                if let Some((abs, is_untracked)) = self.pending_git_discards.remove(&task_id) {
+                    if message.is_ok() && (is_untracked || !abs.exists()) {
+                        self.record_watcher_self_delete(&abs);
+                    } else if abs.exists() {
+                        self.record_watcher_self_write(&abs);
+                    } else {
+                        self.record_watcher_self_delete(&abs);
+                    }
+                }
+                if let Some(report) = status {
+                    if let Some(ref br) = report.branch
+                        && !br.is_empty()
+                    {
+                        self.git_branch = Some(br.clone());
+                    }
+                    let root = self.git_repo_root.as_deref().unwrap_or(&report.repo_root);
+                    self.git_tree_statuses = report
+                        .badge_map()
+                        .into_iter()
+                        .map(|(rel, kind)| (normalize_path(&root.join(&rel)), kind))
+                        .collect();
+                    self.scm_panel.set_report(Some(report));
+                    self.clamp_scm_scroll();
+                } else {
+                    self.request_scm_refresh();
+                }
+                match message {
+                    Ok(msg) => {
+                        self.git_blame_cache.clear();
+                        if msg == "Committed changes" {
+                            self.scm_panel.clear_commit_message();
+                        }
+                        self.set_status_flash(msg, Duration::from_secs(3));
+                        let ids: Vec<BufferId> = self.buffers.buffer_ids().to_vec();
+                        for id in ids {
+                            if let Some(p) = self
+                                .buffers
+                                .get(id)
+                                .and_then(Document::path)
+                                .map(Path::to_path_buf)
+                                && !self.buffers.get(id).is_some_and(Document::is_dirty)
+                            {
+                                let cur = self.buffers.get(id).map_or(0, Document::cursor_char);
+                                let _ = self.force_reload_buffer_from_disk(&p, cur);
+                            } else {
+                                self.request_git_head_for_buffer(id);
+                            }
+                        }
+                        self.file_tree.refresh();
+                        self.workspace_index.rescan();
+                    }
+                    Err(err) => {
+                        self.set_error_flash(format!("Git: {err}"), Duration::from_secs(5));
+                    }
+                }
+                true
+            }
+            GitTaskResult::Branches(Ok(branches)) => {
+                self.scm_panel.set_busy(false);
+                if let Some(repo_root) = self.effective_git_repo_root() {
+                    let selected = branches.iter().position(|b| b.is_current).unwrap_or(0);
+                    self.branch_picker = Some(BranchPickerModalState {
+                        repo_root,
+                        query: String::new(),
+                        branches,
+                        selected,
+                    });
+                }
+                true
+            }
+            GitTaskResult::Branches(Err(err)) => {
+                self.scm_panel.set_busy(false);
+                self.set_error_flash(format!("Branches: {err}"), Duration::from_secs(5));
+                true
+            }
+            GitTaskResult::BlameLine {
+                rel_path,
+                line_1based,
+                result,
+            } => {
+                if let Ok(blame_opt) = result {
+                    self.git_blame_cache
+                        .insert((PathBuf::from(rel_path), line_1based), blame_opt);
+                }
+                true
+            }
+        }
+    }
+
+    fn focus_source_control_sidebar(&mut self) {
+        self.config.ui.sidebar_visible = true;
+        self.editor_view
+            .set_sidebar(true, self.config.ui.sidebar_width);
+        self.sidebar_mode = SidebarMode::SourceControl;
+        self.focus_target = FocusTarget::SidebarSourceControl;
+        self.request_scm_refresh();
+        self.clamp_all_pane_scrolls();
+        self.sync_terminal_pty_size();
+    }
+
+    fn scm_visible_rows(&self) -> usize {
+        let metrics = self.current_layout_metrics();
+        let content_top_y = self.sidebar_content_top_y_px(&metrics);
+        SourceControlPanelLayout::max_visible_rows_below_y(&metrics, content_top_y)
+    }
+
+    fn clamp_scm_scroll(&mut self) {
+        let vis = self.scm_visible_rows();
+        self.scm_panel.clamp_to_len(vis);
+    }
+
+    fn target_git_rel_path_and_untracked(&self) -> Option<(PathBuf, String, bool)> {
+        let repo_root = self.effective_git_repo_root()?;
+        if self.focus_target == FocusTarget::SidebarSourceControl
+            && let Some(SourceControlRow::FileEntry { entry, .. }) =
+                self.scm_panel.rows().get(self.scm_panel.selected_row())
+        {
+            return Some((
+                repo_root,
+                entry.path.clone(),
+                entry.kind == GitFileStatusKind::Untracked,
+            ));
+        }
+        let doc_path = self.active_doc().path()?;
+        let rel = to_git_relative_path(&repo_root, doc_path)?;
+        let is_untracked = self
+            .git_tree_statuses
+            .get(&normalize_path(doc_path))
+            .is_some_and(|k| *k == GitFileStatusKind::Untracked)
+            || self
+                .git_diffs
+                .get(&self.active_buffer_id())
+                .is_some_and(|g| g.is_untracked);
+        Some((repo_root, rel, is_untracked))
+    }
+
+    fn stage_selected_or_active_file(&mut self) {
+        let Some((repo_root, rel_path, _)) = self.target_git_rel_path_and_untracked() else {
+            self.set_error_flash("No repository file to stage", Duration::from_secs(3));
+            return;
+        };
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::StageFile {
+            repo_root,
+            rel_path,
+        });
+    }
+
+    fn unstage_selected_or_active_file(&mut self) {
+        let Some((repo_root, rel_path, _)) = self.target_git_rel_path_and_untracked() else {
+            self.set_error_flash("No repository file to unstage", Duration::from_secs(3));
+            return;
+        };
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::UnstageFile {
+            repo_root,
+            rel_path,
+        });
+    }
+
+    fn discard_selected_or_active_file(&mut self, confirm_first: bool) {
+        let Some((repo_root, rel_path, is_untracked)) = self.target_git_rel_path_and_untracked()
+        else {
+            self.set_error_flash("No repository file to discard", Duration::from_secs(3));
+            return;
+        };
+        if confirm_first {
+            self.action_confirm = Some(ActionConfirmModalState {
+                pending: PendingActionConfirm::DiscardFile {
+                    repo_root,
+                    rel_path: rel_path.clone(),
+                    is_untracked,
+                },
+                title: "Discard Changes".to_string(),
+                message: format!("Discard all changes in '{rel_path}'?"),
+                confirm_label: "Discard".to_string(),
+                cancel_label: "Cancel".to_string(),
+            });
+            self.request_redraw();
+        } else {
+            self.discard_git_file_confirmed(repo_root, rel_path, is_untracked);
+        }
+    }
+
+    fn discard_git_file_confirmed(
+        &mut self,
+        repo_root: PathBuf,
+        rel_path: String,
+        is_untracked: bool,
+    ) {
+        let abs = repo_root.join(&rel_path);
+        self.scm_panel.set_busy(true);
+        self.submit_git_task_with_discard(
+            GitTask::DiscardFile {
+                repo_root,
+                rel_path,
+                is_untracked,
+            },
+            Some((abs, is_untracked)),
+        );
+    }
+
+    fn compute_unstaged_hunks(
+        &self,
+        repo_root: &Path,
+        rel: &str,
+        buf_id: BufferId,
+        working_text: &str,
+    ) -> Vec<lumen_core::git_diff::DiffHunk> {
+        let base_text = git_show_index_content(repo_root, rel)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.git_diffs
+                    .get(&buf_id)
+                    .and_then(|g| g.head_text.clone())
+            })
+            .or_else(|| git_show_head_content(repo_root, rel).ok().flatten())
+            .unwrap_or_default();
+        compute_hunks(&base_text, working_text, 3)
+    }
+
+    fn compute_staged_hunks(
+        &self,
+        repo_root: &Path,
+        rel: &str,
+        buf_id: BufferId,
+    ) -> Vec<lumen_core::git_diff::DiffHunk> {
+        let head_opt = git_show_head_content(repo_root, rel)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.git_diffs
+                    .get(&buf_id)
+                    .and_then(|g| g.head_text.clone())
+            });
+        let index_opt = git_show_index_content(repo_root, rel).ok().flatten();
+        if head_opt.is_none() && index_opt.is_none() {
+            return Vec::new();
+        }
+        compute_hunks(
+            &head_opt.unwrap_or_default(),
+            &index_opt.unwrap_or_default(),
+            3,
+        )
+    }
+
+    fn pick_hunk_for_line(
+        hunks: &[lumen_core::git_diff::DiffHunk],
+        line: usize,
+    ) -> Option<lumen_core::git_diff::DiffHunk> {
+        if hunks.is_empty() {
+            return None;
+        }
+        let idx = hunks
+            .iter()
+            .position(|h| h.contains_new_line(line))
+            .or_else(|| hunks.iter().position(|h| h.anchor_line_0based() >= line))
+            .unwrap_or(0);
+        Some(hunks[idx].clone())
+    }
+
+    fn active_hunk_target(
+        &self,
+        staged: bool,
+    ) -> Option<(PathBuf, String, lumen_core::git_diff::DiffHunk)> {
+        let repo_root = self.effective_git_repo_root()?;
+        if self.inline_hunk_diff.visible
+            && self.inline_hunk_diff.is_staged == staged
+            && let Some(hunk) = self.inline_hunk_diff.active_hunk()
+            && let Some(ref rel) = self.inline_hunk_diff.rel_path
+        {
+            return Some((repo_root, rel.clone(), hunk.clone()));
+        }
+        let doc = self.active_doc();
+        let path = doc.path()?;
+        let rel = to_git_relative_path(&repo_root, path)?;
+        let buf_id = self.active_buffer_id();
+        let cursor_line = doc.line_col().0;
+        let hunks = if staged {
+            self.compute_staged_hunks(&repo_root, &rel, buf_id)
+        } else {
+            self.compute_unstaged_hunks(&repo_root, &rel, buf_id, &doc.text())
+        };
+        let hunk = Self::pick_hunk_for_line(&hunks, cursor_line)?;
+        Some((repo_root, rel, hunk))
+    }
+
+    fn stage_hunk_at_cursor(&mut self) {
+        let Some((repo_root, rel_path, hunk)) = self.active_hunk_target(false) else {
+            self.set_error_flash("No diff hunk at cursor", Duration::from_secs(3));
+            return;
+        };
+        self.inline_hunk_diff.close();
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::StageHunk {
+            repo_root,
+            rel_path,
+            hunk,
+        });
+    }
+
+    fn unstage_hunk_at_cursor(&mut self) {
+        let Some((repo_root, rel_path, hunk)) = self.active_hunk_target(true) else {
+            self.set_error_flash("No staged hunk at cursor", Duration::from_secs(3));
+            return;
+        };
+        self.inline_hunk_diff.close();
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::UnstageHunk {
+            repo_root,
+            rel_path,
+            hunk,
+        });
+    }
+
+    fn discard_hunk_at_cursor(&mut self, confirm_first: bool) {
+        let Some((repo_root, rel_path, hunk)) = self.active_hunk_target(false) else {
+            self.set_error_flash("No diff hunk at cursor", Duration::from_secs(3));
+            return;
+        };
+        if confirm_first {
+            self.action_confirm = Some(ActionConfirmModalState {
+                pending: PendingActionConfirm::DiscardHunk {
+                    repo_root,
+                    rel_path: rel_path.clone(),
+                    hunk,
+                },
+                title: "Discard Hunk".to_string(),
+                message: format!("Discard selected hunk in '{rel_path}'?"),
+                confirm_label: "Discard".to_string(),
+                cancel_label: "Cancel".to_string(),
+            });
+            self.request_redraw();
+        } else {
+            let abs = repo_root.join(&rel_path);
+            self.inline_hunk_diff.close();
+            self.scm_panel.set_busy(true);
+            self.submit_git_task_with_discard(
+                GitTask::DiscardHunk {
+                    repo_root,
+                    rel_path,
+                    hunk,
+                },
+                Some((abs, false)),
+            );
+        }
+    }
+
+    fn commit_scm_message(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.set_error_flash("No Git repository open", Duration::from_secs(3));
+            return;
+        };
+        let msg = self.scm_panel.commit_message().trim().to_string();
+        if msg.is_empty() {
+            self.focus_source_control_sidebar();
+            self.scm_panel.set_commit_input_focused(true);
+            self.set_error_flash("Enter a commit message first", Duration::from_secs(3));
+            return;
+        }
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::Commit {
+            repo_root,
+            message: msg,
+        });
+    }
+
+    fn pull_git_repo(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.set_error_flash("No Git repository open", Duration::from_secs(3));
+            return;
+        };
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::Pull { repo_root });
+    }
+
+    fn push_git_repo(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.set_error_flash("No Git repository open", Duration::from_secs(3));
+            return;
+        };
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::Push { repo_root });
+    }
+
+    fn open_branch_picker(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.set_error_flash("No Git repository open", Duration::from_secs(3));
+            return;
+        };
+        self.scm_panel.set_busy(true);
+        self.submit_git_task(GitTask::ListBranches { repo_root });
+    }
+
+    fn open_create_branch_input(&mut self) {
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            self.set_error_flash("No Git repository open", Duration::from_secs(3));
+            return;
+        };
+        self.action_input = Some(ActionInputModalState {
+            mode: ActionInputMode::CreateBranch { repo_root },
+            value: String::new(),
+            error: None,
+        });
+        self.request_redraw();
+    }
+
+    fn open_inline_hunk_diff_at_line(
+        &mut self,
+        pane_id: u64,
+        buf_id: BufferId,
+        target_line: usize,
+    ) -> bool {
+        let Some(doc) = self.buffers.get(buf_id) else {
+            return false;
+        };
+        let working_text = doc.text();
+        let path_opt = doc.path().map(Path::to_path_buf);
+        let repo_opt = self.effective_git_repo_root();
+        let rel_opt = path_opt
+            .as_deref()
+            .and_then(|p| repo_opt.as_deref().and_then(|r| to_git_relative_path(r, p)));
+        let (unstaged_hunks, staged_hunks) =
+            if let (Some(repo_root), Some(rel)) = (repo_opt.as_deref(), rel_opt.as_deref()) {
+                (
+                    self.compute_unstaged_hunks(repo_root, rel, buf_id, &working_text),
+                    self.compute_staged_hunks(repo_root, rel, buf_id),
+                )
+            } else {
+                let base_text = self
+                    .git_diffs
+                    .get(&buf_id)
+                    .and_then(|g| g.head_text.clone())
+                    .unwrap_or_default();
+                (compute_hunks(&base_text, &working_text, 3), Vec::new())
+            };
+        let (hunks, is_staged) = if unstaged_hunks
+            .iter()
+            .any(|h| h.contains_new_line(target_line))
+        {
+            (unstaged_hunks, false)
+        } else if staged_hunks
+            .iter()
+            .any(|h| h.contains_new_line(target_line))
+        {
+            (staged_hunks, true)
+        } else if !unstaged_hunks.is_empty() {
+            (unstaged_hunks, false)
+        } else if !staged_hunks.is_empty() {
+            (staged_hunks, true)
+        } else {
+            (Vec::new(), false)
+        };
+        self.inline_hunk_diff.open(
+            pane_id as usize,
+            path_opt,
+            rel_opt,
+            is_staged,
+            target_line,
+            hunks,
+        )
+    }
+
+    fn toggle_inline_hunk_diff(&mut self) {
+        if self.inline_hunk_diff.visible {
+            self.inline_hunk_diff.close();
+            return;
+        }
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return;
+        };
+        let buf_id = self.active_buffer_id();
+        let cursor_line = self.active_doc().line_col().0;
+        if !self.open_inline_hunk_diff_at_line(pane_id, buf_id, cursor_line) {
+            self.set_status_flash("No diff hunk in current file", Duration::from_secs(2));
+        }
+    }
+
+    fn handle_inline_hunk_action(&mut self, action: InlineHunkDiffAction) -> bool {
+        match action {
+            InlineHunkDiffAction::StageHunk => {
+                self.stage_hunk_at_cursor();
+                true
+            }
+            InlineHunkDiffAction::UnstageHunk => {
+                self.unstage_hunk_at_cursor();
+                true
+            }
+            InlineHunkDiffAction::DiscardHunk => {
+                self.discard_hunk_at_cursor(true);
+                true
+            }
+            InlineHunkDiffAction::PrevHunk => {
+                self.inline_hunk_diff.prev_hunk();
+                true
+            }
+            InlineHunkDiffAction::NextHunk => {
+                self.inline_hunk_diff.next_hunk();
+                true
+            }
+            InlineHunkDiffAction::OpenSideBySide => {
+                let target = self
+                    .effective_git_repo_root()
+                    .zip(self.inline_hunk_diff.rel_path.clone());
+                self.inline_hunk_diff.close();
+                self.open_side_by_side_diff(target);
+                true
+            }
+            InlineHunkDiffAction::Close => {
+                self.inline_hunk_diff.close();
+                true
+            }
+        }
+    }
+
+    fn open_side_by_side_diff(&mut self, target_rel: Option<(PathBuf, String)>) {
+        self.inline_hunk_diff.close();
+        let (file_path, rel_path, left_label, left_text, right_label, right_text) =
+            if let Some((repo_root, rel)) = target_rel {
+                let abs = repo_root.join(&rel);
+                let head = git_show_head_content(&repo_root, &rel)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let right = if let Some(buf_id) = self.buffers.find_by_path(&abs)
+                    && let Some(doc) = self.buffers.get(buf_id)
+                {
+                    doc.text()
+                } else {
+                    std::fs::read_to_string(&abs).unwrap_or_default()
+                };
+                (
+                    Some(abs),
+                    rel,
+                    "HEAD".to_string(),
+                    head,
+                    "Working Tree".to_string(),
+                    right,
+                )
+            } else {
+                let buf_id = self.active_buffer_id();
+                let doc = self.active_doc();
+                let abs = doc.path().map(Path::to_path_buf);
+                let rel = abs
+                    .as_deref()
+                    .and_then(|p| {
+                        self.effective_git_repo_root()
+                            .and_then(|r| to_git_relative_path(&r, p))
+                    })
+                    .unwrap_or_else(|| doc.file_name().to_string());
+                let head = self
+                    .git_diffs
+                    .get(&buf_id)
+                    .and_then(|g| g.head_text.clone())
+                    .or_else(|| {
+                        let r = self.effective_git_repo_root()?;
+                        git_show_head_content(&r, &rel).ok().flatten()
+                    })
+                    .unwrap_or_default();
+                (
+                    abs,
+                    rel,
+                    "HEAD".to_string(),
+                    head,
+                    "Working Tree".to_string(),
+                    doc.text(),
+                )
+            };
+
+        let diff_state = SideBySideDiffState::from_texts(
+            file_path,
+            rel_path,
+            left_label,
+            &left_text,
+            right_label,
+            &right_text,
+        );
+        self.save_active_pane_view_state();
+        let pane_id = self.workspace_focused_pane_id;
+        let previous_code = match self.workspace_panes.remove(&pane_id) {
+            Some(WorkspacePaneKind::Code(c)) => Some(c),
+            Some(WorkspacePaneKind::Diff { previous_code, .. })
+            | Some(WorkspacePaneKind::Settings { previous_code, .. }) => previous_code,
+            Some(other) => {
+                self.workspace_panes.insert(pane_id, other);
+                let Some(code_id) = self.active_code_pane_id() else {
+                    return;
+                };
+                self.workspace_focused_pane_id = code_id;
+                match self.workspace_panes.remove(&code_id) {
+                    Some(WorkspacePaneKind::Code(c)) => Some(c),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let target_id = self.workspace_focused_pane_id;
+        self.workspace_panes.insert(
+            target_id,
+            WorkspacePaneKind::Diff {
+                state: Box::new(diff_state),
+                previous_code,
+            },
+        );
+        self.focus_target = FocusTarget::DiffView;
+        self.request_redraw();
+    }
+
+    fn toggle_git_blame(&mut self) {
+        self.git_blame_enabled = !self.git_blame_enabled;
+        self.config.git.blame_inline = self.git_blame_enabled;
+        if self.git_blame_enabled {
+            self.request_blame_for_cursor();
+            self.set_status_flash("Inline Git Blame: On", Duration::from_secs(2));
+        } else {
+            self.set_status_flash("Inline Git Blame: Off", Duration::from_secs(2));
+        }
+    }
+
+    fn request_blame_for_cursor(&mut self) {
+        if !self.git_blame_enabled {
+            return;
+        }
+        let Some(repo_root) = self.effective_git_repo_root() else {
+            return;
+        };
+        let doc = self.active_doc();
+        let Some(path) = doc.path() else {
+            return;
+        };
+        let Some(rel_path) = to_git_relative_path(&repo_root, path) else {
+            return;
+        };
+        let line_1based = doc.line_col().0 + 1;
+        let key = (PathBuf::from(&rel_path), line_1based);
+        if self.git_blame_cache.contains_key(&key) {
+            return;
+        }
+        self.submit_git_task(GitTask::BlameLine {
+            repo_root,
+            rel_path,
+            line_1based,
+        });
+    }
+
+    fn active_inline_blame_for_buffer(
+        &self,
+        doc: &Document,
+        cursor_line_0based: usize,
+    ) -> Option<String> {
+        if !self.git_blame_enabled {
+            return None;
+        }
+        let repo_root = self.effective_git_repo_root()?;
+        let path = doc.path()?;
+        let rel_path = to_git_relative_path(&repo_root, path)?;
+        let key = (PathBuf::from(rel_path), cursor_line_0based + 1);
+        let blame = self.git_blame_cache.get(&key)?.as_ref()?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Some(format_blame_annotation(blame, now_secs))
+    }
+
+    fn conflicts_for_doc(doc: &Document) -> Vec<ConflictRegion> {
+        let text = doc.text();
+        if !text.contains("<<<<<<<") {
+            return Vec::new();
+        }
+        parse_conflicts(&text)
+    }
+
+    fn accept_conflict_at_line(&mut self, line_0based: usize, choice: ConflictChoice) -> bool {
+        let text = self.active_doc().text();
+        let Some((resolved, new_line)) = resolve_conflict_at_line(&text, line_0based, choice)
+        else {
+            self.set_error_flash("No merge conflict at cursor", Duration::from_secs(2));
+            return false;
+        };
+        {
+            let doc = self.active_doc_mut();
+            doc.select_all();
+            if resolved.is_empty() {
+                doc.delete();
+            } else {
+                doc.insert_str(&resolved);
+            }
+            let target_line = new_line.min(doc.len_lines().saturating_sub(1));
+            let target_char = doc.rope().line_to_char(target_line);
+            doc.set_cursor_char(target_char, false);
+        }
+        self.sync_after_editor_change(true);
+        true
+    }
+
+    fn jump_conflict(&mut self, forward: bool) -> bool {
+        let (conflicts, cur_line) = {
+            let doc = self.active_doc();
+            (Self::conflicts_for_doc(doc), doc.line_col().0)
+        };
+        let target = if forward {
+            next_conflict_line(&conflicts, cur_line)
+        } else {
+            prev_conflict_line(&conflicts, cur_line)
+        };
+        let Some(line) = target else {
+            self.set_status_flash("No merge conflicts in file", Duration::from_secs(2));
+            return false;
+        };
+        {
+            let doc = self.active_doc_mut();
+            let ch = doc
+                .rope()
+                .line_to_char(line.min(doc.len_lines().saturating_sub(1)));
+            doc.set_cursor_char(ch, false);
+        }
+        self.sync_after_editor_change(false);
+        true
+    }
+
+    fn selected_tree_target_dir(&self) -> PathBuf {
+        self.file_tree
+            .selected_row()
+            .map(|r| {
+                if r.is_dir {
+                    r.path.clone()
+                } else {
+                    r.path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.file_tree.root().to_path_buf())
+                }
+            })
+            .unwrap_or_else(|| self.file_tree.root().to_path_buf())
+    }
+
+    fn prompt_new_file_in_tree(&mut self) {
+        let parent_dir = self.selected_tree_target_dir();
+        self.action_input = Some(ActionInputModalState {
+            mode: ActionInputMode::NewFile { parent_dir },
+            value: String::new(),
+            error: None,
+        });
+        self.request_redraw();
+    }
+
+    fn prompt_rename_in_tree(&mut self) {
+        let old_path = self
+            .file_tree
+            .selected_row()
+            .map(|r| r.path.clone())
+            .or_else(|| self.active_doc().path().map(Path::to_path_buf));
+        let Some(old_path) = old_path else {
+            return;
+        };
+        if normalize_path(&old_path) == normalize_path(self.file_tree.root()) {
+            self.set_error_flash("Cannot rename workspace root", Duration::from_secs(3));
+            return;
+        }
+        let name = old_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        self.action_input = Some(ActionInputModalState {
+            mode: ActionInputMode::RenameTreePath { old_path },
+            value: name,
+            error: None,
+        });
+        self.request_redraw();
+    }
+
+    fn prompt_delete_in_tree(&mut self) {
+        let Some(row) = self.file_tree.selected_row().cloned() else {
+            return;
+        };
+        if normalize_path(&row.path) == normalize_path(self.file_tree.root()) {
+            self.set_error_flash("Cannot delete workspace root", Duration::from_secs(3));
+            return;
+        }
+        let label = row
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("item")
+            .to_string();
+        self.action_confirm = Some(ActionConfirmModalState {
+            pending: PendingActionConfirm::DeleteTreePath {
+                path: row.path,
+                is_dir: row.is_dir,
+            },
+            title: if row.is_dir {
+                "Delete Folder".to_string()
+            } else {
+                "Delete File".to_string()
+            },
+            message: format!("Permanently delete '{label}'?"),
+            confirm_label: "Delete".to_string(),
+            cancel_label: "Cancel".to_string(),
+        });
+        self.request_redraw();
+    }
+
+    fn duplicate_selected_in_tree(&mut self) {
+        let target = self
+            .file_tree
+            .selected_row()
+            .map(|r| r.path.clone())
+            .or_else(|| self.active_doc().path().map(Path::to_path_buf));
+        let Some(src) = target else {
+            return;
+        };
+        match duplicate_path(&src) {
+            Ok(dup) => {
+                self.record_watcher_self_write(&dup);
+                self.file_tree.refresh();
+                self.file_tree.reveal_path(&dup);
+                self.clamp_file_tree_scroll();
+                self.workspace_index.rescan();
+                if dup.is_file() {
+                    self.open_document_path(&dup, true);
+                }
+                self.request_scm_refresh();
+                let name = dup.file_name().and_then(|n| n.to_str()).unwrap_or("copy");
+                self.set_status_flash(format!("Duplicated as '{name}'"), Duration::from_secs(3));
+            }
+            Err(err) => {
+                self.set_error_flash(format!("Duplicate failed: {err}"), Duration::from_secs(4));
+            }
+        }
+    }
+
+    fn reveal_active_or_selected_in_file_manager(&mut self) {
+        let target = if self.focus_target == FocusTarget::SidebarFiles {
+            self.file_tree
+                .selected_row()
+                .map(|r| r.path.clone())
+                .unwrap_or_else(|| self.file_tree.root().to_path_buf())
+        } else {
+            self.active_doc()
+                .path()
+                .map(Path::to_path_buf)
+                .or_else(|| self.file_tree.selected_row().map(|r| r.path.clone()))
+                .unwrap_or_else(|| self.file_tree.root().to_path_buf())
+        };
+        match reveal_in_os_file_manager(&target) {
+            Ok(()) => self.set_status_flash("Revealed in file manager", Duration::from_secs(2)),
+            Err(err) => {
+                self.set_error_flash(format!("Reveal failed: {err}"), Duration::from_secs(4))
+            }
+        }
+    }
+
+    fn apply_tree_create_file(&mut self, target: PathBuf) -> Result<(), String> {
+        self.begin_watcher_self_write(&target);
+        create_file(&target).map_err(|e| format!("Create failed: {e}"))?;
+        self.record_watcher_self_write(&target);
+        self.config.ui.sidebar_visible = true;
+        self.apply_config_to_view();
+        self.file_tree.refresh();
+        self.file_tree.reveal_path(&target);
+        self.clamp_file_tree_scroll();
+        self.workspace_index.rescan();
+        self.open_document_path(&target, true);
+        self.request_scm_refresh();
+        Ok(())
+    }
+
+    fn apply_tree_rename(&mut self, old_path: PathBuf, new_path: PathBuf) -> Result<(), String> {
+        self.record_watcher_self_delete(&old_path);
+        self.begin_watcher_self_write(&new_path);
+        rename_path(&old_path, &new_path).map_err(|e| format!("Rename failed: {e}"))?;
+        self.record_watcher_self_write(&new_path);
+        let remapped = remap_open_buffers(&mut self.buffers, &old_path, &new_path);
+        for (buf_id, prev_p, next_p) in remapped {
+            self.lsp_manager.route_did_close(&prev_p);
+            if let Some(doc) = self.buffers.get(buf_id) {
+                let lang = if doc.language() != lumen_core::Language::PlainText {
+                    language_id_for_language(doc.language())
+                } else {
+                    language_id_for_path(&next_p)
+                };
+                self.lsp_manager.route_did_open(&next_p, lang, &doc.text());
+            }
+            self.request_git_head_for_buffer(buf_id);
+        }
+        self.sync_file_watcher_paths();
+        self.file_tree.refresh();
+        self.file_tree.reveal_path(&new_path);
+        self.clamp_file_tree_scroll();
+        self.workspace_index.rescan();
+        self.request_scm_refresh();
+        self.update_window_title();
+        Ok(())
+    }
+
+    fn apply_tree_delete(&mut self, path: PathBuf) -> Result<(), String> {
+        let affected = find_buffers_under_path(&self.buffers, &path);
+        self.record_watcher_self_delete(&path);
+        delete_path(&path).map_err(|e| format!("Delete failed: {e}"))?;
+        for buf_id in affected {
+            let is_dirty = self.buffers.get(buf_id).is_some_and(Document::is_dirty);
+            if !is_dirty {
+                if let Some(p) = self
+                    .buffers
+                    .get(buf_id)
+                    .and_then(Document::path)
+                    .map(Path::to_path_buf)
+                {
+                    self.lsp_manager.route_did_close(&p);
+                }
+                if self.buffers.buffer_ids().len() > 1 {
+                    let pane_ids: Vec<u64> = self.workspace_panes.keys().copied().collect();
+                    for pid in pane_ids {
+                        if let Some(WorkspacePaneKind::Code(pane)) =
+                            self.workspace_panes.get_mut(&pid)
+                            && let Some(idx) = pane.tabs.iter().position(|&id| id == buf_id)
+                        {
+                            let ts = self.tab_states_by_pane.entry(pid).or_default();
+                            pane.close_tab_with_state(idx, ts);
+                            if pane.tabs.is_empty() {
+                                let new_id = self.buffers.new_untitled();
+                                pane.tabs.push(new_id);
+                                pane.active_tab = 0;
+                            }
+                        }
+                    }
+                    self.buffers.close_buffer(buf_id);
+                }
+            }
+        }
+        self.sync_file_watcher_paths();
+        self.file_tree.refresh();
+        self.clamp_file_tree_scroll();
+        self.workspace_index.rescan();
+        self.request_scm_refresh();
+        self.update_window_title();
+        Ok(())
+    }
+
+    fn apply_tree_move(&mut self, src: PathBuf, dest_dir: PathBuf) -> Result<(), String> {
+        self.record_watcher_self_delete(&src);
+        let moved = move_path(&src, &dest_dir).map_err(|e| format!("Move failed: {e}"))?;
+        self.record_watcher_self_write(&moved);
+        let remapped = remap_open_buffers(&mut self.buffers, &src, &moved);
+        for (buf_id, prev_p, next_p) in remapped {
+            self.lsp_manager.route_did_close(&prev_p);
+            if let Some(doc) = self.buffers.get(buf_id) {
+                let lang = if doc.language() != lumen_core::Language::PlainText {
+                    language_id_for_language(doc.language())
+                } else {
+                    language_id_for_path(&next_p)
+                };
+                self.lsp_manager.route_did_open(&next_p, lang, &doc.text());
+            }
+            self.request_git_head_for_buffer(buf_id);
+        }
+        self.sync_file_watcher_paths();
+        self.file_tree.refresh();
+        self.file_tree.reveal_path(&moved);
+        self.clamp_file_tree_scroll();
+        self.workspace_index.rescan();
+        self.request_scm_refresh();
+        self.update_window_title();
+        Ok(())
+    }
+
+    fn toggle_dotfiles_in_tree(&mut self) {
+        let next = self.file_tree.toggle_dotfiles();
+        self.config.ui.show_dotfiles = next;
+        self.clamp_file_tree_scroll();
+        self.persist_config_if_safe();
+        self.set_status_flash(
+            if next {
+                "Dotfiles: Shown"
+            } else {
+                "Dotfiles: Hidden"
+            },
+            Duration::from_secs(2),
+        );
+    }
+
+    fn cycle_gitignore_mode_in_tree(&mut self) {
+        let next = self.file_tree.cycle_gitignore_mode();
+        self.config.ui.gitignore_mode = next.as_str().to_string();
+        self.clamp_file_tree_scroll();
+        self.persist_config_if_safe();
+        self.set_status_flash(
+            format!("Gitignore: {}", next.as_str()),
+            Duration::from_secs(2),
+        );
+    }
+
+    fn focus_file_tree_filter(&mut self) {
+        self.config.ui.sidebar_visible = true;
+        self.editor_view
+            .set_sidebar(true, self.config.ui.sidebar_width);
+        self.sidebar_mode = SidebarMode::Files;
+        self.focus_target = FocusTarget::SidebarFiles;
+        self.file_tree_filter_active = true;
+        self.clamp_file_tree_scroll();
+        self.sync_terminal_pty_size();
+    }
+
+    fn restore_suspended_code_in_focused_pane(&mut self) -> bool {
+        let pane_id = self.workspace_focused_pane_id;
+        let prev = match self.workspace_panes.get_mut(&pane_id) {
+            Some(WorkspacePaneKind::Diff { previous_code, .. })
+            | Some(WorkspacePaneKind::Settings { previous_code, .. }) => previous_code.take(),
+            _ => return false,
+        };
+        if let Some(code_pane) = prev {
+            self.workspace_panes
+                .insert(pane_id, WorkspacePaneKind::Code(code_pane));
+            self.last_active_code_pane_id = Some(pane_id);
+            self.focus_target = FocusTarget::Editor;
+            self.restore_active_pane_view_state();
+            self.after_tab_changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close_diff_or_settings_pane(&mut self) -> bool {
+        if self.restore_suspended_code_in_focused_pane() {
+            self.settings_search_focused = false;
+            self.request_redraw();
+            return true;
+        }
+        let pane_id = self.workspace_focused_pane_id;
+        if !matches!(
+            self.workspace_panes.get(&pane_id),
+            Some(WorkspacePaneKind::Diff { .. } | WorkspacePaneKind::Settings { .. })
+        ) {
+            return false;
+        }
+        self.settings_search_focused = false;
+        if self.workspace_is_split() {
+            return self.close_active_pane();
+        }
+        let new_id = self.buffers.new_untitled();
+        self.workspace_panes.insert(
+            pane_id,
+            WorkspacePaneKind::Code(PaneState::new(pane_id as usize, new_id)),
+        );
+        self.last_active_code_pane_id = Some(pane_id);
+        self.focus_target = FocusTarget::Editor;
+        self.after_tab_changed();
+        self.request_redraw();
+        true
+    }
+
+    fn open_settings_ui(&mut self) {
+        self.inline_hunk_diff.close();
+        let pane_id = self.workspace_focused_pane_id;
+        if matches!(
+            self.workspace_panes.get(&pane_id),
+            Some(WorkspacePaneKind::Settings { .. })
+        ) {
+            self.focus_target = FocusTarget::Settings;
+            self.request_redraw();
+            return;
+        }
+        let state = SettingsPageState::new(
+            self.config.clone(),
+            Some(self.file_tree.root().to_path_buf()),
+            self.workspace_trusted,
+        );
+        self.save_active_pane_view_state();
+        let previous_code = match self.workspace_panes.remove(&pane_id) {
+            Some(WorkspacePaneKind::Code(c)) => Some(c),
+            Some(WorkspacePaneKind::Diff { previous_code, .. })
+            | Some(WorkspacePaneKind::Settings { previous_code, .. }) => previous_code,
+            Some(other) => {
+                self.workspace_panes.insert(pane_id, other);
+                let Some(code_id) = self.active_code_pane_id() else {
+                    return;
+                };
+                self.workspace_focused_pane_id = code_id;
+                match self.workspace_panes.remove(&code_id) {
+                    Some(WorkspacePaneKind::Code(c)) => Some(c),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        let target_id = self.workspace_focused_pane_id;
+        self.workspace_panes.insert(
+            target_id,
+            WorkspacePaneKind::Settings {
+                state: Box::new(state),
+                previous_code,
+            },
+        );
+        self.settings_search_focused = false;
+        self.focus_target = FocusTarget::Settings;
+        self.request_redraw();
+    }
+
+    fn apply_settings_save(&mut self) {
+        let pane_id = self.workspace_focused_pane_id;
+        let global_path = self.effective_config_path();
+        let ws_root = self.file_tree.root().to_path_buf();
+        let target_path = match self.workspace_panes.get(&pane_id) {
+            Some(WorkspacePaneKind::Settings { state, .. }) => match state.scope() {
+                SettingsScope::Global => global_path.clone().or_else(lumen_core::config_path),
+                SettingsScope::Workspace => Some(lumen_core::workspace_config_path(&ws_root)),
+            },
+            _ => return,
+        };
+        if let Some(ref tp) = target_path {
+            self.begin_watcher_self_write(tp);
+        }
+        let save_res = if let Some(WorkspacePaneKind::Settings { state, .. }) =
+            self.workspace_panes.get_mut(&pane_id)
+        {
+            state.save_to_paths(global_path.as_deref(), Some(&ws_root))
+        } else {
+            return;
+        };
+        match save_res {
+            Ok(saved_path) => {
+                self.record_watcher_self_write(&saved_path);
+                self.reload_and_apply_config();
+                self.set_status_flash(
+                    format!("Saved settings to {}", saved_path.display()),
+                    Duration::from_secs(3),
+                );
+            }
+            Err(err) => {
+                if let Some(ref tp) = target_path {
+                    if tp.exists() {
+                        self.record_watcher_self_write(tp);
+                    } else {
+                        self.record_watcher_self_delete(tp);
+                    }
+                }
+                self.set_error_flash(err, Duration::from_secs(5));
+            }
+        }
+    }
+
+    fn request_new_window(&mut self) {
+        self.pending_spawns.push(WindowSpawnRequest {
+            doc: Document::new(),
+            scroll_y: 0.0,
+            workspace_root: self.file_tree.root().to_path_buf(),
+            focus_settings: false,
+        });
+    }
+
+    fn detach_active_tab(&mut self) -> bool {
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return false;
+        };
+        let tab_idx = match self.workspace_panes.get(&pane_id) {
+            Some(WorkspacePaneKind::Code(p)) => p.active_tab,
+            _ => return false,
+        };
+        self.detach_tab_at(pane_id, tab_idx)
+    }
+
+    fn detach_tab_at(&mut self, pane_id: u64, tab_idx: usize) -> bool {
+        let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get(&pane_id) else {
+            return false;
+        };
+        if tab_idx >= pane.tabs.len() {
+            return false;
+        }
+        let target_buf_id = pane.tabs[tab_idx];
+        let scroll_y = if Some(pane_id) == self.active_code_pane_id() && tab_idx == pane.active_tab
+        {
+            self.get_active_scroll_y()
+        } else {
+            pane.view_states
+                .get(&target_buf_id)
+                .map_or(0.0, |vs| vs.scroll_y)
+        };
+        let Some(mut doc) = self.buffers.get(target_buf_id).cloned() else {
+            return false;
+        };
+        if target_buf_id == self.active_buffer_id() {
+            doc = self.active_doc().clone();
+        }
+        let multi_tab = pane.tabs.len() > 1;
+        let is_split = self.workspace_is_split();
+        if multi_tab {
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            if let Some(WorkspacePaneKind::Code(pane_mut)) = self.workspace_panes.get_mut(&pane_id)
+            {
+                pane_mut.close_tab_with_state(tab_idx, tab_state);
+            }
+            if !self.is_buffer_open_anywhere(target_buf_id) {
+                self.remove_git_diff_state(target_buf_id);
+                self.on_buffer_closed(target_buf_id);
+                if let Some(closed) = self.buffers.close_buffer(target_buf_id)
+                    && let Some(p) = closed.path()
+                {
+                    self.lsp_ui.clear_path(p);
+                    self.lsp_manager.route_did_close(p);
+                }
+            }
+            self.restore_active_pane_view_state();
+            self.after_tab_changed();
+        } else if is_split {
+            self.workspace_focused_pane_id = pane_id;
+            if let Some(WorkspacePaneKind::Code(pane_mut)) = self.workspace_panes.get_mut(&pane_id)
+            {
+                pane_mut.tabs.clear();
+            }
+            let _ = self.close_active_pane();
+            if !self.is_buffer_open_anywhere(target_buf_id) {
+                self.remove_git_diff_state(target_buf_id);
+                self.on_buffer_closed(target_buf_id);
+                if let Some(closed) = self.buffers.close_buffer(target_buf_id)
+                    && let Some(p) = closed.path()
+                {
+                    self.lsp_ui.clear_path(p);
+                    self.lsp_manager.route_did_close(p);
+                }
+            }
+        } else {
+            let fresh_id = self.buffers.new_untitled();
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            if let Some(WorkspacePaneKind::Code(pane_mut)) = self.workspace_panes.get_mut(&pane_id)
+            {
+                pane_mut.tabs[0] = fresh_id;
+                pane_mut.active_tab = 0;
+                pane_mut.view_states.remove(&target_buf_id);
+            }
+            tab_state.pinned.retain(|&p| p != target_buf_id);
+            if tab_state.preview_tab == Some(target_buf_id) {
+                tab_state.preview_tab = None;
+            }
+            if !self.is_buffer_open_anywhere(target_buf_id) {
+                self.remove_git_diff_state(target_buf_id);
+                self.on_buffer_closed(target_buf_id);
+                if let Some(closed) = self.buffers.close_buffer(target_buf_id)
+                    && let Some(p) = closed.path()
+                {
+                    self.lsp_ui.clear_path(p);
+                    self.lsp_manager.route_did_close(p);
+                }
+            }
+            self.restore_active_pane_view_state();
+            self.after_tab_changed();
+        }
+        self.sync_file_watcher_paths();
+        self.pending_spawns.push(WindowSpawnRequest {
+            doc,
+            scroll_y,
+            workspace_root: self.file_tree.root().to_path_buf(),
+            focus_settings: false,
+        });
+        true
     }
 
     fn execute_command(&mut self, cmd: CommandId) {
@@ -7140,6 +10095,8 @@ impl App {
                         self.focus_target,
                         FocusTarget::SidebarFiles
                             | FocusTarget::SidebarProjects
+                            | FocusTarget::SidebarOutline
+                            | FocusTarget::SidebarSourceControl
                             | FocusTarget::ProjectSearchInput
                             | FocusTarget::ProjectSearchResults
                     )
@@ -7584,6 +10541,471 @@ impl App {
             CommandId::AppQuit => {
                 let _ = self.request_quit();
             }
+            // Section 1: Core Editing QoL
+            CommandId::EditReplaceInFile => {
+                self.dismiss_lsp_popups();
+                self.focus_target = FocusTarget::Editor;
+                let buf_id = self.active_buffer_id();
+                let active_match = self
+                    .buffers
+                    .get(buf_id)
+                    .and_then(|doc| self.search_overlay.open_replace(doc));
+                if let Some(m) = active_match {
+                    self.jump_to_match(m);
+                }
+            }
+            CommandId::EditFindNext => {
+                if !self.search_overlay.is_open() {
+                    let buf_id = self.active_buffer_id();
+                    if let Some(doc) = self.buffers.get(buf_id) {
+                        self.search_overlay.open(doc);
+                    }
+                }
+                if let Some(m) = self.search_overlay.next_match() {
+                    self.jump_to_match(m);
+                }
+            }
+            CommandId::EditFindPrev => {
+                if !self.search_overlay.is_open() {
+                    let buf_id = self.active_buffer_id();
+                    if let Some(doc) = self.buffers.get(buf_id) {
+                        self.search_overlay.open(doc);
+                    }
+                }
+                if let Some(m) = self.search_overlay.prev_match() {
+                    self.jump_to_match(m);
+                }
+            }
+            CommandId::SearchReplaceInProject => {
+                self.dismiss_lsp_popups();
+                self.palette.close();
+                self.search_overlay.close();
+                let changed = !self.editor_view.sidebar_visible();
+                self.config.ui.sidebar_visible = true;
+                self.editor_view
+                    .set_sidebar(true, self.config.ui.sidebar_width);
+                self.sidebar_mode = SidebarMode::Search;
+                self.project_search.set_replace_mode(true);
+                self.project_search.focus_query();
+                self.focus_target = FocusTarget::ProjectSearchInput;
+                self.refresh_project_replace_preview();
+                self.clamp_sidebar_scroll();
+                self.clamp_all_pane_scrolls();
+                if changed {
+                    self.persist_config_if_safe();
+                }
+            }
+            CommandId::EditMoveWordLeft => {
+                if selection_changed_by(self.active_doc_mut(), |d| {
+                    d.move_word_left_with_selection(false);
+                }) {
+                    self.sync_after_editor_change(false);
+                }
+            }
+            CommandId::EditMoveWordRight => {
+                if selection_changed_by(self.active_doc_mut(), |d| {
+                    d.move_word_right_with_selection(false);
+                }) {
+                    self.sync_after_editor_change(false);
+                }
+            }
+            CommandId::EditSelectWordLeft => {
+                if selection_changed_by(self.active_doc_mut(), |d| {
+                    d.move_word_left_with_selection(true);
+                }) {
+                    self.sync_after_editor_change(false);
+                }
+            }
+            CommandId::EditSelectWordRight => {
+                if selection_changed_by(self.active_doc_mut(), |d| {
+                    d.move_word_right_with_selection(true);
+                }) {
+                    self.sync_after_editor_change(false);
+                }
+            }
+            CommandId::EditDeleteWordLeft => {
+                let doc = self.active_doc_mut();
+                let before = doc.len_chars();
+                doc.delete_word_left();
+                if doc.len_chars() != before {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditDeleteWordRight => {
+                let doc = self.active_doc_mut();
+                let before = doc.len_chars();
+                doc.delete_word_right();
+                if doc.len_chars() != before {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditToggleLineComment => {
+                if self.active_doc_mut().toggle_line_comment() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditToggleBlockComment => {
+                if self.active_doc_mut().toggle_block_comment() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditMoveLineUp => {
+                if self.active_doc_mut().move_lines_up() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditMoveLineDown => {
+                if self.active_doc_mut().move_lines_down() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditDuplicateLine => {
+                if self.active_doc_mut().duplicate_lines_down() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditDeleteLine => {
+                if self.active_doc_mut().delete_lines() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditJoinLines => {
+                if self.active_doc_mut().join_lines() {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditSortLinesAsc => {
+                if self.active_doc_mut().sort_lines(true) {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditSortLinesDesc => {
+                if self.active_doc_mut().sort_lines(false) {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditTransformUppercase => {
+                if self
+                    .active_doc_mut()
+                    .transform_case(CaseTransform::Uppercase)
+                {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditTransformLowercase => {
+                if self
+                    .active_doc_mut()
+                    .transform_case(CaseTransform::Lowercase)
+                {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditTransformTitlecase => {
+                if self
+                    .active_doc_mut()
+                    .transform_case(CaseTransform::Titlecase)
+                {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditTransformSnakeCase => {
+                if self
+                    .active_doc_mut()
+                    .transform_case(CaseTransform::SnakeCase)
+                {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditTransformCamelCase => {
+                if self
+                    .active_doc_mut()
+                    .transform_case(CaseTransform::CamelCase)
+                {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditIndentLine => {
+                let tab_size = self.config.editor.tab_size.clamp(1, 16);
+                let insert_spaces = self.config.editor.insert_spaces;
+                if self.active_doc_mut().indent_lines(tab_size, insert_spaces) {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::EditOutdentLine => {
+                let tab_size = self.config.editor.tab_size.clamp(1, 16);
+                if self.active_doc_mut().dedent_lines(tab_size) {
+                    self.sync_after_editor_change(true);
+                }
+            }
+            CommandId::NavigateJumpToMatchingBracket => {
+                if self.active_doc_mut().jump_to_matching_bracket() {
+                    self.sync_after_editor_change(false);
+                }
+            }
+            CommandId::EditToggleFold => {
+                let line = self.active_doc().line_col().0;
+                self.toggle_fold_at_or_containing(line);
+            }
+            CommandId::EditFoldAll => {
+                self.fold_all_active();
+            }
+            CommandId::EditUnfoldAll => {
+                self.unfold_all_active();
+            }
+            CommandId::EditorToggleIndentGuides => {
+                self.config.editor.indent_guides = !self.config.editor.indent_guides;
+                let msg = if self.config.editor.indent_guides {
+                    "Indent guides: On"
+                } else {
+                    "Indent guides: Off"
+                };
+                self.set_status_flash(msg, Duration::from_secs(2));
+            }
+            CommandId::EditorCycleRenderWhitespace => {
+                self.config.editor.render_whitespace = match self.config.editor.render_whitespace {
+                    WhitespaceRenderMode::None => WhitespaceRenderMode::Selection,
+                    WhitespaceRenderMode::Selection => WhitespaceRenderMode::All,
+                    WhitespaceRenderMode::All => WhitespaceRenderMode::None,
+                };
+                let label = match self.config.editor.render_whitespace {
+                    WhitespaceRenderMode::None => "Whitespace: None",
+                    WhitespaceRenderMode::Selection => "Whitespace: Selection",
+                    WhitespaceRenderMode::All => "Whitespace: All",
+                };
+                self.set_status_flash(label, Duration::from_secs(2));
+            }
+            CommandId::EditorToggleLineEnding => {
+                let next_eol = {
+                    let doc = self.active_doc_mut();
+                    let next = doc.line_ending().toggle();
+                    doc.convert_line_ending(next);
+                    next
+                };
+                self.sync_after_editor_change(true);
+                self.set_status_flash(
+                    format!("Line ending: {}", next_eol.label()),
+                    Duration::from_secs(2),
+                );
+            }
+            CommandId::EditorChangeEncoding => {
+                self.cycle_encoding_action();
+            }
+            CommandId::EditorTrimTrailingWhitespace => {
+                let cur = self.active_doc().text();
+                let trimmed = trim_trailing_whitespace(&cur);
+                if trimmed != cur {
+                    {
+                        let doc = self.active_doc_mut();
+                        doc.select_all();
+                        if trimmed.is_empty() {
+                            doc.delete();
+                        } else {
+                            doc.insert_str(&trimmed);
+                        }
+                    }
+                    self.sync_after_editor_change(true);
+                    self.set_status_flash("Trimmed trailing whitespace", Duration::from_secs(2));
+                }
+            }
+            CommandId::EditInsertSnippet => {
+                self.insert_snippet_action();
+            }
+            // Section 2: LSP & Code Intelligence
+            CommandId::LspFindReferences => {
+                self.dispatch_find_references();
+            }
+            CommandId::LspGoToImplementation => {
+                self.dispatch_go_to_implementation();
+            }
+            CommandId::LspGoToTypeDefinition => {
+                self.dispatch_go_to_type_definition();
+            }
+            CommandId::LspWorkspaceSymbols => {
+                self.open_workspace_symbols_palette();
+            }
+            CommandId::LspSignatureHelp => {
+                self.dispatch_signature_help(None);
+            }
+            CommandId::LspToggleInlayHints => {
+                self.toggle_inlay_hints();
+            }
+            CommandId::ViewToggleProblemsPanel => {
+                self.toggle_problems_panel();
+            }
+            CommandId::LspPeekDefinition => {
+                self.dispatch_peek_definition();
+            }
+            CommandId::LspCallHierarchy => {
+                self.dispatch_call_hierarchy();
+            }
+            CommandId::LspTypeHierarchy => {
+                self.dispatch_type_hierarchy();
+            }
+            CommandId::LspFormatSelection => {
+                self.dispatch_range_formatting();
+            }
+            CommandId::LspOrganizeImports => {
+                self.dispatch_organize_imports();
+            }
+            // Section 3: Navigation, Tabs & Visual Aids (NO Minimap)
+            CommandId::ViewToggleBreadcrumbs => {
+                self.config.ui.breadcrumbs = !self.config.ui.breadcrumbs;
+                self.clamp_all_pane_scrolls();
+                let msg = if self.config.ui.breadcrumbs {
+                    "Breadcrumbs: On"
+                } else {
+                    "Breadcrumbs: Off"
+                };
+                self.set_status_flash(msg, Duration::from_secs(2));
+            }
+            CommandId::ViewToggleStickyScroll => {
+                self.config.ui.sticky_scroll = !self.config.ui.sticky_scroll;
+                self.clamp_all_pane_scrolls();
+                let msg = if self.config.ui.sticky_scroll {
+                    "Sticky Scroll: On"
+                } else {
+                    "Sticky Scroll: Off"
+                };
+                self.set_status_flash(msg, Duration::from_secs(2));
+            }
+            CommandId::ViewFocusOutline => {
+                self.focus_outline_sidebar();
+            }
+            CommandId::FileReopenClosedTab => {
+                self.reopen_closed_tab();
+            }
+            CommandId::TabsTogglePin => {
+                self.toggle_pin_active_tab();
+            }
+            CommandId::TabsCloseOthers => {
+                self.close_other_tabs_active();
+            }
+            CommandId::TabsCloseRight => {
+                self.close_tabs_to_right_active();
+            }
+            CommandId::EditToggleBookmark => {
+                self.toggle_bookmark_active();
+            }
+            CommandId::NavigateNextBookmark => {
+                self.jump_bookmark(true);
+            }
+            CommandId::NavigatePrevBookmark => {
+                self.jump_bookmark(false);
+            }
+            CommandId::EditorToggleRulers => {
+                self.toggle_rulers();
+            }
+            CommandId::ViewToggleZenMode => {
+                self.toggle_zen_mode();
+            }
+            CommandId::ViewFocusSourceControl => {
+                self.focus_source_control_sidebar();
+            }
+            CommandId::GitStageFile => {
+                self.stage_selected_or_active_file();
+            }
+            CommandId::GitUnstageFile => {
+                self.unstage_selected_or_active_file();
+            }
+            CommandId::GitDiscardFile => {
+                self.discard_selected_or_active_file(true);
+            }
+            CommandId::GitStageHunk => {
+                self.stage_hunk_at_cursor();
+            }
+            CommandId::GitUnstageHunk => {
+                self.unstage_hunk_at_cursor();
+            }
+            CommandId::GitDiscardHunk => {
+                self.discard_hunk_at_cursor(true);
+            }
+            CommandId::GitCommit => {
+                self.commit_scm_message();
+            }
+            CommandId::GitSwitchBranch => {
+                self.open_branch_picker();
+            }
+            CommandId::GitCreateBranch => {
+                self.open_create_branch_input();
+            }
+            CommandId::GitPull => {
+                self.pull_git_repo();
+            }
+            CommandId::GitPush => {
+                self.push_git_repo();
+            }
+            CommandId::GitPreviewHunkDiff => {
+                self.toggle_inline_hunk_diff();
+            }
+            CommandId::GitOpenFileDiff => {
+                self.open_side_by_side_diff(None);
+            }
+            CommandId::GitToggleBlame => {
+                self.toggle_git_blame();
+            }
+            CommandId::GitAcceptConflictCurrent => {
+                let line = self.active_doc().line_col().0;
+                self.accept_conflict_at_line(line, ConflictChoice::Current);
+            }
+            CommandId::GitAcceptConflictIncoming => {
+                let line = self.active_doc().line_col().0;
+                self.accept_conflict_at_line(line, ConflictChoice::Incoming);
+            }
+            CommandId::GitAcceptConflictBoth => {
+                let line = self.active_doc().line_col().0;
+                self.accept_conflict_at_line(line, ConflictChoice::Both);
+            }
+            CommandId::GitNextConflict => {
+                self.jump_conflict(true);
+            }
+            CommandId::GitPrevConflict => {
+                self.jump_conflict(false);
+            }
+            CommandId::FileNewFile => {
+                self.prompt_new_file_in_tree();
+            }
+            CommandId::FileRenameInTree => {
+                self.prompt_rename_in_tree();
+            }
+            CommandId::FileDeleteInTree => {
+                self.prompt_delete_in_tree();
+            }
+            CommandId::FileDuplicateInTree => {
+                self.duplicate_selected_in_tree();
+            }
+            CommandId::FileRevealInFileManager => {
+                self.reveal_active_or_selected_in_file_manager();
+            }
+            CommandId::ViewToggleDotfiles => {
+                self.toggle_dotfiles_in_tree();
+            }
+            CommandId::ViewCycleGitignoreMode => {
+                self.cycle_gitignore_mode_in_tree();
+            }
+            CommandId::ViewFilterFileTree => {
+                self.focus_file_tree_filter();
+            }
+            CommandId::WorkspaceOpenRecent => {
+                self.open_recent_workspaces_palette();
+            }
+            CommandId::WindowNewWindow => {
+                self.request_new_window();
+            }
+            CommandId::WindowDetachTab => {
+                self.detach_active_tab();
+            }
+            CommandId::ConfigOpenSettingsUi => {
+                if self.effective_focus() == FocusTarget::Settings
+                    && matches!(
+                        self.workspace_panes.get(&self.workspace_focused_pane_id),
+                        Some(WorkspacePaneKind::Settings { .. })
+                    )
+                {
+                    self.close_diff_or_settings_pane();
+                } else {
+                    self.open_settings_ui();
+                }
+            }
         }
     }
 
@@ -7625,12 +11047,238 @@ impl App {
         if self.path_input.is_some() {
             return self.handle_path_input_key(logical_key, text);
         }
+        if let Some(confirm) = self.action_confirm.clone() {
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.action_confirm = None;
+                    self.show_next_dirty_external_conflict();
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.action_confirm = None;
+                    match confirm.pending {
+                        PendingActionConfirm::DiscardFile {
+                            repo_root,
+                            rel_path,
+                            is_untracked,
+                        } => {
+                            self.discard_git_file_confirmed(repo_root, rel_path, is_untracked);
+                        }
+                        PendingActionConfirm::DiscardHunk {
+                            repo_root,
+                            rel_path,
+                            hunk,
+                        } => {
+                            let abs = repo_root.join(&rel_path);
+                            self.inline_hunk_diff.close();
+                            self.scm_panel.set_busy(true);
+                            self.submit_git_task_with_discard(
+                                GitTask::DiscardHunk {
+                                    repo_root,
+                                    rel_path,
+                                    hunk,
+                                },
+                                Some((abs, false)),
+                            );
+                        }
+                        PendingActionConfirm::DeleteTreePath { path, is_dir } => {
+                            let label = if is_dir {
+                                "Deleted folder"
+                            } else {
+                                "Deleted file"
+                            };
+                            match self.apply_tree_delete(path) {
+                                Ok(()) => self.set_status_flash(label, Duration::from_secs(2)),
+                                Err(err) => self.set_error_flash(err, Duration::from_secs(4)),
+                            }
+                        }
+                        PendingActionConfirm::ExternalReloadDirty { path } => {
+                            let cur = self
+                                .buffers
+                                .find_by_path(&path)
+                                .and_then(|id| self.buffers.get(id))
+                                .map_or(0, Document::cursor_char);
+                            let _ = self.force_reload_buffer_from_disk(&path, cur);
+                        }
+                    }
+                    self.show_next_dirty_external_conflict();
+                    return true;
+                }
+                Key::Character(ch) if ch.eq_ignore_ascii_case("y") => {
+                    return self.handle_key_input_with_physical(
+                        state,
+                        &Key::Named(NamedKey::Enter),
+                        None,
+                        None,
+                    );
+                }
+                Key::Character(ch) if ch.eq_ignore_ascii_case("n") => {
+                    self.action_confirm = None;
+                    self.show_next_dirty_external_conflict();
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        if self.action_input.is_some() {
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.action_input = None;
+                    return true;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(ref mut ai) = self.action_input {
+                        ai.value.pop();
+                        ai.error = None;
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let Some(ai) = self.action_input.clone() else {
+                        return true;
+                    };
+                    let val = ai.value.trim().to_string();
+                    if val.is_empty() {
+                        if let Some(ref mut cur) = self.action_input {
+                            cur.error = Some("Name cannot be empty".to_string());
+                        }
+                        return true;
+                    }
+                    match ai.mode {
+                        ActionInputMode::CreateBranch { repo_root } => {
+                            self.action_input = None;
+                            self.scm_panel.set_busy(true);
+                            self.submit_git_task(GitTask::CreateBranch {
+                                repo_root,
+                                branch: val,
+                            });
+                        }
+                        ActionInputMode::NewFile { parent_dir } => {
+                            let target = parent_dir.join(&val);
+                            match self.apply_tree_create_file(target) {
+                                Ok(()) => self.action_input = None,
+                                Err(err) => {
+                                    if let Some(ref mut cur) = self.action_input {
+                                        cur.error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        ActionInputMode::RenameTreePath { old_path } => {
+                            let new_path = old_path
+                                .parent()
+                                .map(|p| p.join(&val))
+                                .unwrap_or_else(|| PathBuf::from(&val));
+                            match self.apply_tree_rename(old_path, new_path) {
+                                Ok(()) => self.action_input = None,
+                                Err(err) => {
+                                    if let Some(ref mut cur) = self.action_input {
+                                        cur.error = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(t) = text {
+                        let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty()
+                            && let Some(ref mut ai) = self.action_input
+                        {
+                            ai.value.push_str(&clean);
+                            ai.error = None;
+                        }
+                    } else if let Key::Character(ch) = logical_key
+                        && let Some(ref mut ai) = self.action_input
+                    {
+                        ai.value.push_str(ch.as_str());
+                        ai.error = None;
+                    }
+                    return true;
+                }
+            }
+        }
+        if self.branch_picker.is_some() {
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.branch_picker = None;
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(ref mut bp) = self.branch_picker {
+                        bp.selected = bp.selected.saturating_sub(1);
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(ref mut bp) = self.branch_picker {
+                        let len = bp.filtered_branches().len();
+                        if bp.selected + 1 < len {
+                            bp.selected += 1;
+                        }
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(ref mut bp) = self.branch_picker {
+                        bp.query.pop();
+                        bp.clamp_selection();
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(bp) = self.branch_picker.take() {
+                        let filtered = bp.filtered_branches();
+                        if let Some(branch) = filtered.get(bp.selected) {
+                            let name = branch.name.clone();
+                            self.scm_panel.set_busy(true);
+                            self.submit_git_task(GitTask::CheckoutBranch {
+                                repo_root: bp.repo_root,
+                                branch: name,
+                            });
+                        }
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(t) = text {
+                        let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty()
+                            && let Some(ref mut bp) = self.branch_picker
+                        {
+                            bp.query.push_str(&clean);
+                            bp.clamp_selection();
+                        }
+                    } else if let Key::Character(ch) = logical_key
+                        && let Some(ref mut bp) = self.branch_picker
+                    {
+                        bp.query.push_str(ch.as_str());
+                        bp.clamp_selection();
+                    }
+                    return true;
+                }
+            }
+        }
+        if self.inline_hunk_diff.visible && matches!(logical_key, Key::Named(NamedKey::Escape)) {
+            self.inline_hunk_diff.close();
+            return true;
+        }
 
-        // Ctrl+Shift+S opens Save As.
+        // Ctrl+Shift+S opens Save As in code editor contexts.
         if self.modifiers.control_key()
             && self.modifiers.shift_key()
             && !self.modifiers.alt_key()
             && !self.modifiers.super_key()
+            && !matches!(
+                self.effective_focus(),
+                FocusTarget::Settings
+                    | FocusTarget::DiffView
+                    | FocusTarget::Terminal
+                    | FocusTarget::WorkspaceTerminal
+                    | FocusTarget::ProblemsPanel
+            )
             && let Key::Character(ch) = logical_key
             && ch.eq_ignore_ascii_case("s")
         {
@@ -8165,6 +11813,14 @@ impl App {
                 self.rename_popup.close();
                 self.request_redraw();
                 return true;
+            } else if self.hierarchy_popup.is_visible() {
+                self.hierarchy_popup.close();
+                self.request_redraw();
+                return true;
+            } else if self.peek_widget.is_visible() {
+                self.peek_widget.close();
+                self.request_redraw();
+                return true;
             } else if self.code_action_popup.is_visible() {
                 self.code_action_popup.close();
                 self.request_redraw();
@@ -8173,8 +11829,19 @@ impl App {
                 self.dismiss_completion_popup();
                 self.request_redraw();
                 return true;
+            } else if self.signature_help.is_visible() {
+                self.signature_help.close();
+                self.request_redraw();
+                return true;
             } else if self.hover_tooltip.is_visible() {
                 self.dismiss_hover_tooltip();
+                self.request_redraw();
+                return true;
+            } else if self.snippet_session.as_ref().is_some_and(|s| s.is_active()) {
+                if let Some(ref mut sess) = self.snippet_session {
+                    sess.cancel();
+                }
+                self.snippet_session = None;
                 self.request_redraw();
                 return true;
             } else if self.collapse_cursors_action() {
@@ -8244,11 +11911,27 @@ impl App {
             && (chord.ctrl
                 || chord.alt
                 || chord.super_key
-                || matches!(chord.key, lumen_core::KeyToken::F(_)))
+                || matches!(chord.key, lumen_core::KeyToken::F(_))
+                || (matches!(chord.key, lumen_core::KeyToken::Delete)
+                    && self.effective_focus() == FocusTarget::SidebarFiles
+                    && !self.file_tree_filter_active))
             && let Some(cmd) = self.keymap.lookup(chord, self.active_key_context())
         {
-            self.execute_command(cmd);
-            return true;
+            if matches!(
+                cmd,
+                CommandId::FileDeleteInTree | CommandId::FileRenameInTree
+            ) && !(self.effective_focus() == FocusTarget::SidebarFiles
+                && !self.file_tree_filter_active)
+            {
+                // Let focused sidebar panels/inputs (e.g. SCM commit input, Projects, tree filter) handle Delete/F2.
+            } else if cmd == CommandId::FileSave && self.effective_focus() == FocusTarget::Settings
+            {
+                self.apply_settings_save();
+                return true;
+            } else {
+                self.execute_command(cmd);
+                return true;
+            }
         }
 
         // 1. Global Ctrl shortcuts (!Alt && !Super) when no modal popup owns text input.
@@ -8259,6 +11942,7 @@ impl App {
             && !self.modifiers.super_key()
         {
             if !self.modifiers.shift_key()
+                && self.effective_focus() == FocusTarget::Editor
                 && (matches!(logical_key, Key::Named(NamedKey::Space))
                     || matches!(logical_key, Key::Character(c) if c.as_str() == " "))
             {
@@ -8310,7 +11994,10 @@ impl App {
                     self.execute_command(CommandId::NavigateGoToLine);
                     return true;
                 }
-                if !self.modifiers.shift_key() && ch.eq_ignore_ascii_case("k") {
+                if !self.modifiers.shift_key()
+                    && self.effective_focus() == FocusTarget::Editor
+                    && ch.eq_ignore_ascii_case("k")
+                {
                     self.execute_command(CommandId::LspShowHover);
                     return true;
                 }
@@ -8418,10 +12105,24 @@ impl App {
                     return true;
                 }
                 if ch.eq_ignore_ascii_case("s") {
-                    self.execute_command(CommandId::FileSave);
+                    if self.effective_focus() == FocusTarget::Settings {
+                        self.apply_settings_save();
+                    } else {
+                        self.execute_command(CommandId::FileSave);
+                    }
                     return true;
                 }
                 if ch.eq_ignore_ascii_case("f") {
+                    if self.effective_focus() == FocusTarget::Settings {
+                        self.settings_search_focused = true;
+                        return true;
+                    }
+                    if matches!(
+                        self.effective_focus(),
+                        FocusTarget::DiffView | FocusTarget::ProblemsPanel
+                    ) {
+                        return false;
+                    }
                     self.execute_command(CommandId::EditFindInFile);
                     return true;
                 }
@@ -8430,6 +12131,43 @@ impl App {
 
         // 4. Search Overlay focus precedence (!palette.is_open()).
         if self.search_overlay.is_open() {
+            if !self.modifiers.control_key()
+                && self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+                && let Key::Character(ch) = logical_key
+            {
+                let active_buf = self.active_buffer_id();
+                let action = if ch.eq_ignore_ascii_case("c") {
+                    self.buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_case_sensitive(doc)
+                        })
+                } else if ch.eq_ignore_ascii_case("r") {
+                    self.buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_regex(doc)
+                        })
+                } else if ch.eq_ignore_ascii_case("w") {
+                    self.buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_whole_word(doc)
+                        })
+                } else {
+                    SearchOverlayAction::None
+                };
+                match action {
+                    SearchOverlayAction::None => {}
+                    SearchOverlayAction::Redraw | SearchOverlayAction::Closed => return true,
+                    SearchOverlayAction::JumpTo(m) => {
+                        self.jump_to_match(m);
+                        return true;
+                    }
+                    _ => return true,
+                }
+            }
             if self.modifiers.control_key()
                 && !self.modifiers.shift_key()
                 && !self.modifiers.alt_key()
@@ -8455,6 +12193,7 @@ impl App {
                             self.jump_to_match(m);
                             true
                         }
+                        _ => false,
                     };
                 }
                 return false;
@@ -8472,7 +12211,45 @@ impl App {
                     self.search_overlay.handle_escape();
                     return true;
                 }
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::F3) => {
+                Key::Named(NamedKey::Tab) => {
+                    if self.search_overlay.is_replace_mode() {
+                        let _ = self.search_overlay.handle_tab();
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if self.search_overlay.focused_field() == SearchOverlayField::Replace {
+                        let active_buf = self.active_buffer_id();
+                        let action = self
+                            .buffers
+                            .get_mut(active_buf)
+                            .map_or(SearchOverlayAction::None, |doc| {
+                                self.search_overlay.replace_current(doc)
+                            });
+                        match action {
+                            SearchOverlayAction::JumpTo(m) => {
+                                self.sync_after_editor_change(true);
+                                self.jump_to_match(m);
+                            }
+                            SearchOverlayAction::ReplaceCurrent | SearchOverlayAction::Redraw => {
+                                self.sync_after_editor_change(true);
+                            }
+                            _ => {}
+                        }
+                        return true;
+                    }
+                    let next = if self.modifiers.shift_key() {
+                        self.search_overlay.prev_match()
+                    } else {
+                        self.search_overlay.next_match()
+                    };
+                    if let Some(m) = next {
+                        self.jump_to_match(m);
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::F3) => {
                     let next = if self.modifiers.shift_key() {
                         self.search_overlay.prev_match()
                     } else {
@@ -8509,6 +12286,7 @@ impl App {
                             self.jump_to_match(m);
                             true
                         }
+                        _ => false,
                     };
                 }
                 Key::Named(NamedKey::Backspace) => {
@@ -8525,6 +12303,7 @@ impl App {
                             self.jump_to_match(m);
                             true
                         }
+                        _ => false,
                     };
                 }
                 _ => {
@@ -8542,6 +12321,7 @@ impl App {
                                 self.jump_to_match(m);
                                 true
                             }
+                            _ => false,
                         };
                     }
                     return false;
@@ -8551,6 +12331,54 @@ impl App {
 
         // 5. Sidebar Files focus isolation (never falls through to Editor editing).
         if self.focus_target == FocusTarget::SidebarFiles {
+            if self.file_tree_filter_active
+                && !self.modifiers.control_key()
+                && !self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+            {
+                match logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.file_tree.clear_filter();
+                        self.file_tree_filter_active = false;
+                        self.clamp_file_tree_scroll();
+                        return true;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        self.file_tree_filter_active = false;
+                        return true;
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        let mut q = self.file_tree.filter_query().to_string();
+                        if q.pop().is_some() {
+                            self.file_tree.set_filter_query(q);
+                            self.clamp_file_tree_scroll();
+                        }
+                        return true;
+                    }
+                    Key::Named(NamedKey::Delete | NamedKey::F2) => {
+                        return true;
+                    }
+                    _ => {
+                        let clean: String = text
+                            .map(|t| t.chars().filter(|c| !c.is_control()).collect())
+                            .or_else(|| {
+                                if let Key::Character(ch) = logical_key {
+                                    Some(ch.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
+                        if !clean.is_empty() {
+                            let mut q = self.file_tree.filter_query().to_string();
+                            q.push_str(&clean);
+                            self.file_tree.set_filter_query(q);
+                            self.clamp_file_tree_scroll();
+                            return true;
+                        }
+                    }
+                }
+            }
             if self.modifiers.control_key()
                 || self.modifiers.alt_key()
                 || self.modifiers.super_key()
@@ -8558,6 +12386,14 @@ impl App {
                 return false;
             }
             match logical_key {
+                Key::Named(NamedKey::F2) => {
+                    self.prompt_rename_in_tree();
+                    return true;
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.prompt_delete_in_tree();
+                    return true;
+                }
                 Key::Named(NamedKey::ArrowUp) => {
                     if self.file_tree.move_up() {
                         let vis = self.sidebar_visible_rows();
@@ -8689,6 +12525,9 @@ impl App {
                 if ch.eq_ignore_ascii_case("c") {
                     match self.project_search.toggle_case_sensitive() {
                         ProjectSearchAction::TriggerSearch => self.trigger_project_search(),
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                        }
                         ProjectSearchAction::Redraw => {}
                         _ => return false,
                     }
@@ -8697,6 +12536,20 @@ impl App {
                 if ch.eq_ignore_ascii_case("r") {
                     match self.project_search.toggle_regex() {
                         ProjectSearchAction::TriggerSearch => self.trigger_project_search(),
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                        }
+                        ProjectSearchAction::Redraw => {}
+                        _ => return false,
+                    }
+                    return true;
+                }
+                if ch.eq_ignore_ascii_case("w") {
+                    match self.project_search.toggle_whole_word() {
+                        ProjectSearchAction::TriggerSearch => self.trigger_project_search(),
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                        }
                         ProjectSearchAction::Redraw => {}
                         _ => return false,
                     }
@@ -8714,12 +12567,19 @@ impl App {
                     if let Some(pasted) = self.clipboard_get_text() {
                         let single_line: String =
                             pasted.chars().filter(|&c| c != '\r' && c != '\n').collect();
-                        if !single_line.is_empty()
-                            && self.project_search.handle_text(&single_line)
-                                == ProjectSearchAction::TriggerSearch
-                        {
-                            self.trigger_project_search();
-                            return true;
+                        if !single_line.is_empty() {
+                            match self.project_search.handle_text(&single_line) {
+                                ProjectSearchAction::TriggerSearch => {
+                                    self.trigger_project_search();
+                                    return true;
+                                }
+                                ProjectSearchAction::TriggerReplacePreview => {
+                                    self.refresh_project_replace_preview();
+                                    return true;
+                                }
+                                ProjectSearchAction::Redraw => return true,
+                                _ => {}
+                            }
                         }
                     }
                     return false;
@@ -8736,12 +12596,30 @@ impl App {
                     if !query.is_empty() {
                         self.clipboard_set_text(&query);
                     }
-                    if self.project_search.clear_query() == ProjectSearchAction::TriggerSearch {
-                        self.trigger_project_search();
-                        return true;
+                    match self.project_search.clear_query() {
+                        ProjectSearchAction::TriggerSearch => {
+                            self.trigger_project_search();
+                            return true;
+                        }
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                            return true;
+                        }
+                        ProjectSearchAction::Redraw => return true,
+                        _ => {}
                     }
                     return false;
                 }
+            }
+
+            if self.modifiers.control_key()
+                && !self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+                && matches!(logical_key, Key::Named(NamedKey::Enter))
+                && self.project_search.is_replace_mode()
+            {
+                self.apply_project_replace_action(None);
+                return true;
             }
 
             if self.modifiers.control_key()
@@ -8756,7 +12634,19 @@ impl App {
                     self.focus_target = FocusTarget::Editor;
                     return true;
                 }
+                Key::Named(NamedKey::Tab) => {
+                    if self.project_search.is_replace_mode() {
+                        return self.project_search.toggle_focused_input();
+                    }
+                    return false;
+                }
                 Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Enter) => {
+                    if matches!(logical_key, Key::Named(NamedKey::Enter))
+                        && self.project_search.focused_input() == ProjectSearchInputField::Replace
+                    {
+                        self.refresh_project_replace_preview();
+                        return true;
+                    }
                     if !self.project_search.rows().is_empty() {
                         self.focus_target = FocusTarget::ProjectSearchResults;
                         return true;
@@ -8776,26 +12666,49 @@ impl App {
                     return self.project_search.move_cursor_end();
                 }
                 Key::Named(NamedKey::Delete) => {
-                    if self.project_search.handle_delete() == ProjectSearchAction::TriggerSearch {
-                        self.trigger_project_search();
-                        return true;
+                    match self.project_search.handle_delete() {
+                        ProjectSearchAction::TriggerSearch => {
+                            self.trigger_project_search();
+                            return true;
+                        }
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                            return true;
+                        }
+                        ProjectSearchAction::Redraw => return true,
+                        _ => {}
                     }
                     return false;
                 }
                 Key::Named(NamedKey::Backspace) => {
-                    if self.project_search.handle_backspace() == ProjectSearchAction::TriggerSearch
-                    {
-                        self.trigger_project_search();
-                        return true;
+                    match self.project_search.handle_backspace() {
+                        ProjectSearchAction::TriggerSearch => {
+                            self.trigger_project_search();
+                            return true;
+                        }
+                        ProjectSearchAction::TriggerReplacePreview => {
+                            self.refresh_project_replace_preview();
+                            return true;
+                        }
+                        ProjectSearchAction::Redraw => return true,
+                        _ => {}
                     }
                     return false;
                 }
                 _ => {
-                    if let Some(t) = text
-                        && self.project_search.handle_text(t) == ProjectSearchAction::TriggerSearch
-                    {
-                        self.trigger_project_search();
-                        return true;
+                    if let Some(t) = text {
+                        match self.project_search.handle_text(t) {
+                            ProjectSearchAction::TriggerSearch => {
+                                self.trigger_project_search();
+                                return true;
+                            }
+                            ProjectSearchAction::TriggerReplacePreview => {
+                                self.refresh_project_replace_preview();
+                                return true;
+                            }
+                            ProjectSearchAction::Redraw => return true,
+                            _ => {}
+                        }
                     }
                     return false;
                 }
@@ -8858,6 +12771,579 @@ impl App {
                     return true;
                 }
                 _ => return false,
+            }
+        }
+
+        // 7.1 Sidebar Outline focus isolation.
+        if self.focus_target == FocusTarget::SidebarOutline {
+            if self.modifiers.control_key()
+                || self.modifiers.alt_key()
+                || self.modifiers.super_key()
+            {
+                return false;
+            }
+            let buf_id = self.active_buffer_id();
+            let symbols = self.outline_for_buffer(buf_id).to_vec();
+            let rows = self.outline_panel.visible_rows(&symbols);
+            let row_count = rows.len();
+            let vis = self.outline_visible_rows();
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    if self.outline_panel.move_up(row_count) {
+                        self.outline_panel.ensure_selected_visible(row_count, vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if self.outline_panel.move_down(row_count) {
+                        self.outline_panel.ensure_selected_visible(row_count, vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(row) = rows.get(self.outline_panel.selected_index())
+                        && let Some(sym) = symbols.get(row.symbol_index)
+                    {
+                        self.outline_panel.set_collapsed(sym, true);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(row) = rows.get(self.outline_panel.selected_index())
+                        && let Some(sym) = symbols.get(row.symbol_index)
+                    {
+                        self.outline_panel.set_collapsed(sym, false);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(row) = rows.get(self.outline_panel.selected_index()) {
+                        self.record_nav_origin();
+                        let line = row.line;
+                        let utf16_col = row.utf16_col;
+                        let (cursor_line, total_lines) = {
+                            let doc = self.active_doc_mut();
+                            let col = doc
+                                .line_str(line)
+                                .map(|s| utf16_to_char_col(&s, utf16_col))
+                                .unwrap_or(0);
+                            doc.set_cursor_line_col(line, col);
+                            (doc.line_col().0, doc.len_lines())
+                        };
+                        let pane_rect = self.active_pane_rect();
+                        let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                            &pane_rect,
+                            cursor_line,
+                            total_lines,
+                            self.active_fold_map().as_ref(),
+                        );
+                        self.set_active_scroll_y(centered);
+                        self.focus_target = FocusTarget::Editor;
+                        self.schedule_document_highlight_dwell();
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    return self.outline_panel.backspace_filter();
+                }
+                Key::Named(NamedKey::Escape) => {
+                    if !self.outline_panel.filter_query().is_empty() {
+                        self.outline_panel.clear_filter();
+                    } else {
+                        self.focus_target = FocusTarget::Editor;
+                    }
+                    return true;
+                }
+                _ => {
+                    if let Some(t) = text {
+                        let mut changed = false;
+                        for ch in t.chars() {
+                            if !ch.is_control() {
+                                self.outline_panel.push_filter_char(ch);
+                                changed = true;
+                            }
+                        }
+                        return changed;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        // 7.1b Sidebar Source Control focus isolation.
+        if self.focus_target == FocusTarget::SidebarSourceControl {
+            if self.scm_panel.is_commit_input_focused() {
+                if self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key()
+                    && matches!(logical_key, Key::Named(NamedKey::Enter))
+                {
+                    self.commit_scm_message();
+                    return true;
+                }
+                if self.modifiers.control_key()
+                    || self.modifiers.alt_key()
+                    || self.modifiers.super_key()
+                {
+                    return false;
+                }
+                match logical_key {
+                    Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
+                        self.scm_panel.set_commit_input_focused(false);
+                        return true;
+                    }
+                    Key::Named(NamedKey::Backspace) => return self.scm_panel.backspace(),
+                    Key::Named(NamedKey::Delete) => return self.scm_panel.delete(),
+                    Key::Named(NamedKey::ArrowLeft) => return self.scm_panel.move_cursor_left(),
+                    Key::Named(NamedKey::ArrowRight) => return self.scm_panel.move_cursor_right(),
+                    Key::Named(NamedKey::Home) => return self.scm_panel.move_cursor_home(),
+                    Key::Named(NamedKey::End) => return self.scm_panel.move_cursor_end(),
+                    _ => {
+                        if let Some(t) = text {
+                            self.scm_panel.insert_text(t);
+                            return true;
+                        }
+                        if let Key::Character(ch) = logical_key {
+                            self.scm_panel.insert_text(ch.as_str());
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            if self.modifiers.control_key()
+                || self.modifiers.alt_key()
+                || self.modifiers.super_key()
+            {
+                return false;
+            }
+            let vis = self.scm_visible_rows();
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    if self.scm_panel.move_up() {
+                        self.scm_panel.ensure_selected_visible(vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if self.scm_panel.move_down() {
+                        self.scm_panel.ensure_selected_visible(vis);
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Tab) => {
+                    self.scm_panel.set_commit_input_focused(true);
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(row) = self
+                        .scm_panel
+                        .rows()
+                        .get(self.scm_panel.selected_row())
+                        .cloned()
+                    {
+                        match row {
+                            SourceControlRow::SectionHeader { section, .. } => {
+                                self.scm_panel.toggle_section(section);
+                            }
+                            SourceControlRow::FileEntry { entry, .. } => {
+                                if let Some(repo_root) = self.effective_git_repo_root() {
+                                    self.open_side_by_side_diff(Some((repo_root, entry.path)));
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Space) => {
+                    if let Some(SourceControlRow::FileEntry { section, entry, .. }) = self
+                        .scm_panel
+                        .rows()
+                        .get(self.scm_panel.selected_row())
+                        .cloned()
+                        && let Some(repo_root) = self.effective_git_repo_root()
+                    {
+                        self.scm_panel.set_busy(true);
+                        if section == lumen_core::git_scm::GitStatusSection::Staged {
+                            self.submit_git_task(GitTask::UnstageFile {
+                                repo_root,
+                                rel_path: entry.path,
+                            });
+                        } else {
+                            self.submit_git_task(GitTask::StageFile {
+                                repo_root,
+                                rel_path: entry.path,
+                            });
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.focus_target = FocusTarget::Editor;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // 7.1c DiffView and Settings pane focus isolation.
+        if self.effective_focus() == FocusTarget::DiffView {
+            let pane_id = self.workspace_focused_pane_id;
+            let vis_rows = {
+                let metrics = self.current_layout_metrics();
+                let (leaves, _) = self.workspace_layout_computed();
+                leaves
+                    .into_iter()
+                    .find(|l| l.pane_id == pane_id)
+                    .and_then(|l| match self.workspace_panes.get(&pane_id) {
+                        Some(WorkspacePaneKind::Diff { state, .. }) => {
+                            SideBySideDiffLayout::compute(state, l.rect_px, metrics.scale_factor)
+                                .map(|dl| dl.visible_rows.max(1))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(20)
+            };
+            if let Some(WorkspacePaneKind::Diff { state, .. }) =
+                self.workspace_panes.get_mut(&pane_id)
+            {
+                match logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        self.close_diff_or_settings_pane();
+                        return true;
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        state.move_up();
+                        state.ensure_selected_visible(vis_rows);
+                        return true;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        state.move_down();
+                        state.ensure_selected_visible(vis_rows);
+                        return true;
+                    }
+                    Key::Named(NamedKey::PageUp) => {
+                        state.scroll_by(-(vis_rows as isize), vis_rows);
+                        return true;
+                    }
+                    Key::Named(NamedKey::PageDown) => {
+                        state.scroll_by(vis_rows as isize, vis_rows);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        if self.effective_focus() == FocusTarget::Settings {
+            if self.modifiers.control_key()
+                && !self.modifiers.shift_key()
+                && !self.modifiers.alt_key()
+                && !self.modifiers.super_key()
+                && matches!(logical_key, Key::Character(ch) if ch.eq_ignore_ascii_case("s"))
+            {
+                self.apply_settings_save();
+                return true;
+            }
+            if self.modifiers.control_key()
+                || self.modifiers.alt_key()
+                || self.modifiers.super_key()
+            {
+                return false;
+            }
+            let pane_id = self.workspace_focused_pane_id;
+            let vis_rows = {
+                let metrics = self.current_layout_metrics();
+                let (leaves, _) = self.workspace_layout_computed();
+                leaves
+                    .into_iter()
+                    .find(|l| l.pane_id == pane_id)
+                    .and_then(|l| match self.workspace_panes.get(&pane_id) {
+                        Some(WorkspacePaneKind::Settings { state, .. }) => {
+                            SettingsPageLayout::compute(state, l.rect_px, metrics.scale_factor)
+                                .map(|sl| sl.max_visible_rows.max(1))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(10)
+            };
+            let is_editing = matches!(
+                self.workspace_panes.get(&pane_id),
+                Some(WorkspacePaneKind::Settings { state, .. }) if state.editing_key().is_some()
+            );
+            if is_editing
+                && let Some(WorkspacePaneKind::Settings { state, .. }) =
+                    self.workspace_panes.get_mut(&pane_id)
+            {
+                match logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        state.cancel_edit();
+                        return true;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        let _ = state.commit_edit();
+                        return true;
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        state.edit_backspace();
+                        return true;
+                    }
+                    _ => {
+                        if let Some(t) = text {
+                            state.edit_insert(t);
+                            return true;
+                        }
+                        if let Key::Character(ch) = logical_key {
+                            state.edit_insert(ch.as_str());
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            if self.settings_search_focused
+                && let Some(WorkspacePaneKind::Settings { state, .. }) =
+                    self.workspace_panes.get_mut(&pane_id)
+            {
+                match logical_key {
+                    Key::Named(NamedKey::Escape) => {
+                        if !state.search_query().is_empty() {
+                            state.set_search_query("");
+                        } else {
+                            self.settings_search_focused = false;
+                        }
+                        return true;
+                    }
+                    Key::Named(NamedKey::Enter) | Key::Named(NamedKey::ArrowDown) => {
+                        self.settings_search_focused = false;
+                        return true;
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        state.handle_search_backspace();
+                        return true;
+                    }
+                    _ => {
+                        if let Some(t) = text {
+                            state.handle_search_text(t);
+                            return true;
+                        }
+                        if let Key::Character(ch) = logical_key {
+                            state.handle_search_text(ch.as_str());
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_diff_or_settings_pane();
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                        self.workspace_panes.get_mut(&pane_id)
+                    {
+                        state.move_up();
+                        state.ensure_selected_visible(vis_rows);
+                        return true;
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                        self.workspace_panes.get_mut(&pane_id)
+                    {
+                        state.move_down();
+                        state.ensure_selected_visible(vis_rows);
+                        return true;
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                        self.workspace_panes.get_mut(&pane_id)
+                    {
+                        let idx = state.selected_index();
+                        let _ = state.trigger_hit(SettingsHitTarget::Decrement(idx));
+                        return true;
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                        self.workspace_panes.get_mut(&pane_id)
+                    {
+                        let idx = state.selected_index();
+                        let _ = state.trigger_hit(SettingsHitTarget::Increment(idx));
+                        return true;
+                    }
+                }
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                        self.workspace_panes.get_mut(&pane_id)
+                    {
+                        let idx = state.selected_index();
+                        let _ = state.trigger_hit(SettingsHitTarget::Control(idx));
+                        return true;
+                    }
+                }
+                Key::Character(ch) if ch == "/" => {
+                    self.settings_search_focused = true;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // 7.2 Problems Panel focus isolation.
+        if self.effective_focus() == FocusTarget::ProblemsPanel
+            && self.terminal_visible
+            && self.bottom_panel_tab == BottomPanelTab::Problems
+        {
+            if self.modifiers.control_key()
+                || self.modifiers.alt_key()
+                || self.modifiers.super_key()
+            {
+                return false;
+            }
+            let metrics = self.current_layout_metrics();
+            let max_rows = self
+                .problems_panel
+                .layout(metrics.terminal_rect_px, metrics.scale_factor)
+                .visible_rows;
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    return !matches!(self.problems_panel.move_up(max_rows), ProblemsAction::None);
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    return !matches!(
+                        self.problems_panel.move_down(max_rows),
+                        ProblemsAction::None
+                    );
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let ProblemsAction::JumpToDiagnostic { path, line, col } =
+                        self.problems_panel.activate_selected()
+                    {
+                        self.open_location_target(&LocationTarget { path, line, col });
+                        self.focus_target = FocusTarget::Editor;
+                        return true;
+                    }
+                    return false;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.focus_target = FocusTarget::Editor;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // 7.3 Hierarchy popup key routing.
+        if self.hierarchy_popup.is_visible()
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
+        {
+            let metrics = self.current_layout_metrics();
+            let max_rows = self
+                .hierarchy_popup
+                .layout(
+                    [0.0, 0.0, metrics.screen_w_px, metrics.screen_h_px],
+                    metrics.scale_factor,
+                )
+                .visible_rows;
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    let _ = self.hierarchy_popup.move_up(max_rows);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let _ = self.hierarchy_popup.move_down(max_rows);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowRight) | Key::Named(NamedKey::ArrowLeft) => {
+                    match self.hierarchy_popup.toggle_expand_selected() {
+                        HierarchyAction::RequestChildren { item, direction } => {
+                            self.dispatch_hierarchy_children(item, direction);
+                            return true;
+                        }
+                        HierarchyAction::Redraw => return true,
+                        _ => return true,
+                    }
+                }
+                Key::Named(NamedKey::Tab) => {
+                    if let HierarchyAction::SwitchDirection {
+                        root_item,
+                        direction,
+                    } = self.hierarchy_popup.toggle_direction()
+                    {
+                        self.dispatch_hierarchy_direction(root_item, direction);
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    match self.hierarchy_popup.handle_enter() {
+                        HierarchyAction::JumpTo(loc) => {
+                            self.hierarchy_popup.close();
+                            self.open_location_target(&loc);
+                        }
+                        HierarchyAction::RequestChildren { item, direction } => {
+                            self.dispatch_hierarchy_children(item, direction);
+                        }
+                        _ => {}
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.hierarchy_popup.close();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // 7.4 Peek definition/references popup key routing.
+        if self.peek_widget.is_visible()
+            && self.effective_focus() == FocusTarget::Editor
+            && !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
+        {
+            let metrics = self.current_layout_metrics();
+            let Some(layout) = self.peek_widget_layout(&metrics) else {
+                self.peek_widget.close();
+                return true;
+            };
+            let max_rows = layout.visible_target_rows;
+            match logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    let _ = self.peek_widget.move_up(max_rows);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let _ = self.peek_widget.move_down(max_rows);
+                    return true;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if let PeekAction::JumpToTarget(loc) = self.peek_widget.handle_enter() {
+                        self.peek_widget.close();
+                        self.open_location_target(&loc);
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.peek_widget.close();
+                    return true;
+                }
+                _ => {}
             }
         }
 
@@ -8994,7 +13480,21 @@ impl App {
                     self.completion_popup.move_down();
                     return true;
                 }
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
+                Key::Named(NamedKey::Enter) => {
+                    if let Some(item) = self.completion_popup.selected_item().cloned() {
+                        self.accept_completion_item(item);
+                    } else {
+                        self.dismiss_completion_popup();
+                    }
+                    return true;
+                }
+                Key::Named(NamedKey::Tab)
+                    if !self.modifiers.shift_key()
+                        && !self
+                            .snippet_session
+                            .as_ref()
+                            .is_some_and(SnippetSession::is_active) =>
+                {
                     if let Some(item) = self.completion_popup.selected_item().cloned() {
                         self.accept_completion_item(item);
                     } else {
@@ -9010,7 +13510,10 @@ impl App {
             }
         }
 
-        // 8. Editor shortcuts & text input.
+        // 8. Editor shortcuts & text input (editor focus only).
+        if self.effective_focus() != FocusTarget::Editor {
+            return false;
+        }
         if self.modifiers.control_key() && !self.modifiers.alt_key() && !self.modifiers.super_key()
         {
             if let Key::Character(ch) = logical_key {
@@ -9104,6 +13607,20 @@ impl App {
             return false;
         }
 
+        // F3 / Shift+F3: Find Next / Previous.
+        if !self.modifiers.control_key()
+            && !self.modifiers.alt_key()
+            && !self.modifiers.super_key()
+            && matches!(logical_key, Key::Named(NamedKey::F3))
+        {
+            if self.modifiers.shift_key() {
+                self.execute_command(CommandId::EditFindPrev);
+            } else {
+                self.execute_command(CommandId::EditFindNext);
+            }
+            return true;
+        }
+
         // Ignore character/editing shortcuts when Ctrl, Alt, or Super is held.
         if self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key() {
             return false;
@@ -9112,27 +13629,75 @@ impl App {
         let extend = self.modifiers.shift_key();
         let insert_spaces = self.config.editor.insert_spaces;
         let tab_size = self.config.editor.tab_size.clamp(1, 16);
+        let auto_indent = self.config.editor.auto_indent;
+        let auto_pairs = self.config.editor.auto_pairs;
+
+        // Tab / Shift+Tab priority: 1) Active SnippetSession, 2) Completion (7b above), 3) Block indent/dedent or Tab insert.
+        if matches!(logical_key, Key::Named(NamedKey::Tab)) {
+            let shift_held = self.modifiers.shift_key();
+            let active_buf = self.active_buffer_id();
+            if let Some(ref mut session) = self.snippet_session
+                && session.is_active()
+            {
+                let moved = if let Some(doc) = self.buffers.get_mut(active_buf) {
+                    if shift_held {
+                        session.prev_tabstop(doc)
+                    } else {
+                        session.next_tabstop(doc)
+                    }
+                } else {
+                    false
+                };
+                if !session.is_active() {
+                    self.snippet_session = None;
+                }
+                if moved {
+                    self.sync_after_editor_change(false);
+                    return true;
+                }
+            }
+            let changed = {
+                let doc = self.active_doc_mut();
+                if shift_held {
+                    doc.dedent_lines(tab_size)
+                } else if doc.has_selection() {
+                    doc.indent_lines(tab_size, insert_spaces)
+                } else if insert_spaces {
+                    let spaces = " ".repeat(tab_size);
+                    doc.insert_str(&spaces);
+                    true
+                } else {
+                    doc.insert_str("\t");
+                    true
+                }
+            };
+            if changed {
+                self.sync_after_editor_change(true);
+            }
+            return changed;
+        }
+
+        let before_len_chars = self.active_doc().len_chars();
+        let before_range = self.active_doc().selection_range().unwrap_or_else(|| {
+            let c = self.active_doc().cursor_char();
+            (c, c)
+        });
         let mut typed_char: Option<char> = None;
         let (redraw_needed, text_mutated) = {
             let doc = self.active_doc_mut();
             match logical_key {
                 Key::Named(NamedKey::Enter) => {
-                    doc.insert_str("\n");
-                    (true, true)
-                }
-                Key::Named(NamedKey::Tab) => {
-                    if insert_spaces {
-                        let spaces = " ".repeat(tab_size);
-                        doc.insert_str(&spaces);
-                    } else {
-                        doc.insert_str("\t");
-                    }
-                    (true, true)
+                    let changed = doc.smart_newline(tab_size, insert_spaces, auto_indent);
+                    (changed, changed)
                 }
                 Key::Named(NamedKey::Backspace) => {
-                    let changed = doc.has_selection() || doc.cursor_char() > 0;
-                    doc.backspace();
-                    (changed, changed)
+                    if auto_pairs && doc.backspace_auto_pair() {
+                        (true, true)
+                    } else {
+                        let changed = doc.has_selection() || doc.cursor_char() > 0;
+                        doc.backspace();
+                        (changed, changed)
+                    }
                 }
                 Key::Named(NamedKey::Delete) => {
                     let changed = doc.has_selection() || doc.cursor_char() < doc.len_chars();
@@ -9169,8 +13734,23 @@ impl App {
                             t.chars().filter(|&c| c >= ' ' && c != '\x7f').collect();
                         if !filtered.is_empty() {
                             typed_char = filtered.chars().last();
-                            doc.insert_str(&filtered);
-                            (true, true)
+                            if auto_pairs && filtered.chars().count() == 1 {
+                                let ch = filtered.chars().next().expect("single char");
+                                if doc.handle_closing_delimiter(ch) {
+                                    (true, false)
+                                } else if lumen_core::editing::matching_auto_pair_close(ch)
+                                    .is_some()
+                                    && doc.insert_auto_pair(ch)
+                                {
+                                    (true, true)
+                                } else {
+                                    doc.insert_str(&filtered);
+                                    (true, true)
+                                }
+                            } else {
+                                doc.insert_str(&filtered);
+                                (true, true)
+                            }
                         } else {
                             (false, false)
                         }
@@ -9181,12 +13761,55 @@ impl App {
             }
         };
 
+        if text_mutated {
+            let after_len_chars = self.active_doc().len_chars();
+            if let Some(ref mut sess) = self.snippet_session {
+                let (edit_start, old_end) =
+                    if matches!(logical_key, Key::Named(NamedKey::Backspace))
+                        && before_range.0 == before_range.1
+                        && before_range.0 > 0
+                    {
+                        let deleted = before_len_chars.saturating_sub(after_len_chars);
+                        (before_range.0.saturating_sub(deleted), before_range.0)
+                    } else if matches!(logical_key, Key::Named(NamedKey::Delete))
+                        && before_range.0 == before_range.1
+                    {
+                        let deleted = before_len_chars.saturating_sub(after_len_chars);
+                        (before_range.0, before_range.0.saturating_add(deleted))
+                    } else {
+                        before_range
+                    };
+                let delta = after_len_chars as isize - before_len_chars as isize;
+                let new_len =
+                    ((old_end.saturating_sub(edit_start)) as isize + delta).max(0) as usize;
+                sess.update_on_edit(edit_start, old_end, new_len);
+                if !sess.is_active() {
+                    self.snippet_session = None;
+                }
+            }
+        }
+
         if redraw_needed {
             self.sync_after_editor_change(text_mutated);
             if text_mutated {
                 self.handle_completion_after_edit(typed_char);
+                if self.config.lsp.signature_help {
+                    if let Some(ch @ ('(' | ',')) = typed_char {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        self.dispatch_signature_help(Some(s));
+                    } else if typed_char == Some(')') && self.signature_help.is_visible() {
+                        self.signature_help.close();
+                    }
+                }
             } else {
                 self.handle_cursor_move_after_edit();
+                if self.config.lsp.signature_help
+                    && typed_char == Some(')')
+                    && self.signature_help.is_visible()
+                {
+                    self.signature_help.close();
+                }
             }
         }
         redraw_needed
@@ -9196,6 +13819,60 @@ impl App {
         self.cursor_pos_px = Some((x, y));
         // UX-003: Block hover/drag updates behind modal dialogs.
         if self.confirm_modal.is_some() || self.path_input.is_some() {
+            return false;
+        }
+        if let Some(ref mut drag) = self.tab_drag {
+            if (x as f32 - drag.current_x_px).hypot(y as f32 - drag.current_y_px) > 0.5 {
+                self.tab_drag_moved = true;
+            }
+            drag.current_x_px = x as f32;
+            drag.current_y_px = y as f32;
+            return self.tab_drag_moved;
+        }
+        if let Some(ref src_path) = self.tree_drag_source.clone() {
+            if (y as f32 - self.tree_drag_start_y).abs() > 4.0 {
+                self.tree_drag_active = true;
+            }
+            if self.tree_drag_active && self.sidebar_mode == SidebarMode::Files {
+                let metrics = self.current_layout_metrics();
+                let content_top_y = self.sidebar_content_top_y_px(&metrics);
+                let active_file = self.active_doc().path().map(Path::to_path_buf);
+                let new_target = SidebarLayout::compute_rich(
+                    &self.file_tree,
+                    &metrics,
+                    &SidebarRichOptions {
+                        active_file: active_file.as_deref(),
+                        content_top_y_px: content_top_y,
+                        show_file_icons: self.config.ui.file_icons,
+                        filter_active: self.file_tree_filter_active,
+                        git_statuses: Some(&self.git_tree_statuses),
+                        drop_target_path: None,
+                    },
+                )
+                .and_then(|rich| {
+                    rich.rows.iter().find_map(|row| {
+                        let [rx, ry, rw, rh] = row.base.rect_px;
+                        let xf = x as f32;
+                        let yf = y as f32;
+                        if xf >= rx && xf < rx + rw && yf >= ry && yf < ry + rh {
+                            let dest = if row.is_dir {
+                                row.path.clone()
+                            } else {
+                                row.path
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| self.file_tree.root().to_path_buf())
+                            };
+                            (normalize_path(&dest) != normalize_path(src_path)).then_some(dest)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let changed = new_target != self.tree_drop_target;
+                self.tree_drop_target = new_target;
+                return changed;
+            }
             return false;
         }
         if self.sidebar_resizing {
@@ -9292,15 +13969,30 @@ impl App {
             let scale = self.current_layout_metrics().scale_factor;
             let yf = y as f32;
             if let Some(pane_rect) = self.code_pane_rect_for_id(drag.pane_id) {
-                let total_lines = self.active_doc().len_lines();
-                let max_scroll = self.editor_view.max_scroll_logical_for_height(
-                    self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                let effective_pane = self.effective_pane_rect_for_id(drag.pane_id, &pane_rect);
+                let buf_id = self
+                    .workspace_panes
+                    .get(&drag.pane_id)
+                    .and_then(|k| match k {
+                        WorkspacePaneKind::Code(c) => Some(c.active_buffer_id()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.active_buffer_id());
+                let total_lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
+                let fold_map = self.fold_map_for(buf_id, total_lines);
+                let max_scroll = self.editor_view.max_scroll_logical_for_height_with_folds(
+                    self.editor_view
+                        .editor_height_logical_for_pane(&effective_pane),
                     total_lines,
+                    fold_map.as_ref(),
                 );
                 let cur_scroll = self.get_active_scroll_y();
-                if let Some(sb) =
-                    EditorScrollbarLayout::compute(pane_rect.editor, cur_scroll, max_scroll, scale)
-                {
+                if let Some(sb) = EditorScrollbarLayout::compute(
+                    effective_pane.editor,
+                    cur_scroll,
+                    max_scroll,
+                    scale,
+                ) {
                     let new_scroll = sb.scroll_y_for_thumb_top(yf - drag.thumb_grab_offset_px);
                     if (new_scroll - cur_scroll).abs() > 0.01 {
                         self.set_active_scroll_y(new_scroll);
@@ -9476,12 +14168,16 @@ impl App {
                 else {
                     return None;
                 };
-                let pane_rect = self.code_pane_rect_for_id(leaf.pane_id)?;
+                let raw_pane_rect = self.code_pane_rect_for_id(leaf.pane_id)?;
+                let pane_rect = self.effective_pane_rect_for_id(leaf.pane_id, &raw_pane_rect);
                 let buf_id = code.active_buffer_id();
                 let doc = self.buffers.get(buf_id)?;
+                let vis_lines = self
+                    .fold_map_for(buf_id, doc.len_lines())
+                    .map_or(doc.len_lines(), |fm| fm.visual_line_count());
                 let max_scroll = self.editor_view.max_scroll_logical_for_height(
                     self.editor_view.editor_height_logical_for_pane(&pane_rect),
-                    doc.len_lines(),
+                    vis_lines,
                 );
                 let sb = EditorScrollbarLayout::compute(pane_rect.editor, 0.0, max_scroll, scale)?;
                 sb.hit_test_track(xf, yf).then_some(leaf.pane_id)
@@ -9520,9 +14216,93 @@ impl App {
         };
         let metrics = self.current_layout_metrics();
 
-        // UX-003: Block all mouse clicks from passing through Confirm or Path Input modals.
-        if self.confirm_modal.is_some() || self.path_input.is_some() {
+        // UX-003: Block all mouse clicks from passing through Confirm, Input, or Picker modals.
+        if self.confirm_modal.is_some()
+            || self.path_input.is_some()
+            || self.branch_picker.is_some()
+            || self.action_input.is_some()
+        {
             return true;
+        }
+        if let Some(confirm) = self.action_confirm.clone() {
+            let scale = metrics.scale_factor;
+            let modal_w = (480.0 * scale).min((metrics.screen_w_px - 32.0).max(200.0));
+            let pad = (14.0 * scale).round();
+            let modal_h = (128.0 * scale).round();
+            let mx = ((metrics.screen_w_px - modal_w) * 0.5).round();
+            let my = (metrics.screen_h_px * 0.22).round();
+            let btn_w = (120.0 * scale).round();
+            let btn_h = (26.0 * scale).round();
+            let btn_y = my + modal_h - pad - btn_h;
+            let confirm_rect = [mx + modal_w - pad - btn_w, btn_y, btn_w, btn_h];
+            let cancel_rect = [confirm_rect[0] - 8.0 * scale - btn_w, btn_y, btn_w, btn_h];
+            let xf = x as f32;
+            let yf = y as f32;
+            if xf >= confirm_rect[0]
+                && xf < confirm_rect[0] + confirm_rect[2]
+                && yf >= confirm_rect[1]
+                && yf < confirm_rect[1] + confirm_rect[3]
+            {
+                let _ = confirm;
+                let _ = self.handle_key_input_with_physical(
+                    ElementState::Pressed,
+                    &Key::Named(NamedKey::Enter),
+                    None,
+                    None,
+                );
+            } else if xf >= cancel_rect[0]
+                && xf < cancel_rect[0] + cancel_rect[2]
+                && yf >= cancel_rect[1]
+                && yf < cancel_rect[1] + cancel_rect[3]
+            {
+                self.action_confirm = None;
+                self.show_next_dirty_external_conflict();
+            }
+            return true;
+        }
+
+        if self.inline_hunk_diff.visible && !self.palette.is_open() {
+            let pane_idx_opt = {
+                let (leaves, _) = self.workspace_layout_computed();
+                leaves
+                    .iter()
+                    .position(|l| l.pane_id as usize == self.inline_hunk_diff.pane_id)
+            };
+            if pane_idx_opt.is_some() {
+                let pane_id = self.inline_hunk_diff.pane_id as u64;
+                if let Some(raw_pane_rect) = self.code_pane_rect_for_id(pane_id) {
+                    let pane_rect = self.effective_pane_rect_for_id(pane_id, &raw_pane_rect);
+                    let scroll_y = if pane_id == self.workspace_focused_pane_id {
+                        self.get_active_scroll_y()
+                    } else {
+                        self.workspace_panes
+                            .get(&pane_id)
+                            .and_then(|k| match k {
+                                WorkspacePaneKind::Code(c) => c
+                                    .view_states
+                                    .get(&c.active_buffer_id())
+                                    .map(|vs| vs.scroll_y),
+                                _ => None,
+                            })
+                            .unwrap_or(0.0)
+                    };
+                    if let Some(il) = InlineHunkDiffLayout::compute(
+                        &self.inline_hunk_diff,
+                        &pane_rect,
+                        scroll_y,
+                        metrics.scale_factor,
+                    ) {
+                        let xf = x as f32;
+                        let yf = y as f32;
+                        if let Some(action) = il.hit_test(xf, yf) {
+                            return self.handle_inline_hunk_action(action);
+                        }
+                        if il.contains(xf, yf) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
 
         // Handle clicks inside/outside the Command / Quick-Open Palette.
@@ -9556,16 +14336,166 @@ impl App {
             return true;
         }
 
-        // UX-004: Intercept clicks inside the in-file Search overlay so they don't move the editor cursor.
+        // Intercept clicks inside the in-file Search overlay (toggles, fields, Replace / All).
         if self.search_overlay.is_open()
             && !self.palette.is_open()
             && let Some(layout) = self.search_overlay.layout(&metrics)
+            && let Some(hit) = layout.hit_test(x as f32, y as f32)
         {
+            let active_buf = self.active_buffer_id();
+            match hit {
+                SearchOverlayHitTarget::FindInput => {
+                    self.search_overlay.focus_find();
+                }
+                SearchOverlayHitTarget::ReplaceInput => {
+                    self.search_overlay.focus_replace();
+                }
+                SearchOverlayHitTarget::CaseSensitiveToggle => {
+                    let action = self
+                        .buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_case_sensitive(doc)
+                        });
+                    if let SearchOverlayAction::JumpTo(m) = action {
+                        self.jump_to_match(m);
+                    }
+                }
+                SearchOverlayHitTarget::RegexToggle => {
+                    let action = self
+                        .buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_regex(doc)
+                        });
+                    if let SearchOverlayAction::JumpTo(m) = action {
+                        self.jump_to_match(m);
+                    }
+                }
+                SearchOverlayHitTarget::WholeWordToggle => {
+                    let action = self
+                        .buffers
+                        .get(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.toggle_whole_word(doc)
+                        });
+                    if let SearchOverlayAction::JumpTo(m) = action {
+                        self.jump_to_match(m);
+                    }
+                }
+                SearchOverlayHitTarget::ReplaceButton => {
+                    let action = self
+                        .buffers
+                        .get_mut(active_buf)
+                        .map_or(SearchOverlayAction::None, |doc| {
+                            self.search_overlay.replace_current(doc)
+                        });
+                    match action {
+                        SearchOverlayAction::JumpTo(m) => {
+                            self.sync_after_editor_change(true);
+                            self.jump_to_match(m);
+                        }
+                        SearchOverlayAction::ReplaceCurrent | SearchOverlayAction::Redraw => {
+                            self.sync_after_editor_change(true);
+                        }
+                        _ => {}
+                    }
+                }
+                SearchOverlayHitTarget::ReplaceAllButton => {
+                    let count = self
+                        .buffers
+                        .get_mut(active_buf)
+                        .map_or(0, |doc| self.search_overlay.replace_all(doc));
+                    if count > 0 {
+                        self.sync_after_editor_change(true);
+                        self.set_status_flash(
+                            format!("Replaced {count} occurrence(s)"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                }
+                SearchOverlayHitTarget::Panel => {}
+            }
+            return true;
+        }
+
+        // Intercept clicks inside Call / Type Hierarchy popup.
+        if self.hierarchy_popup.is_visible() {
+            let layout = self.hierarchy_popup.layout(
+                [0.0, 0.0, metrics.screen_w_px, metrics.screen_h_px],
+                metrics.scale_factor,
+            );
             let [px, py, pw, ph] = layout.panel_rect_px;
-            if (x as f32) >= px && (x as f32) < px + pw && (y as f32) >= py && (y as f32) < py + ph
-            {
+            let xf = x as f32;
+            let yf = y as f32;
+            if xf >= px && xf < px + pw && yf >= py && yf < py + ph {
+                if let Some(hit) = self.hierarchy_popup.hit_test(&layout, xf, yf) {
+                    match hit {
+                        HierarchyHitTarget::DirectionTab(dir) => {
+                            if let HierarchyAction::SwitchDirection {
+                                root_item,
+                                direction,
+                            } = self.hierarchy_popup.set_direction(dir)
+                            {
+                                self.dispatch_hierarchy_direction(root_item, direction);
+                            }
+                        }
+                        HierarchyHitTarget::Row(row_idx) => {
+                            if self
+                                .hierarchy_popup
+                                .select_visible_row(row_idx, layout.visible_rows)
+                            {
+                                match self.hierarchy_popup.toggle_expand_selected() {
+                                    HierarchyAction::RequestChildren { item, direction } => {
+                                        self.dispatch_hierarchy_children(item, direction);
+                                    }
+                                    HierarchyAction::JumpTo(loc) => {
+                                        self.hierarchy_popup.close();
+                                        self.open_location_target(&loc);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
                 return true;
             }
+            self.hierarchy_popup.close();
+        }
+
+        // Intercept clicks inside Peek definition/references widget.
+        if self.peek_widget.is_visible() {
+            if let Some(layout) = self.peek_widget_layout(&metrics) {
+                let [cx, cy, cw, ch] = layout.card_rect_px;
+                let xf = x as f32;
+                let yf = y as f32;
+                if xf >= cx && xf < cx + cw && yf >= cy && yf < cy + ch {
+                    if let Some(row_idx) = self.peek_widget.hit_test_target_row(&layout, xf, yf) {
+                        let prev_sel = self.peek_widget.selected_index;
+                        match self
+                            .peek_widget
+                            .select_visible_row(row_idx, layout.visible_target_rows)
+                        {
+                            PeekAction::JumpToTarget(loc) => {
+                                self.peek_widget.close();
+                                self.open_location_target(&loc);
+                            }
+                            _ => {
+                                if prev_sel == self.peek_widget.selected_index
+                                    && let PeekAction::JumpToTarget(loc) =
+                                        self.peek_widget.handle_enter()
+                                {
+                                    self.peek_widget.close();
+                                    self.open_location_target(&loc);
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            self.peek_widget.close();
         }
 
         if self.completion_popup.is_visible()
@@ -9668,8 +14598,109 @@ impl App {
             return true;
         }
 
+        // 2a2. Status bar EOL / Encoding quick-switch clicks.
+        if !self.palette.is_open()
+            && metrics.show_status_bar
+            && metrics.status_h_px > 0.0
+            && (y as f32) >= metrics.status_bar_rect_px[1]
+            && (y as f32) < metrics.status_bar_rect_px[1] + metrics.status_bar_rect_px[3]
+            && (x as f32) >= metrics.status_bar_rect_px[0]
+            && (x as f32) < metrics.status_bar_rect_px[0] + metrics.status_bar_rect_px[2]
+            && let Some(cmd) = self.status_bar_hit_command(x as f32, &metrics)
+        {
+            self.execute_command(cmd);
+            return true;
+        }
+
+        // 2b0. Bottom drawer Problems panel click (when Problems tab is active).
+        if !self.palette.is_open()
+            && self.terminal_visible
+            && self.bottom_panel_tab == BottomPanelTab::Problems
+        {
+            let pl = self
+                .problems_panel
+                .layout(metrics.terminal_rect_px, metrics.scale_factor);
+            let [px, py, pw, ph] = pl.panel_rect_px;
+            let xf = x as f32;
+            let yf = y as f32;
+            if xf >= px && xf < px + pw && yf >= py && yf < py + ph {
+                self.mouse_dragging = false;
+                if let Some(hit) = self.problems_panel.hit_test(&pl, xf, yf) {
+                    match hit {
+                        ProblemsHitTarget::Tab(BottomPanelTab::Terminal) => {
+                            self.bottom_panel_tab = BottomPanelTab::Terminal;
+                            self.focus_target = FocusTarget::Terminal;
+                            let _ = self.ensure_terminal_spawned();
+                        }
+                        ProblemsHitTarget::Tab(BottomPanelTab::Problems) => {
+                            self.bottom_panel_tab = BottomPanelTab::Problems;
+                            self.focus_target = FocusTarget::ProblemsPanel;
+                        }
+                        ProblemsHitTarget::SeverityFilter(filter) => {
+                            self.problems_panel.set_filter(filter);
+                            self.focus_target = FocusTarget::ProblemsPanel;
+                        }
+                        ProblemsHitTarget::Row(vis_row) => {
+                            if let ProblemsAction::JumpToDiagnostic { path, line, col } =
+                                self.problems_panel.activate_visible_row(vis_row)
+                            {
+                                self.open_location_target(&LocationTarget { path, line, col });
+                                self.focus_target = FocusTarget::Editor;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+
         // 2b. Terminal pane click (supports split divider drag, split panes, double-click word, triple-click line).
         if !self.palette.is_open() && metrics.contains_terminal(x as f32, y as f32) {
+            if self.bottom_panel_tab == BottomPanelTab::Terminal {
+                let (term_layouts, _) = self.terminal_pane_layouts();
+                let xf = x as f32;
+                let yf = y as f32;
+                let matched_badge = if !term_layouts.is_empty() {
+                    term_layouts.iter().enumerate().any(|(idx, tl)| {
+                        let [hx, hy, hw, hh] = tl.header_rect_px;
+                        if hw > 0.0
+                            && hh > 0.0
+                            && xf >= hx
+                            && xf < hx + hw
+                            && yf >= hy
+                            && yf < hy + hh
+                        {
+                            let [bx, by, bw, bh] = self.terminal_header_problems_badge_rect(
+                                &metrics,
+                                tl.header_rect_px,
+                                idx + 1,
+                            );
+                            bw > 0.0 && xf >= bx && xf < bx + bw && yf >= by && yf < by + bh
+                        } else {
+                            false
+                        }
+                    })
+                } else {
+                    let [hx, hy, hw, hh] = metrics.terminal_header_rect_px;
+                    if hw > 0.0 && hh > 0.0 && xf >= hx && xf < hx + hw && yf >= hy && yf < hy + hh
+                    {
+                        let [bx, by, bw, bh] = self.terminal_header_problems_badge_rect(
+                            &metrics,
+                            metrics.terminal_header_rect_px,
+                            1,
+                        );
+                        bw > 0.0 && xf >= bx && xf < bx + bw && yf >= by && yf < by + bh
+                    } else {
+                        false
+                    }
+                };
+                if matched_badge {
+                    self.bottom_panel_tab = BottomPanelTab::Problems;
+                    self.focus_target = FocusTarget::ProblemsPanel;
+                    self.mouse_dragging = false;
+                    return true;
+                }
+            }
             if !self.terminal_pane_fullscreen
                 && let Some(ref tree) = self.terminal_split_tree
             {
@@ -9814,16 +14845,25 @@ impl App {
             return true;
         }
 
-        // 4. Sidebar click (mode switcher BEFORE body rows).
+        // 4. Sidebar click (5-tab mode switcher BEFORE body rows).
         if !self.palette.is_open() && metrics.contains_sidebar(x as f32, y as f32) {
             self.mouse_dragging = false;
-            if let Some(sw) = SidebarModeSwitcherLayout::compute(&metrics, self.sidebar_mode) {
+            if let Some(sw) = SidebarModeSwitcherLayoutV2::compute(&metrics, self.sidebar_mode) {
                 if let Some(new_mode) = sw.hit_test(x as f32, y as f32) {
                     self.sidebar_mode = new_mode;
                     self.focus_target = match new_mode {
                         SidebarMode::Files => FocusTarget::SidebarFiles,
                         SidebarMode::Search => FocusTarget::ProjectSearchInput,
                         SidebarMode::Projects => FocusTarget::SidebarProjects,
+                        SidebarMode::Outline => {
+                            let buf_id = self.active_buffer_id();
+                            self.refresh_outline_for_buffer(buf_id);
+                            FocusTarget::SidebarOutline
+                        }
+                        SidebarMode::SourceControl => {
+                            self.request_scm_refresh();
+                            FocusTarget::SidebarSourceControl
+                        }
                     };
                     self.clamp_sidebar_scroll();
                     return true;
@@ -9832,21 +14872,57 @@ impl App {
                 match self.sidebar_mode {
                     SidebarMode::Files => {
                         self.focus_target = FocusTarget::SidebarFiles;
-                        if let Some(idx) = SidebarLayout::row_at_y_below(
+                        let active_file = self.active_doc().path().map(Path::to_path_buf);
+                        if let Some(rich) = SidebarLayout::compute_rich(
+                            &self.file_tree,
                             &metrics,
-                            content_top_y,
-                            self.file_tree.scroll_offset(),
-                            self.file_tree.rows().len(),
-                            y as f32,
-                        ) {
-                            self.file_tree.select(idx);
-                            if let Some(row) = self.file_tree.rows().get(idx).cloned() {
-                                if row.is_dir {
-                                    self.file_tree.toggle_expand(idx);
-                                    self.clamp_file_tree_scroll();
-                                } else {
-                                    self.open_document_path(&row.path, true);
-                                    self.focus_target = FocusTarget::Editor;
+                            &SidebarRichOptions {
+                                active_file: active_file.as_deref(),
+                                content_top_y_px: content_top_y,
+                                show_file_icons: self.config.ui.file_icons,
+                                filter_active: self.file_tree_filter_active,
+                                git_statuses: Some(&self.git_tree_statuses),
+                                drop_target_path: self.tree_drop_target.as_deref(),
+                            },
+                        ) && let Some(hit) = rich.hit_test(x as f32, y as f32)
+                        {
+                            match hit {
+                                SidebarRichHitTarget::FilterBar => {
+                                    self.file_tree_filter_active = true;
+                                }
+                                SidebarRichHitTarget::Row(idx) => {
+                                    self.file_tree_filter_active = false;
+                                    self.file_tree.select(idx);
+                                    if let Some(row) = self.file_tree.rows().get(idx).cloned() {
+                                        if normalize_path(&row.path)
+                                            != normalize_path(self.file_tree.root())
+                                        {
+                                            self.tree_drag_source = Some(row.path.clone());
+                                            self.tree_drag_start_y = y as f32;
+                                            self.tree_drag_active = false;
+                                            self.tree_drop_target = None;
+                                        }
+                                        if row.is_dir {
+                                            self.file_tree.toggle_expand(idx);
+                                            self.clamp_file_tree_scroll();
+                                        } else {
+                                            let now = Instant::now();
+                                            let is_double_click = self
+                                                .last_sidebar_click
+                                                .is_some_and(|(t, prev_idx)| {
+                                                    prev_idx == idx
+                                                        && now.duration_since(t)
+                                                            <= Duration::from_millis(400)
+                                                });
+                                            self.last_sidebar_click = Some((now, idx));
+                                            self.open_document_path_ex(
+                                                &row.path,
+                                                true,
+                                                !is_double_click,
+                                            );
+                                            self.focus_target = FocusTarget::Editor;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -9859,32 +14935,113 @@ impl App {
                             &metrics,
                             content_top_y,
                             focus,
-                        ) && let Some(hit) = ps.hit_test(x as f32, y as f32)
+                        ) && let Some(hit) = ps.hit_test_v2(x as f32, y as f32)
                         {
                             match hit {
-                                ProjectSearchHitTarget::Input => {
+                                ProjectSearchHitTargetV2::Input => {
+                                    self.project_search.focus_query();
                                     self.focus_target = FocusTarget::ProjectSearchInput;
                                     return true;
                                 }
-                                ProjectSearchHitTarget::CaseSensitiveToggle => {
+                                ProjectSearchHitTargetV2::ReplaceInput => {
+                                    self.project_search.focus_replace();
                                     self.focus_target = FocusTarget::ProjectSearchInput;
-                                    if self.project_search.toggle_case_sensitive()
-                                        == ProjectSearchAction::TriggerSearch
-                                    {
-                                        self.trigger_project_search();
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::CaseSensitiveToggle => {
+                                    self.focus_target = FocusTarget::ProjectSearchInput;
+                                    match self.project_search.toggle_case_sensitive() {
+                                        ProjectSearchAction::TriggerSearch => {
+                                            self.trigger_project_search();
+                                        }
+                                        ProjectSearchAction::TriggerReplacePreview => {
+                                            self.refresh_project_replace_preview();
+                                        }
+                                        _ => {}
                                     }
                                     return true;
                                 }
-                                ProjectSearchHitTarget::RegexToggle => {
+                                ProjectSearchHitTargetV2::RegexToggle => {
                                     self.focus_target = FocusTarget::ProjectSearchInput;
-                                    if self.project_search.toggle_regex()
-                                        == ProjectSearchAction::TriggerSearch
-                                    {
-                                        self.trigger_project_search();
+                                    match self.project_search.toggle_regex() {
+                                        ProjectSearchAction::TriggerSearch => {
+                                            self.trigger_project_search();
+                                        }
+                                        ProjectSearchAction::TriggerReplacePreview => {
+                                            self.refresh_project_replace_preview();
+                                        }
+                                        _ => {}
                                     }
                                     return true;
                                 }
-                                ProjectSearchHitTarget::ResultRow(idx) => {
+                                ProjectSearchHitTargetV2::WholeWordToggle => {
+                                    self.focus_target = FocusTarget::ProjectSearchInput;
+                                    match self.project_search.toggle_whole_word() {
+                                        ProjectSearchAction::TriggerSearch => {
+                                            self.trigger_project_search();
+                                        }
+                                        ProjectSearchAction::TriggerReplacePreview => {
+                                            self.refresh_project_replace_preview();
+                                        }
+                                        _ => {}
+                                    }
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::ReplaceModeToggle => {
+                                    self.focus_target = FocusTarget::ProjectSearchInput;
+                                    if self.project_search.toggle_replace_mode()
+                                        == ProjectSearchAction::TriggerReplacePreview
+                                    {
+                                        self.refresh_project_replace_preview();
+                                    }
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::ReplaceAllButton => {
+                                    self.apply_project_replace_action(None);
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::ReplaceFileButton(path) => {
+                                    self.apply_project_replace_action(Some(&path));
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::PreviewRow(idx) => {
+                                    self.focus_target = FocusTarget::ProjectSearchResults;
+                                    if let Some(row) =
+                                        self.project_search.preview_rows().get(idx).cloned()
+                                    {
+                                        match row {
+                                            ProjectReplacePreviewRow::FileHeader {
+                                                file_idx,
+                                                ..
+                                            } => {
+                                                self.project_search
+                                                    .toggle_preview_file_collapsed(file_idx);
+                                            }
+                                            ProjectReplacePreviewRow::DiffLine {
+                                                file_idx,
+                                                old_line,
+                                                new_line,
+                                                ..
+                                            } => {
+                                                let line_num = old_line.or(new_line).unwrap_or(0);
+                                                if let Some(path) = self
+                                                    .project_search
+                                                    .replace_plan()
+                                                    .and_then(|p| p.files.get(file_idx))
+                                                    .map(|f| f.path.clone())
+                                                {
+                                                    self.open_location_target(&LocationTarget {
+                                                        path,
+                                                        line: line_num,
+                                                        col: 0,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return true;
+                                }
+                                ProjectSearchHitTargetV2::ResultRow(idx) => {
                                     self.focus_target = FocusTarget::ProjectSearchResults;
                                     if let ProjectSearchAction::OpenHit {
                                         path,
@@ -9926,6 +15083,148 @@ impl App {
                                         self.project_store.projects().get(idx).cloned()
                                     {
                                         self.request_switch_workspace(proj.path);
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    SidebarMode::Outline => {
+                        self.focus_target = FocusTarget::SidebarOutline;
+                        let buf_id = self.active_buffer_id();
+                        let symbols = self.outline_for_buffer(buf_id).to_vec();
+                        if let Some(ol) = OutlinePanelLayout::compute_below_y(
+                            &symbols,
+                            &self.outline_panel,
+                            &metrics,
+                            content_top_y,
+                            true,
+                        ) && let Some(hit) = ol.hit_test(x as f32, y as f32)
+                        {
+                            let rows = self.outline_panel.visible_rows(&symbols);
+                            match hit {
+                                OutlineHitTarget::FilterInput => {}
+                                OutlineHitTarget::ToggleCollapse(vis_idx) => {
+                                    if let Some(row) = rows.get(vis_idx)
+                                        && let Some(sym) = symbols.get(row.symbol_index)
+                                    {
+                                        self.outline_panel.toggle_collapse(sym);
+                                    }
+                                }
+                                OutlineHitTarget::SelectRow(vis_idx) => {
+                                    self.outline_panel.select(vis_idx, rows.len());
+                                    if let Some(row) = rows.get(vis_idx) {
+                                        self.record_nav_origin();
+                                        let line = row.line;
+                                        let utf16_col = row.utf16_col;
+                                        let (cursor_line, total_lines) = {
+                                            let doc = self.active_doc_mut();
+                                            let col = doc
+                                                .line_str(line)
+                                                .map(|s| utf16_to_char_col(&s, utf16_col))
+                                                .unwrap_or(0);
+                                            doc.set_cursor_line_col(line, col);
+                                            (doc.line_col().0, doc.len_lines())
+                                        };
+                                        let pane_rect = self.active_pane_rect();
+                                        let centered =
+                                            self.editor_view.center_on_line_in_pane_with_folds(
+                                                &pane_rect,
+                                                cursor_line,
+                                                total_lines,
+                                                self.active_fold_map().as_ref(),
+                                            );
+                                        self.set_active_scroll_y(centered);
+                                        self.focus_target = FocusTarget::Editor;
+                                        self.schedule_document_highlight_dwell();
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    SidebarMode::SourceControl => {
+                        self.focus_target = FocusTarget::SidebarSourceControl;
+                        if let Some(scm_layout) = SourceControlPanelLayout::compute_below_y(
+                            &self.scm_panel,
+                            &metrics,
+                            content_top_y,
+                            true,
+                        ) && let Some(hit) = scm_layout.hit_test(x as f32, y as f32)
+                        {
+                            self.scm_panel.set_commit_input_focused(matches!(
+                                hit,
+                                SourceControlHitTarget::CommitInput
+                            ));
+                            match hit {
+                                SourceControlHitTarget::BranchButton => self.open_branch_picker(),
+                                SourceControlHitTarget::PullButton => self.pull_git_repo(),
+                                SourceControlHitTarget::PushButton => self.push_git_repo(),
+                                SourceControlHitTarget::RefreshButton => self.request_scm_refresh(),
+                                SourceControlHitTarget::CommitInput => {}
+                                SourceControlHitTarget::CommitButton => self.commit_scm_message(),
+                                SourceControlHitTarget::SectionHeader(section) => {
+                                    self.scm_panel.toggle_section(section);
+                                }
+                                SourceControlHitTarget::SectionActionButton(section) => {
+                                    if let Some(repo_root) = self.effective_git_repo_root() {
+                                        self.scm_panel.set_busy(true);
+                                        if section == lumen_core::git_scm::GitStatusSection::Staged
+                                        {
+                                            self.submit_git_task(GitTask::UnstageAll { repo_root });
+                                        } else {
+                                            self.submit_git_task(GitTask::StageAll { repo_root });
+                                        }
+                                    }
+                                }
+                                SourceControlHitTarget::FileRow { index, path, .. } => {
+                                    self.scm_panel.select_row(index);
+                                    if let Some(repo_root) = self.effective_git_repo_root() {
+                                        self.open_side_by_side_diff(Some((repo_root, path)));
+                                    }
+                                }
+                                SourceControlHitTarget::FilePrimaryAction {
+                                    section,
+                                    index,
+                                    path,
+                                } => {
+                                    self.scm_panel.select_row(index);
+                                    if let Some(repo_root) = self.effective_git_repo_root() {
+                                        self.scm_panel.set_busy(true);
+                                        if section == lumen_core::git_scm::GitStatusSection::Staged
+                                        {
+                                            self.submit_git_task(GitTask::UnstageFile {
+                                                repo_root,
+                                                rel_path: path,
+                                            });
+                                        } else {
+                                            self.submit_git_task(GitTask::StageFile {
+                                                repo_root,
+                                                rel_path: path,
+                                            });
+                                        }
+                                    }
+                                }
+                                SourceControlHitTarget::FileDiscardAction {
+                                    section,
+                                    index,
+                                    path,
+                                } => {
+                                    self.scm_panel.select_row(index);
+                                    if let Some(repo_root) = self.effective_git_repo_root() {
+                                        let is_untracked = section
+                                            == lumen_core::git_scm::GitStatusSection::Untracked;
+                                        self.action_confirm = Some(ActionConfirmModalState {
+                                            pending: PendingActionConfirm::DiscardFile {
+                                                repo_root,
+                                                rel_path: path.clone(),
+                                                is_untracked,
+                                            },
+                                            title: "Discard Changes".to_string(),
+                                            message: format!("Discard all changes in '{path}'?"),
+                                            confirm_label: "Discard".to_string(),
+                                            cancel_label: "Cancel".to_string(),
+                                        });
                                     }
                                 }
                             }
@@ -10059,23 +15358,213 @@ impl App {
                     }
                     return true;
                 }
+                Some(WorkspacePaneKind::Diff { .. }) => {
+                    self.focus_workspace_pane_id(pane_id);
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    let (hit, vis_rows) = match self.workspace_panes.get(&pane_id) {
+                        Some(WorkspacePaneKind::Diff { state, .. }) => {
+                            if let Some(dl) = SideBySideDiffLayout::compute(
+                                state,
+                                leaf_rect,
+                                metrics.scale_factor,
+                            ) {
+                                (dl.hit_test(xf, yf), dl.visible_rows.max(1))
+                            } else {
+                                (None, 20)
+                            }
+                        }
+                        _ => (None, 20),
+                    };
+                    if let Some(hit_target) = hit {
+                        match hit_target {
+                            SideBySideDiffHitTarget::CloseButton => {
+                                self.close_diff_or_settings_pane();
+                            }
+                            SideBySideDiffHitTarget::PrevHunkButton => {
+                                if let Some(WorkspacePaneKind::Diff { state, .. }) =
+                                    self.workspace_panes.get_mut(&pane_id)
+                                {
+                                    state.prev_hunk();
+                                    state.ensure_selected_visible(vis_rows);
+                                }
+                            }
+                            SideBySideDiffHitTarget::NextHunkButton => {
+                                if let Some(WorkspacePaneKind::Diff { state, .. }) =
+                                    self.workspace_panes.get_mut(&pane_id)
+                                {
+                                    state.next_hunk();
+                                    state.ensure_selected_visible(vis_rows);
+                                }
+                            }
+                            SideBySideDiffHitTarget::Row(row_idx) => {
+                                if let Some(WorkspacePaneKind::Diff { state, .. }) =
+                                    self.workspace_panes.get_mut(&pane_id)
+                                {
+                                    state.selected_row = row_idx;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                Some(WorkspacePaneKind::Settings { .. }) => {
+                    self.focus_workspace_pane_id(pane_id);
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    let hit = match self.workspace_panes.get(&pane_id) {
+                        Some(WorkspacePaneKind::Settings { state, .. }) => {
+                            SettingsPageLayout::compute(state, leaf_rect, metrics.scale_factor)
+                                .and_then(|sl| sl.hit_test(xf, yf))
+                        }
+                        _ => None,
+                    };
+                    if let Some(hit_target) = hit {
+                        self.settings_search_focused =
+                            matches!(hit_target, SettingsHitTarget::SearchBar);
+                        if hit_target == SettingsHitTarget::SaveButton {
+                            self.apply_settings_save();
+                        } else if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                            self.workspace_panes.get_mut(&pane_id)
+                            && let Err(err) = state.trigger_hit(hit_target)
+                        {
+                            self.set_error_flash(err, Duration::from_secs(4));
+                        }
+                    }
+                    return true;
+                }
                 Some(WorkspacePaneKind::Code(_)) => {
-                    let Some(pane_rect) = self.code_pane_rect_for_id(pane_id) else {
+                    let Some(raw_pane_rect) = self.code_pane_rect_for_id(pane_id) else {
                         return false;
                     };
                     let xf = x as f32;
                     let yf = y as f32;
-                    let [ex, ey, ew, eh] = pane_rect.editor;
-                    if xf >= ex && xf < ex + ew && yf >= ey && yf < ey + eh {
-                        let buf_id = match self.workspace_panes.get(&pane_id) {
-                            Some(WorkspacePaneKind::Code(c)) => c.active_buffer_id(),
-                            _ => return false,
-                        };
-                        if let Some(doc) = self.buffers.get(buf_id) {
-                            let max_scroll = self.editor_view.max_scroll_logical_for_height(
-                                self.editor_view.editor_height_logical_for_pane(&pane_rect),
-                                doc.len_lines(),
+                    let buf_id = match self.workspace_panes.get(&pane_id) {
+                        Some(WorkspacePaneKind::Code(c)) => c.active_buffer_id(),
+                        _ => return false,
+                    };
+                    let (pane_rect, breadcrumbs_layout, sticky_layout) = self.pane_insets_for_id(
+                        pane_id,
+                        buf_id,
+                        &raw_pane_rect,
+                        metrics.scale_factor,
+                    );
+                    if let Some(bc) = breadcrumbs_layout
+                        && let Some(seg_idx) = bc.hit_test(xf, yf)
+                        && let Some(seg) = bc.segments.get(seg_idx)
+                    {
+                        self.focus_workspace_pane_id(pane_id);
+                        if let Some(line) = seg.line {
+                            self.record_nav_origin();
+                            let utf16_col = seg.utf16_col.unwrap_or(0);
+                            let (cursor_line, total_lines) = {
+                                let doc = self.active_doc_mut();
+                                let col = doc
+                                    .line_str(line)
+                                    .map(|s| utf16_to_char_col(&s, utf16_col))
+                                    .unwrap_or(0);
+                                doc.set_cursor_line_col(line, col);
+                                (doc.line_col().0, doc.len_lines())
+                            };
+                            let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                                &pane_rect,
+                                cursor_line,
+                                total_lines,
+                                self.active_fold_map().as_ref(),
                             );
+                            self.set_active_scroll_y(centered);
+                        } else {
+                            self.focus_outline_sidebar();
+                        }
+                        return true;
+                    }
+                    if let Some(st) = sticky_layout
+                        && let Some(sticky_line) = st.hit_test(xf, yf)
+                    {
+                        self.focus_workspace_pane_id(pane_id);
+                        self.record_nav_origin();
+                        let (cursor_line, total_lines) = {
+                            let doc = self.active_doc_mut();
+                            doc.set_cursor_line_col(sticky_line, 0);
+                            (doc.line_col().0, doc.len_lines())
+                        };
+                        let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                            &pane_rect,
+                            cursor_line,
+                            total_lines,
+                            self.active_fold_map().as_ref(),
+                        );
+                        self.set_active_scroll_y(centered);
+                        return true;
+                    }
+                    let [gx, gy, gw, gh] = pane_rect.gutter;
+                    if xf >= gx && xf < gx + gw && yf >= gy && yf < gy + gh {
+                        self.focus_workspace_pane_id(pane_id);
+                        let scroll_y = self.get_active_scroll_y();
+                        let total_lines = self.active_doc().len_lines();
+                        if let Some(fold_state) = self.folds_by_buffer.get(&buf_id)
+                            && let Some(fold_map) = self.fold_map_for(buf_id, total_lines)
+                        {
+                            let vis_range =
+                                self.editor_view.visible_line_range_for_pane_with_folds(
+                                    scroll_y,
+                                    &pane_rect,
+                                    total_lines,
+                                    Some(&fold_map),
+                                );
+                            let scroll_x = self
+                                .editor_scroll_x_by_pane
+                                .get(&pane_id)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let params = OverlayViewportParams {
+                                tab_size: self.config.editor.tab_size.clamp(1, 16),
+                                scroll_y_logical: scroll_y,
+                                scroll_x_logical: scroll_x,
+                                line_height_logical: self.editor_view.line_height_logical(),
+                                cell_w_logical: self.editor_view.mono_cell_width_logical(),
+                                scale_factor: metrics.scale_factor,
+                            };
+                            let inds = compute_fold_indicators(
+                                fold_state, &fold_map, vis_range, &pane_rect, &params,
+                            );
+                            if let Some(doc_line) = hit_test_fold_gutter(&inds, xf, yf) {
+                                self.toggle_fold_at_or_containing(doc_line);
+                                return true;
+                            }
+                        }
+                        if self.config.git.diff_markers
+                            && let Some(diff_state) = self.git_diffs.get(&buf_id)
+                        {
+                            let scale = metrics.scale_factor.max(0.1);
+                            let line_h = self.editor_view.line_height_logical().max(1.0);
+                            let rel_y = ((yf - pane_rect.editor_top_y_px) / scale)
+                                - TOP_PAD_LOGICAL
+                                + scroll_y;
+                            let vis_line = (rel_y / line_h).floor().max(0.0) as usize;
+                            let fold_map = self.fold_map_for(buf_id, total_lines);
+                            let doc_line = fold_map
+                                .as_ref()
+                                .and_then(|fm| fm.visual_to_doc(vis_line))
+                                .unwrap_or(vis_line);
+                            if diff_state.markers.lines.contains_key(&doc_line)
+                                || diff_state.markers.deleted_after.contains(&doc_line)
+                            {
+                                let _ =
+                                    self.open_inline_hunk_diff_at_line(pane_id, buf_id, doc_line);
+                                return true;
+                            }
+                        }
+                    }
+                    let [ex, ey, ew, eh] = pane_rect.editor;
+                    if xf >= ex
+                        && xf < ex + ew
+                        && yf >= ey
+                        && yf < ey + eh
+                        && let Some(doc) = self.buffers.get(buf_id)
+                    {
+                        let conflicts = Self::conflicts_for_doc(doc);
+                        if !conflicts.is_empty() {
                             let cur_scroll = if pane_id == self.workspace_focused_pane_id {
                                 self.get_active_scroll_y()
                             } else {
@@ -10089,63 +15578,132 @@ impl App {
                                     })
                                     .unwrap_or(0.0)
                             };
-                            if let Some(sb) = EditorScrollbarLayout::compute(
-                                pane_rect.editor,
-                                cur_scroll,
-                                max_scroll,
-                                metrics.scale_factor,
-                            ) && sb.hit_test_track(xf, yf)
-                            {
-                                self.focus_workspace_pane_id(pane_id);
-                                let grab_offset = if sb.hit_test_thumb(xf, yf) {
-                                    yf - sb.thumb_rect_px[1]
-                                } else {
-                                    let new_scroll = sb.scroll_y_for_click(yf);
-                                    self.set_active_scroll_y(new_scroll);
-                                    sb.thumb_rect_px[3] * 0.5
+                            let fold_map = self.fold_map_for(buf_id, doc.len_lines());
+                            let cell_w = self.editor_view.mono_cell_width_logical();
+                            let line_h = self.editor_view.line_height_logical();
+                            let mut lens_choice: Option<(usize, ConflictChoice)> = None;
+                            for c in &conflicts {
+                                let vis_start =
+                                    fold_map.as_ref().map_or(Some(c.start_line), |fm| {
+                                        fm.doc_to_visual(c.start_line)
+                                    });
+                                let Some(vis_line) = vis_start else {
+                                    continue;
                                 };
-                                self.editor_scrollbar_drag = Some(EditorScrollbarDrag {
-                                    pane_id,
-                                    thumb_grab_offset_px: grab_offset,
-                                });
-                                self.editor_scrollbar_hover_pane = Some(pane_id);
+                                let line_end = doc
+                                    .line_str(c.start_line)
+                                    .map_or(0.0, |s| s.chars().count() as f32 * cell_w);
+                                if let Some(btns) = compute_conflict_lens_buttons(
+                                    &pane_rect,
+                                    cur_scroll,
+                                    line_h,
+                                    metrics.scale_factor,
+                                    vis_line,
+                                    c.start_line,
+                                    line_end,
+                                ) {
+                                    let in_r = |r: [f32; 4]| {
+                                        xf >= r[0]
+                                            && xf < r[0] + r[2]
+                                            && yf >= r[1]
+                                            && yf < r[1] + r[3]
+                                    };
+                                    if in_r(btns.current_rect_px) {
+                                        lens_choice = Some((c.start_line, ConflictChoice::Current));
+                                        break;
+                                    }
+                                    if in_r(btns.incoming_rect_px) {
+                                        lens_choice =
+                                            Some((c.start_line, ConflictChoice::Incoming));
+                                        break;
+                                    }
+                                    if in_r(btns.both_rect_px) {
+                                        lens_choice = Some((c.start_line, ConflictChoice::Both));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some((start_line, choice)) = lens_choice {
+                                self.focus_workspace_pane_id(pane_id);
+                                self.accept_conflict_at_line(start_line, choice);
                                 return true;
                             }
-                            let max_scroll_x = max_scroll_x_logical_for_pane(
-                                doc,
-                                &pane_rect,
-                                metrics.scale_factor,
-                                self.editor_view.mono_cell_width_logical(),
-                                self.editor_view.word_wrap(),
-                            );
-                            let cur_scroll_x = self
-                                .editor_scroll_x_by_pane
+                        }
+                        let fold_map = self.fold_map_for(buf_id, doc.len_lines());
+                        let max_scroll = self.editor_view.max_scroll_logical_for_height_with_folds(
+                            self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                            doc.len_lines(),
+                            fold_map.as_ref(),
+                        );
+                        let cur_scroll = if pane_id == self.workspace_focused_pane_id {
+                            self.get_active_scroll_y()
+                        } else {
+                            self.workspace_panes
                                 .get(&pane_id)
-                                .copied()
+                                .and_then(|k| match k {
+                                    WorkspacePaneKind::Code(c) => {
+                                        c.view_states.get(&buf_id).map(|vs| vs.scroll_y)
+                                    }
+                                    _ => None,
+                                })
                                 .unwrap_or(0.0)
-                                .clamp(0.0, max_scroll_x);
-                            if let Some(hsb) = EditorHScrollbarLayout::compute(
-                                pane_rect.editor,
-                                cur_scroll_x,
-                                max_scroll_x,
-                                metrics.scale_factor,
-                            ) && hsb.hit_test_track(xf, yf)
-                            {
-                                self.focus_workspace_pane_id(pane_id);
-                                let grab_offset = if hsb.hit_test_thumb(xf, yf) {
-                                    xf - hsb.thumb_rect_px[0]
-                                } else {
-                                    let new_scroll_x = hsb.scroll_x_for_click(xf);
-                                    self.editor_scroll_x_by_pane.insert(pane_id, new_scroll_x);
-                                    hsb.thumb_rect_px[2] * 0.5
-                                };
-                                self.editor_hscrollbar_drag = Some(EditorScrollbarDrag {
-                                    pane_id,
-                                    thumb_grab_offset_px: grab_offset,
-                                });
-                                self.editor_hscrollbar_hover_pane = Some(pane_id);
-                                return true;
-                            }
+                        };
+                        if let Some(sb) = EditorScrollbarLayout::compute(
+                            pane_rect.editor,
+                            cur_scroll,
+                            max_scroll,
+                            metrics.scale_factor,
+                        ) && sb.hit_test_track(xf, yf)
+                        {
+                            self.focus_workspace_pane_id(pane_id);
+                            let grab_offset = if sb.hit_test_thumb(xf, yf) {
+                                yf - sb.thumb_rect_px[1]
+                            } else {
+                                let new_scroll = sb.scroll_y_for_click(yf);
+                                self.set_active_scroll_y(new_scroll);
+                                sb.thumb_rect_px[3] * 0.5
+                            };
+                            self.editor_scrollbar_drag = Some(EditorScrollbarDrag {
+                                pane_id,
+                                thumb_grab_offset_px: grab_offset,
+                            });
+                            self.editor_scrollbar_hover_pane = Some(pane_id);
+                            return true;
+                        }
+                        let max_scroll_x = max_scroll_x_logical_for_pane(
+                            doc,
+                            &pane_rect,
+                            metrics.scale_factor,
+                            self.editor_view.mono_cell_width_logical(),
+                            self.editor_view.word_wrap(),
+                        );
+                        let cur_scroll_x = self
+                            .editor_scroll_x_by_pane
+                            .get(&pane_id)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .clamp(0.0, max_scroll_x);
+                        if let Some(hsb) = EditorHScrollbarLayout::compute(
+                            pane_rect.editor,
+                            cur_scroll_x,
+                            max_scroll_x,
+                            metrics.scale_factor,
+                        ) && hsb.hit_test_track(xf, yf)
+                        {
+                            self.focus_workspace_pane_id(pane_id);
+                            let grab_offset = if hsb.hit_test_thumb(xf, yf) {
+                                xf - hsb.thumb_rect_px[0]
+                            } else {
+                                let new_scroll_x = hsb.scroll_x_for_click(xf);
+                                self.editor_scroll_x_by_pane.insert(pane_id, new_scroll_x);
+                                hsb.thumb_rect_px[2] * 0.5
+                            };
+                            self.editor_hscrollbar_drag = Some(EditorScrollbarDrag {
+                                pane_id,
+                                thumb_grab_offset_px: grab_offset,
+                            });
+                            self.editor_hscrollbar_hover_pane = Some(pane_id);
+                            return true;
                         }
                     }
                     let pane_was_active = pane_id == self.workspace_focused_pane_id
@@ -10162,12 +15720,19 @@ impl App {
                         .get(&pane_id)
                         .copied()
                         .unwrap_or(0.0);
-                    let char_idx = self.editor_view.pixel_to_char_index_in_pane(
+                    let active_buf = self.active_buffer_id();
+                    let total_lines = self.active_doc().len_lines();
+                    let fold_map = self.fold_map_for(active_buf, total_lines);
+                    let hints = self.inlay_hints_for(active_buf);
+                    let char_idx = self.editor_view.pixel_to_char_index_in_pane_ex(
                         &pane_rect,
                         scroll_y,
+                        scroll_x,
                         self.active_doc(),
-                        x + (scroll_x * metrics.scale_factor) as f64,
+                        x,
                         y,
+                        fold_map.as_ref(),
+                        hints,
                     );
                     if self.modifiers.alt_key() {
                         self.add_cursor_at_action(char_idx);
@@ -10237,6 +15802,95 @@ impl App {
 
     fn handle_left_mouse_release(&mut self) -> bool {
         let mut redraw = false;
+        if let Some(src_path) = self.tree_drag_source.take() {
+            let active = self.tree_drag_active;
+            self.tree_drag_active = false;
+            let drop_target = self.tree_drop_target.take();
+            if active && let Some(dest_dir) = drop_target {
+                if src_path.parent().map(normalize_path) != Some(normalize_path(&dest_dir))
+                    && let Err(err) = self.apply_tree_move(src_path, dest_dir)
+                {
+                    self.set_error_flash(err, Duration::from_secs(4));
+                }
+                redraw = true;
+            } else if active || drop_target.is_some() {
+                redraw = true;
+            }
+        }
+        if let Some(drag) = self.tab_drag.take() {
+            let moved = self.tab_drag_moved;
+            self.tab_drag_moved = false;
+            if moved {
+                let metrics = self.current_layout_metrics();
+                let outside_window = drag.current_x_px < 0.0
+                    || drag.current_y_px < 0.0
+                    || drag.current_x_px > metrics.screen_w_px
+                    || drag.current_y_px > metrics.screen_h_px;
+                if outside_window && self.detach_tab_at(drag.tab_id, drag.source_index) {
+                    return true;
+                }
+                let target_pane_id = drag.tab_id;
+                let (leaves, _) = self.workspace_layout_computed();
+                let scale = self.editor_view.scale_factor_f32();
+                let tab_bar_override = if !self.workspace_is_split() {
+                    let base = self.editor_view.metrics(1);
+                    Some([0.0, 0.0, base.screen_w_px, base.tab_bar_h_px])
+                } else {
+                    None
+                };
+                let show_split_number = leaves.len() > 1;
+                if let Some((leaf_idx, leaf)) = leaves
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, l)| l.pane_id == target_pane_id)
+                {
+                    let tab_state_snapshot = self
+                        .tab_states_by_pane
+                        .get(&target_pane_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let pinned_count = tab_state_snapshot.pinned.len();
+                    let visual_drop = if let Some(WorkspacePaneKind::Code(pane)) =
+                        self.workspace_panes.get(&target_pane_id)
+                    {
+                        let lines = self
+                            .buffers
+                            .get(pane.active_buffer_id())
+                            .map_or(1, Document::len_lines);
+                        let pane_rect =
+                            self.editor_view
+                                .build_pane_rect(leaf.rect_px, lines, tab_bar_override);
+                        let (_, tabs_rect) = split_badge_partition(
+                            pane_rect.tab_bar,
+                            show_split_number.then_some(leaf_idx + 1),
+                            scale,
+                        );
+                        let metas = pane.tab_metas_for(&self.buffers, &tab_state_snapshot);
+                        let layout = TabBarLayout::compute_meta_in_rect(
+                            &metas,
+                            tabs_rect,
+                            scale,
+                            self.config.ui.file_icons,
+                        );
+                        layout
+                            .compute_drag_visual(&drag, pinned_count)
+                            .map(|v| v.drop_index)
+                    } else {
+                        None
+                    };
+                    if let Some(drop_index) = visual_drop {
+                        let tab_state = self.tab_states_by_pane.entry(target_pane_id).or_default();
+                        if let Some(WorkspacePaneKind::Code(pane)) =
+                            self.workspace_panes.get_mut(&target_pane_id)
+                            && pane.move_tab_with_state(drag.source_index, drop_index, tab_state)
+                        {
+                            self.after_tab_changed();
+                        }
+                    }
+                }
+            }
+            redraw = true;
+        }
         if self.sidebar_resizing {
             self.sidebar_resizing = false;
             self.persist_config_if_safe();
@@ -10325,15 +15979,20 @@ impl App {
         let Some(pane_id) = self.active_code_pane_id() else {
             return (false, false);
         };
-        let pane_rect = self.active_pane_rect();
+        let raw_pane_rect = self.active_pane_rect();
+        let active_buf = self.active_buffer_id();
         let scale = self.editor_view.scale_factor_f32().max(0.1);
+        let pane_rect = self.effective_pane_rect_for_id(pane_id, &raw_pane_rect);
         let line_h = self.editor_view.line_height_logical();
         let cell_w = self.editor_view.mono_cell_width_logical();
 
+        let total_lines = self.active_doc().len_lines();
+        let fold_map = self.fold_map_for(active_buf, total_lines);
         let cur_scroll_y = self.get_active_scroll_y();
-        let max_scroll_y = self.editor_view.max_scroll_logical_for_height(
+        let max_scroll_y = self.editor_view.max_scroll_logical_for_height_with_folds(
             self.editor_view.editor_height_logical_for_pane(&pane_rect),
-            self.active_doc().len_lines(),
+            total_lines,
+            fold_map.as_ref(),
         );
         let max_scroll_x = max_scroll_x_logical_for_pane(
             self.active_doc(),
@@ -10380,12 +16039,16 @@ impl App {
             self.editor_scroll_x_by_pane.insert(pane_id, next_scroll_x);
         }
 
-        let new_char = self.editor_view.pixel_to_char_index_in_pane(
+        let hints = self.inlay_hints_for(active_buf);
+        let new_char = self.editor_view.pixel_to_char_index_in_pane_ex(
             &pane_rect,
             next_scroll_y,
+            next_scroll_x,
             self.active_doc(),
-            x + (next_scroll_x * scale) as f64,
+            x,
             y,
+            fold_map.as_ref(),
+            hints,
         );
         let sel_changed = new_char != self.active_doc().cursor_char();
         if sel_changed {
@@ -10532,6 +16195,44 @@ impl App {
             dismissed = true;
         }
         let metrics = self.current_layout_metrics();
+        if self.hierarchy_popup.is_visible()
+            && let Some((x, y)) = self.cursor_pos_px
+        {
+            let layout = self.hierarchy_popup.layout(
+                [0.0, 0.0, metrics.screen_w_px, metrics.screen_h_px],
+                metrics.scale_factor,
+            );
+            let [px, py, pw, ph] = layout.panel_rect_px;
+            if (x as f32) >= px && (x as f32) < px + pw && (y as f32) >= py && (y as f32) < py + ph
+            {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => (-dy).round() as isize,
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        (-(pos.y as f32) / layout.row_height_px.max(1.0)).round() as isize
+                    }
+                };
+                self.hierarchy_popup.scroll_by(lines, layout.visible_rows);
+                return true;
+            }
+        }
+        if self.peek_widget.is_visible()
+            && let Some((x, y)) = self.cursor_pos_px
+            && let Some(layout) = self.peek_widget_layout(&metrics)
+        {
+            let [cx, cy, cw, ch] = layout.card_rect_px;
+            if (x as f32) >= cx && (x as f32) < cx + cw && (y as f32) >= cy && (y as f32) < cy + ch
+            {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => (-dy).round() as isize,
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        (-(pos.y as f32) / layout.preview_line_height_px.max(1.0)).round() as isize
+                    }
+                };
+                self.peek_widget
+                    .scroll_preview(lines, layout.visible_preview_lines);
+                return true;
+            }
+        }
         if let Some((x, y)) = self.cursor_pos_px
             && metrics.contains_sidebar(x as f32, y as f32)
         {
@@ -10574,6 +16275,19 @@ impl App {
                             visible_rows,
                         );
                     }
+                    SidebarMode::Outline => {
+                        let buf_id = self.active_buffer_id();
+                        let row_count = self
+                            .outline_panel
+                            .visible_rows(self.outline_for_buffer(buf_id))
+                            .len();
+                        let visible_rows = self.outline_visible_rows();
+                        scrolled = self.outline_panel.scroll_by(lines, row_count, visible_rows);
+                    }
+                    SidebarMode::SourceControl => {
+                        let vis = self.scm_visible_rows();
+                        scrolled = self.scm_panel.scroll_by(lines, vis);
+                    }
                 }
             }
             return dismissed || scrolled;
@@ -10582,6 +16296,22 @@ impl App {
         if let Some((x, y)) = self.cursor_pos_px
             && metrics.contains_terminal(x as f32, y as f32)
         {
+            if self.bottom_panel_tab == BottomPanelTab::Problems {
+                let pl = self
+                    .problems_panel
+                    .layout(metrics.terminal_rect_px, metrics.scale_factor);
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => (-dy).round() as isize,
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        (-(pos.y as f32) / pl.row_height_px.max(1.0)).round() as isize
+                    }
+                };
+                if lines != 0 {
+                    self.problems_panel.scroll_by(lines, pl.visible_rows);
+                    return true;
+                }
+                return false;
+            }
             let lines = self.terminal_wheel_lines(delta, metrics.scale_factor);
             if lines != 0 {
                 let (layouts, _) = self.terminal_pane_layouts();
@@ -10640,10 +16370,63 @@ impl App {
                 Some(WorkspacePaneKind::Chooser { .. }) => {
                     return dismissed;
                 }
+                Some(WorkspacePaneKind::Diff { .. }) => {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, dy) => (-dy * 3.0).round() as isize,
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            (-(pos.y as f32) / 20.0).round() as isize
+                        }
+                    };
+                    if lines != 0 {
+                        let vis_rows = SideBySideDiffLayout::compute(
+                            match self.workspace_panes.get(&leaf.pane_id) {
+                                Some(WorkspacePaneKind::Diff { state, .. }) => state,
+                                _ => return dismissed,
+                            },
+                            leaf.rect_px,
+                            metrics.scale_factor,
+                        )
+                        .map_or(20, |dl| dl.visible_rows.max(1));
+                        if let Some(WorkspacePaneKind::Diff { state, .. }) =
+                            self.workspace_panes.get_mut(&leaf.pane_id)
+                            && state.scroll_by(lines, vis_rows)
+                        {
+                            return true;
+                        }
+                    }
+                    return dismissed;
+                }
+                Some(WorkspacePaneKind::Settings { .. }) => {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, dy) => (-dy * 2.0).round() as isize,
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            (-(pos.y as f32) / 44.0).round() as isize
+                        }
+                    };
+                    if lines != 0 {
+                        let vis_rows = SettingsPageLayout::compute(
+                            match self.workspace_panes.get(&leaf.pane_id) {
+                                Some(WorkspacePaneKind::Settings { state, .. }) => state,
+                                _ => return dismissed,
+                            },
+                            leaf.rect_px,
+                            metrics.scale_factor,
+                        )
+                        .map_or(10, |sl| sl.max_visible_rows.max(1));
+                        if let Some(WorkspacePaneKind::Settings { state, .. }) =
+                            self.workspace_panes.get_mut(&leaf.pane_id)
+                        {
+                            state.scroll_by(lines, vis_rows);
+                            return true;
+                        }
+                    }
+                    return dismissed;
+                }
                 Some(WorkspacePaneKind::Code(_)) => {
-                    let pane_rect = self
+                    let raw_pane_rect = self
                         .code_pane_rect_for_id(leaf.pane_id)
                         .unwrap_or_else(|| self.active_pane_rect());
+                    let pane_rect = self.effective_pane_rect_for_id(leaf.pane_id, &raw_pane_rect);
                     let shift = self.modifiers.shift_key();
                     let (dx_logical, dy_raw) = match delta {
                         MouseScrollDelta::LineDelta(dx, dy) => {
@@ -10713,53 +16496,70 @@ impl App {
                     };
                     if Some(leaf.pane_id) == self.active_code_pane_id() {
                         let cur_scroll = self.get_active_scroll_y();
+                        let active_buf = self.active_buffer_id();
                         let total_lines = self.active_doc().len_lines();
+                        let fold_map = self.fold_map_for(active_buf, total_lines);
                         let next_scroll = match y_delta {
                             MouseScrollDelta::LineDelta(_, y) => {
-                                self.editor_view.scroll_wheel_lines_for_pane(
+                                self.editor_view.scroll_wheel_lines_for_pane_with_folds(
                                     cur_scroll,
                                     y,
                                     &pane_rect,
                                     total_lines,
+                                    fold_map.as_ref(),
                                 )
                             }
                             MouseScrollDelta::PixelDelta(pos) => {
-                                self.editor_view.scroll_wheel_pixels_for_pane(
+                                self.editor_view.scroll_wheel_pixels_for_pane_with_folds(
                                     cur_scroll,
                                     pos.y,
                                     &pane_rect,
                                     total_lines,
+                                    fold_map.as_ref(),
                                 )
                             }
                         };
                         self.set_active_scroll_y(next_scroll);
+                        self.request_blame_for_cursor();
                         return dismissed || h_moved || self.get_active_scroll_y() != cur_scroll;
                     } else if let Some(WorkspacePaneKind::Code(pane)) =
-                        self.workspace_panes.get_mut(&leaf.pane_id)
+                        self.workspace_panes.get(&leaf.pane_id)
                     {
                         let buf_id = pane.active_buffer_id();
                         let total_lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
-                        let entry = pane.view_states.entry(buf_id).or_default();
+                        let fold_map = self.fold_map_for(buf_id, total_lines);
+                        let cur_scroll =
+                            pane.view_states.get(&buf_id).map_or(0.0, |vs| vs.scroll_y);
                         let next_scroll = match y_delta {
                             MouseScrollDelta::LineDelta(_, y) => {
-                                self.editor_view.scroll_wheel_lines_for_pane(
-                                    entry.scroll_y,
+                                self.editor_view.scroll_wheel_lines_for_pane_with_folds(
+                                    cur_scroll,
                                     y,
                                     &pane_rect,
                                     total_lines,
+                                    fold_map.as_ref(),
                                 )
                             }
                             MouseScrollDelta::PixelDelta(pos) => {
-                                self.editor_view.scroll_wheel_pixels_for_pane(
-                                    entry.scroll_y,
+                                self.editor_view.scroll_wheel_pixels_for_pane_with_folds(
+                                    cur_scroll,
                                     pos.y,
                                     &pane_rect,
                                     total_lines,
+                                    fold_map.as_ref(),
                                 )
                             }
                         };
-                        let moved = entry.scroll_y != next_scroll;
-                        entry.scroll_y = next_scroll;
+                        let moved = if let Some(WorkspacePaneKind::Code(pane_mut)) =
+                            self.workspace_panes.get_mut(&leaf.pane_id)
+                        {
+                            let entry = pane_mut.view_states.entry(buf_id).or_default();
+                            let m = entry.scroll_y != next_scroll;
+                            entry.scroll_y = next_scroll;
+                            m
+                        } else {
+                            false
+                        };
                         return dismissed || h_moved || moved;
                     }
                 }
@@ -10771,19 +16571,65 @@ impl App {
 
     fn sync_after_editor_change(&mut self, text_mutated: bool) {
         let active_buf = self.active_buffer_id();
-        let active_pane_rect = self.active_pane_rect();
+        if text_mutated {
+            // Promote preview tab if the user edited it.
+            if let Some(pane_id) = self.active_code_pane_id()
+                && let Some(tab_state) = self.tab_states_by_pane.get_mut(&pane_id)
+            {
+                tab_state.promote_if_preview(active_buf);
+            }
+            self.refresh_folds_for_buffer(active_buf);
+            self.refresh_outline_for_buffer(active_buf);
+            let (cursor_line, total_lines) = {
+                let doc = self.active_doc();
+                (doc.line_col().0, doc.len_lines())
+            };
+            let prev_lines = self
+                .last_line_count_by_buffer
+                .insert(active_buf, total_lines)
+                .unwrap_or(total_lines);
+            let bm_key = self.active_bookmark_key();
+            if total_lines > prev_lines {
+                let delta = total_lines - prev_lines;
+                let edit_start = cursor_line.saturating_sub(delta);
+                self.bookmarks.shift_on_edit(&bm_key, edit_start, 0, delta);
+            } else if prev_lines > total_lines {
+                let delta = prev_lines - total_lines;
+                self.bookmarks.shift_on_edit(&bm_key, cursor_line, delta, 0);
+            }
+            self.bookmarks.clamp_to_line_count(&bm_key, total_lines);
+            self.semantic_tokens_by_buffer.remove(&active_buf);
+            self.inlay_hints_by_buffer.remove(&active_buf);
+            self.document_highlights_by_buffer.remove(&active_buf);
+            self.doc_highlight_generation.fetch_add(1, Ordering::AcqRel);
+            if let Some(tx) = &self.ui_debounce_tx {
+                let _ = tx.send(UiDebounceMsg::CancelDocumentHighlight);
+            }
+        } else {
+            let total_lines = self.active_doc().len_lines();
+            self.last_line_count_by_buffer
+                .entry(active_buf)
+                .or_insert(total_lines);
+        }
+        let raw_pane_rect = self.active_pane_rect();
+        let active_pane_rect = self.active_code_pane_id().map_or(raw_pane_rect, |pid| {
+            self.effective_pane_rect_for_id(pid, &raw_pane_rect)
+        });
         let (cursor_line, total_lines) = {
             let doc = self.active_doc();
             (doc.line_col().0, doc.len_lines())
         };
         let cur_scroll = self.get_active_scroll_y();
-        let next_scroll = self.editor_view.ensure_cursor_visible_in_pane(
+        let fold_map = self.active_fold_map();
+        let next_scroll = self.editor_view.ensure_cursor_visible_in_pane_with_folds(
             cur_scroll,
             cursor_line,
             &active_pane_rect,
             total_lines,
+            fold_map.as_ref(),
         );
         self.set_active_scroll_y(next_scroll);
+        self.request_blame_for_cursor();
 
         if text_mutated {
             self.clamp_all_code_pane_views(active_buf);
@@ -10814,8 +16660,1207 @@ impl App {
                     self.recompute_git_diff_with_text(active_buf, text.as_deref());
                 }
             }
+            if self.inlay_hints_enabled {
+                self.request_inlay_hints_for_buffer(active_buf);
+            }
+            if self.config.lsp.semantic_tokens {
+                self.request_semantic_tokens_for_buffer(active_buf);
+            }
+        }
+        if self.config.lsp.document_highlight {
+            self.schedule_document_highlight_dwell();
         }
         self.update_window_title();
+    }
+
+    fn fold_map_for(&self, buffer_id: BufferId, len_lines: usize) -> Option<VisualLineMap> {
+        let fs = self.folds_by_buffer.get(&buffer_id)?;
+        if fs.collapsed_lines().is_empty() {
+            None
+        } else {
+            Some(fs.visual_line_map(len_lines))
+        }
+    }
+
+    fn active_fold_map(&self) -> Option<VisualLineMap> {
+        let buf_id = self.active_buffer_id();
+        let len_lines = self.buffers.get(buf_id).map_or(1, Document::len_lines);
+        self.fold_map_for(buf_id, len_lines)
+    }
+
+    fn refresh_folds_for_buffer(&mut self, buffer_id: BufferId) {
+        let Some(doc) = self.buffers.get(buffer_id) else {
+            return;
+        };
+        let ranges = compute_tree_sitter_folds(doc);
+        let state = self.folds_by_buffer.entry(buffer_id).or_default();
+        state.set_ranges(ranges);
+    }
+
+    fn toggle_fold_at_or_containing(&mut self, line: usize) -> bool {
+        let buf_id = self.active_buffer_id();
+        self.refresh_folds_for_buffer(buf_id);
+        let toggled = if let Some(fs) = self.folds_by_buffer.get_mut(&buf_id) {
+            if fs.toggle_fold_at(line) {
+                true
+            } else if let Some(range) = fs.fold_at_line(line) {
+                fs.toggle_fold_at(range.start_line)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if toggled {
+            self.clamp_all_pane_scrolls();
+        }
+        toggled
+    }
+
+    fn fold_all_active(&mut self) {
+        let buf_id = self.active_buffer_id();
+        self.refresh_folds_for_buffer(buf_id);
+        if let Some(fs) = self.folds_by_buffer.get_mut(&buf_id) {
+            fs.fold_all();
+        }
+        self.clamp_all_pane_scrolls();
+    }
+
+    fn unfold_all_active(&mut self) {
+        let buf_id = self.active_buffer_id();
+        if let Some(fs) = self.folds_by_buffer.get_mut(&buf_id) {
+            fs.unfold_all();
+        }
+        self.clamp_all_pane_scrolls();
+    }
+
+    fn cycle_encoding_action(&mut self) {
+        let encodings = FileEncoding::ALL;
+        let active_id = self.active_buffer_id();
+        let (cur_enc, is_dirty, has_path) = match self.buffers.get(active_id) {
+            Some(d) => (d.encoding(), d.is_dirty(), d.path().is_some()),
+            None => return,
+        };
+        let cur_idx = encodings.iter().position(|&e| e == cur_enc).unwrap_or(0);
+        let next_enc = encodings[(cur_idx + 1) % encodings.len()];
+        if has_path && !is_dirty {
+            if let Some(doc) = self.buffers.get_mut(active_id) {
+                match doc.reopen_with_encoding(next_enc) {
+                    Ok(()) => {
+                        self.sync_after_editor_change(false);
+                        self.set_status_flash(
+                            format!("Reopened as {}", next_enc.label()),
+                            Duration::from_secs(3),
+                        );
+                    }
+                    Err(err) => {
+                        self.set_error_flash(
+                            format!("Encoding reopen failed: {err}"),
+                            Duration::from_secs(4),
+                        );
+                    }
+                }
+            }
+        } else if let Some(doc) = self.buffers.get_mut(active_id) {
+            doc.set_encoding(next_enc);
+            self.set_status_flash(
+                format!("Encoding set to {} (on save)", next_enc.label()),
+                Duration::from_secs(3),
+            );
+        }
+    }
+
+    fn insert_snippet_action(&mut self) {
+        let (lang, word_prefix, word_start_char, cursor_char) = {
+            let doc = self.active_doc();
+            let (line, col) = doc.line_col();
+            let line_start = doc.rope().line_to_char(line);
+            let line_str = doc.line_str(line).unwrap_or_default();
+            let chars: Vec<char> = line_str.chars().collect();
+            let mut s = col.min(chars.len());
+            while s > 0 && (chars[s - 1].is_alphanumeric() || chars[s - 1] == '_') {
+                s -= 1;
+            }
+            let prefix: String = chars[s..col.min(chars.len())].iter().collect();
+            (doc.language(), prefix, line_start + s, line_start + col)
+        };
+        let chosen = if !word_prefix.is_empty() {
+            self.snippet_library
+                .find_by_prefix(&word_prefix, lang)
+                .cloned()
+        } else {
+            self.snippet_library
+                .for_language(lang)
+                .into_iter()
+                .next()
+                .cloned()
+        };
+        let Some(snip) = chosen else {
+            self.set_status_flash("No matching snippet", Duration::from_secs(2));
+            return;
+        };
+        let doc = self.active_doc_mut();
+        if !word_prefix.is_empty() {
+            doc.set_cursor_char(word_start_char, false);
+            doc.set_cursor_char(cursor_char, true);
+            doc.insert_str("");
+        }
+        let body = snip.body.join("\n");
+        if let Some(session) = SnippetSession::start(doc, &body) {
+            self.snippet_session = Some(session);
+        }
+        self.sync_after_editor_change(true);
+        self.set_status_flash(
+            format!("Inserted snippet: {}", snip.name),
+            Duration::from_secs(2),
+        );
+    }
+
+    fn open_location_target(&mut self, loc: &LocationTarget) {
+        self.record_nav_origin();
+        let same_file = self
+            .active_doc()
+            .path()
+            .is_some_and(|cur| normalize_path(cur) == normalize_path(&loc.path));
+        let opened = if same_file {
+            true
+        } else {
+            self.open_document_path(&loc.path, false)
+        };
+        if opened {
+            let (cursor_line, total_lines) = {
+                let doc = self.active_doc_mut();
+                doc.set_cursor_line_col(loc.line, loc.col);
+                (doc.line_col().0, doc.len_lines())
+            };
+            let pane_rect = self.active_pane_rect();
+            let fold_map = self.active_fold_map();
+            let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                &pane_rect,
+                cursor_line,
+                total_lines,
+                fold_map.as_ref(),
+            );
+            self.set_active_scroll_y(centered);
+            self.focus_target = FocusTarget::Editor;
+            self.update_window_title();
+            self.request_redraw();
+        }
+    }
+
+    fn open_peek_with_targets(&mut self, mode: PeekMode, targets: Vec<LocationTarget>) {
+        if targets.is_empty() {
+            self.set_status_flash("No targets found", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        let root = self.workspace_index.root().to_path_buf();
+        let items: Vec<PeekTargetItem> = targets
+            .into_iter()
+            .map(|t| PeekTargetItem::from_location(t, Some(&root), 2, 2))
+            .collect();
+        self.peek_widget.open(mode, line, col, items);
+        self.request_redraw();
+    }
+
+    fn dispatch_find_references(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_references(kind) {
+            self.set_status_flash("Find references unavailable", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        if let Some(request_id) = self.lsp_manager.route_references(&path, line, col) {
+            self.pending_references = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_go_to_implementation(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_implementation(kind) {
+            self.set_status_flash("Go to implementation unavailable", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        if let Some(request_id) = self.lsp_manager.route_implementation(&path, line, col) {
+            self.pending_implementation = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_go_to_type_definition(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_type_definition(kind) {
+            self.set_status_flash("Go to type definition unavailable", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        if let Some(request_id) = self.lsp_manager.route_type_definition(&path, line, col) {
+            self.pending_type_definition = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_peek_definition(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        let (line, col) = self.active_doc().line_col();
+        if let Some(request_id) = self.lsp_manager.route_definition(&path, line, col) {
+            self.lsp_ui
+                .set_pending_definition_kind(kind, Some(request_id));
+            self.pending_peek_definition = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn open_workspace_symbols_palette(&mut self) {
+        self.dismiss_lsp_popups();
+        self.update_palette_rows_limit();
+        self.last_workspace_symbols_query = Some(String::new());
+        self.palette
+            .open(PaletteMode::WorkspaceSymbols, &mut self.workspace_index);
+        self.fetch_workspace_symbols();
+    }
+
+    fn fetch_workspace_symbols(&mut self) {
+        if !self.palette.is_open() || self.palette.mode() != PaletteMode::WorkspaceSymbols {
+            return;
+        }
+        for p in self.pending_workspace_symbols.drain(..) {
+            self.lsp_manager.cancel_request(p.kind, p.request_id);
+        }
+        let req_gen = self
+            .workspace_symbols_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.workspace_symbols_acc.clear();
+        let query = self.palette.query().to_string();
+        let reqs = self.lsp_manager.route_workspace_symbols_all(&query);
+        if reqs.is_empty() {
+            self.palette.set_workspace_symbols(Vec::new());
+            self.palette.set_workspace_symbols_hint(Some(
+                "No running LSP server supporting workspace/symbol".to_string(),
+            ));
+            return;
+        }
+        self.palette.set_workspace_symbols_loading(true);
+        for (kind, request_id) in reqs {
+            self.pending_workspace_symbols.push(PendingKindRequest {
+                kind,
+                request_id,
+                generation: req_gen,
+            });
+        }
+    }
+
+    fn open_workspace_symbol_from_palette(&mut self, path: &Path, line: usize, col: usize) {
+        self.record_nav_origin();
+        if self.open_document_path(path, false) {
+            let (line_idx, total_lines) = {
+                let doc = self.active_doc_mut();
+                let l = line.min(doc.len_lines().saturating_sub(1));
+                let max_col = doc.line_str(l).map(|s| s.chars().count()).unwrap_or(0);
+                doc.set_cursor_line_col(l, col.min(max_col));
+                (l, doc.len_lines())
+            };
+            let pane_rect = self.active_pane_rect();
+            let fold_map = self.active_fold_map();
+            let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                &pane_rect,
+                line_idx,
+                total_lines,
+                fold_map.as_ref(),
+            );
+            self.set_active_scroll_y(centered);
+            self.focus_target = FocusTarget::Editor;
+            self.update_window_title();
+            self.request_redraw();
+        }
+    }
+
+    fn dispatch_signature_help(&mut self, trigger_char: Option<&str>) {
+        if !self.config.lsp.signature_help {
+            return;
+        }
+        let Some((buffer_id, pane_id, kind, path)) = self.active_buffer_lsp_context() else {
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_signature_help(kind) {
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        let req_gen = self
+            .signature_help_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if let Some(request_id) =
+            self.lsp_manager
+                .route_signature_help(&path, line, col, trigger_char)
+        {
+            self.pending_signature_help = Some(PendingBufferRequest {
+                kind,
+                request_id,
+                generation: req_gen,
+                buffer_id,
+            });
+            let _ = pane_id;
+        }
+    }
+
+    fn toggle_inlay_hints(&mut self) {
+        self.inlay_hints_enabled = !self.inlay_hints_enabled;
+        if !self.inlay_hints_enabled {
+            self.inlay_hints_by_buffer.clear();
+            self.set_status_flash("Inlay hints: Off", Duration::from_secs(2));
+        } else {
+            let active_buf = self.active_buffer_id();
+            self.request_inlay_hints_for_buffer(active_buf);
+            self.set_status_flash("Inlay hints: On", Duration::from_secs(2));
+        }
+        self.request_redraw();
+    }
+
+    fn request_inlay_hints_for_buffer(&mut self, buffer_id: BufferId) {
+        if !self.inlay_hints_enabled {
+            return;
+        }
+        let Some(doc) = self.buffers.get(buffer_id) else {
+            return;
+        };
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(kind) =
+            server_kind_for_language(doc.language()).or_else(|| server_kind_for_path(&path))
+        else {
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_inlay_hints(kind) {
+            return;
+        }
+        let end_line = doc.len_lines().saturating_sub(1);
+        let req_gen = self.inlay_hints_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(request_id) = self.lsp_manager.route_inlay_hints(&path, 0, end_line) {
+            self.pending_inlay_hints = Some(PendingBufferRequest {
+                kind,
+                request_id,
+                generation: req_gen,
+                buffer_id,
+            });
+        }
+    }
+
+    fn toggle_problems_panel(&mut self) {
+        self.sync_problems_panel_from_lsp();
+        if self.terminal_visible && self.bottom_panel_tab == BottomPanelTab::Problems {
+            self.problems_panel.visible = false;
+            self.bottom_panel_tab = BottomPanelTab::Terminal;
+            self.terminal_visible = false;
+            self.editor_view
+                .set_terminal(false, self.config.terminal.height);
+            self.focus_target = FocusTarget::Editor;
+        } else {
+            self.terminal_visible = true;
+            self.bottom_panel_tab = BottomPanelTab::Problems;
+            self.problems_panel.visible = true;
+            self.editor_view
+                .set_terminal(true, self.config.terminal.height);
+            self.focus_target = FocusTarget::ProblemsPanel;
+        }
+        self.clamp_all_pane_scrolls();
+        self.sync_terminal_pty_size();
+    }
+
+    fn sync_problems_panel_from_lsp(&mut self) {
+        let mut combined = DiagnosticStore::new();
+        for state in self.lsp_ui.per_kind.values() {
+            for entry in state.diagnostic_store.all_entries() {
+                let mut existing = combined.for_path(&entry.path).to_vec();
+                existing.push(entry.item);
+                combined.replace_for_path(&entry.path, existing);
+            }
+        }
+        self.problems_panel.sync_from_store(&combined);
+    }
+
+    fn schedule_document_highlight_dwell(&mut self) {
+        let Some((buffer_id, _pane_id, kind, path)) = self.active_buffer_lsp_context() else {
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_document_highlight(kind) {
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        let req_gen = self.doc_highlight_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(tx) = &self.ui_debounce_tx {
+            let _ = tx.send(UiDebounceMsg::DocumentHighlight {
+                generation: req_gen,
+                kind,
+                path,
+                buffer_id,
+                line,
+                col,
+                delay_ms: 150,
+            });
+        }
+    }
+
+    fn request_semantic_tokens_for_buffer(&mut self, buffer_id: BufferId) {
+        if !self.config.lsp.semantic_tokens {
+            return;
+        }
+        let Some(doc) = self.buffers.get(buffer_id) else {
+            return;
+        };
+        let Some(path) = doc.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(kind) =
+            server_kind_for_language(doc.language()).or_else(|| server_kind_for_path(&path))
+        else {
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_semantic_tokens(kind) {
+            return;
+        }
+        let req_gen = self
+            .semantic_tokens_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if let Some(request_id) = self.lsp_manager.route_semantic_tokens_full(&path) {
+            self.pending_semantic_tokens = Some(PendingBufferRequest {
+                kind,
+                request_id,
+                generation: req_gen,
+                buffer_id,
+            });
+        }
+    }
+
+    fn dispatch_call_hierarchy(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_call_hierarchy(kind) {
+            self.set_status_flash("Call hierarchy unavailable", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        self.hierarchy_popup.open_loading(
+            HierarchyKind::Call,
+            HierarchyDirection::IncomingOrSupertypes,
+        );
+        if let Some(request_id) = self.lsp_manager.route_call_hierarchy(&path, line, col) {
+            self.pending_hierarchy_prepare = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_type_hierarchy(&mut self) {
+        self.dismiss_lsp_popups();
+        let Some((_, _, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_type_hierarchy(kind) {
+            self.set_status_flash("Type hierarchy unavailable", Duration::from_secs(3));
+            return;
+        }
+        let (line, col) = self.active_doc().line_col();
+        self.hierarchy_popup.open_loading(
+            HierarchyKind::Type,
+            HierarchyDirection::IncomingOrSupertypes,
+        );
+        if let Some(request_id) = self.lsp_manager.route_type_hierarchy(&path, line, col) {
+            self.pending_hierarchy_prepare = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_hierarchy_children(
+        &mut self,
+        item: lumen_lsp::HierarchyItemInfo,
+        direction: HierarchyDirection,
+    ) {
+        let Some(kind) = lumen_lsp::server_kind_for_path(&item.target.path) else {
+            return;
+        };
+        let req_id = match (self.hierarchy_popup.kind, direction) {
+            (HierarchyKind::Call, HierarchyDirection::IncomingOrSupertypes) => {
+                self.lsp_manager.route_call_hierarchy_incoming(&item)
+            }
+            (HierarchyKind::Call, HierarchyDirection::OutgoingOrSubtypes) => {
+                self.lsp_manager.route_call_hierarchy_outgoing(&item)
+            }
+            (HierarchyKind::Type, HierarchyDirection::IncomingOrSupertypes) => {
+                self.lsp_manager.route_type_hierarchy_supertypes(&item)
+            }
+            (HierarchyKind::Type, HierarchyDirection::OutgoingOrSubtypes) => {
+                self.lsp_manager.route_type_hierarchy_subtypes(&item)
+            }
+        };
+        if let Some(request_id) = req_id {
+            self.pending_hierarchy_children = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn dispatch_hierarchy_direction(
+        &mut self,
+        root_item: Option<lumen_lsp::HierarchyItemInfo>,
+        direction: HierarchyDirection,
+    ) {
+        let Some(item) = root_item else {
+            return;
+        };
+        let Some(kind) = lumen_lsp::server_kind_for_path(&item.target.path) else {
+            return;
+        };
+        let req_id = match (self.hierarchy_popup.kind, direction) {
+            (HierarchyKind::Call, HierarchyDirection::IncomingOrSupertypes) => {
+                self.lsp_manager.route_call_hierarchy_incoming(&item)
+            }
+            (HierarchyKind::Call, HierarchyDirection::OutgoingOrSubtypes) => {
+                self.lsp_manager.route_call_hierarchy_outgoing(&item)
+            }
+            (HierarchyKind::Type, HierarchyDirection::IncomingOrSupertypes) => {
+                self.lsp_manager.route_type_hierarchy_supertypes(&item)
+            }
+            (HierarchyKind::Type, HierarchyDirection::OutgoingOrSubtypes) => {
+                self.lsp_manager.route_type_hierarchy_subtypes(&item)
+            }
+        };
+        if let Some(request_id) = req_id {
+            self.pending_hierarchy_dir_switch = Some(PendingKindRequest {
+                kind,
+                request_id,
+                generation: 1,
+            });
+        }
+    }
+
+    fn outline_for_buffer(&self, buffer_id: BufferId) -> &[OutlineSymbol] {
+        self.outline_symbols_by_buffer
+            .get(&buffer_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn inlay_hints_for(&self, buffer_id: BufferId) -> &[InlayHintItem] {
+        if !self.inlay_hints_enabled {
+            return &[];
+        }
+        self.inlay_hints_by_buffer
+            .get(&buffer_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn enclosing_symbols_for_pane(
+        &self,
+        doc: &Document,
+        buf_id: BufferId,
+        cursor_char: usize,
+    ) -> Vec<OutlineSymbol> {
+        let symbols = self.outline_for_buffer(buf_id);
+        if symbols.is_empty() {
+            return Vec::new();
+        }
+        let c = cursor_char.min(doc.len_chars());
+        let line = doc.rope().char_to_line(c);
+        let col = c.saturating_sub(doc.rope().line_to_char(line));
+        let utf16_col = doc
+            .line_str(line)
+            .map(|s| char_col_to_utf16(&s, col))
+            .unwrap_or(0);
+        enclosing_symbols_at(symbols, line, utf16_col)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn sticky_headers_for_pane(
+        &self,
+        doc: &Document,
+        buf_id: BufferId,
+        scroll_y: f32,
+        fold_map: Option<&VisualLineMap>,
+    ) -> Vec<StickyScrollHeader> {
+        if !self.config.ui.sticky_scroll {
+            return Vec::new();
+        }
+        let symbols = self.outline_for_buffer(buf_id);
+        if symbols.is_empty() {
+            return Vec::new();
+        }
+        let lh = self.editor_view.line_height_logical().max(1.0);
+        let first_vis = (scroll_y / lh).floor().max(0.0) as usize;
+        let first_doc_line = fold_map
+            .and_then(|m| m.visual_to_doc(first_vis))
+            .unwrap_or(first_vis);
+        sticky_scroll_headers_with_doc(
+            doc,
+            symbols,
+            first_doc_line,
+            self.config.ui.sticky_scroll_max_lines,
+        )
+    }
+
+    fn pane_insets_for_id(
+        &self,
+        pane_id: u64,
+        buf_id: BufferId,
+        raw_pane_rect: &PaneRect,
+        scale: f32,
+    ) -> (
+        PaneRect,
+        Option<BreadcrumbsLayout>,
+        Option<StickyScrollLayout>,
+    ) {
+        let Some(doc) = self.buffers.get(buf_id) else {
+            return (*raw_pane_rect, None, None);
+        };
+        let is_active = Some(pane_id) == self.active_code_pane_id();
+        let (scroll_y, cursor_char) = if is_active {
+            (self.get_active_scroll_y(), doc.cursor_char())
+        } else if let Some(WorkspacePaneKind::Code(p)) = self.workspace_panes.get(&pane_id) {
+            p.view_states
+                .get(&buf_id)
+                .map_or((0.0, 0), |vs| (vs.scroll_y, vs.cursor.min(doc.len_chars())))
+        } else {
+            (0.0, 0)
+        };
+        let show_breadcrumbs = self.config.ui.breadcrumbs && !self.zen_mode;
+        let bc_h_px = if show_breadcrumbs {
+            (BREADCRUMBS_HEIGHT_LOGICAL * scale).round()
+        } else {
+            0.0
+        };
+        let tentative = lumen_ui::editor_view::pane_with_top_insets(*raw_pane_rect, bc_h_px, 0.0);
+        let fold_map = self.fold_map_for(buf_id, doc.len_lines());
+        let sticky_headers = self.sticky_headers_for_pane(doc, buf_id, scroll_y, fold_map.as_ref());
+        let sticky_layout = if self.config.ui.sticky_scroll && !sticky_headers.is_empty() {
+            StickyScrollLayout::compute_for_pane(
+                &tentative.content_pane,
+                &sticky_headers,
+                self.editor_view.line_height_logical(),
+                scale,
+            )
+        } else {
+            None
+        };
+        let sticky_h_px = sticky_layout
+            .as_ref()
+            .map_or(0.0, StickyScrollLayout::height_px);
+        let insets =
+            lumen_ui::editor_view::pane_with_top_insets(*raw_pane_rect, bc_h_px, sticky_h_px);
+        let breadcrumbs_layout = insets.breadcrumbs_rect_px.and_then(|bc_rect| {
+            let enclosing = self.enclosing_symbols_for_pane(doc, buf_id, cursor_char);
+            let refs: Vec<&OutlineSymbol> = enclosing.iter().collect();
+            BreadcrumbsLayout::compute(
+                bc_rect,
+                doc.path(),
+                Some(self.file_tree.root()),
+                &refs,
+                scale,
+            )
+        });
+        (insets.content_pane, breadcrumbs_layout, sticky_layout)
+    }
+
+    fn effective_pane_rect_for_id(&self, pane_id: u64, raw_pane_rect: &PaneRect) -> PaneRect {
+        let buf_id = self
+            .workspace_panes
+            .get(&pane_id)
+            .and_then(|k| match k {
+                WorkspacePaneKind::Code(c) => Some(c.active_buffer_id()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.active_buffer_id());
+        let scale = self.editor_view.scale_factor_f32();
+        self.pane_insets_for_id(pane_id, buf_id, raw_pane_rect, scale)
+            .0
+    }
+
+    fn outline_visible_rows(&self) -> usize {
+        let metrics = self.current_layout_metrics();
+        let top_y = SidebarModeSwitcherLayoutV2::compute(&metrics, self.sidebar_mode)
+            .map(|sw| sw.content_top_y_px())
+            .unwrap_or(0.0);
+        OutlinePanelLayout::max_visible_rows_below_y(&metrics, top_y)
+    }
+
+    fn status_bar_hit_command(&self, x_px: f32, metrics: &LayoutMetrics) -> Option<CommandId> {
+        self.active_code_pane_id()?;
+        let doc = self.active_doc();
+        let active_buf_id = self.active_buffer_id();
+        let diff_counts = if self.config.git.diff_markers {
+            self.git_diffs.get(&active_buf_id).and_then(|s| {
+                let m = &s.markers;
+                if m.added_count == 0 && m.modified_count == 0 && m.deleted_count == 0 {
+                    None
+                } else {
+                    Some((m.added_count, m.modified_count, m.deleted_count))
+                }
+            })
+        } else {
+            None
+        };
+        let lsp_status = self.active_lsp_status();
+        let status_text = format_status_bar_with_git_diff_ex(
+            doc,
+            self.git_branch.as_deref(),
+            diff_counts,
+            &lsp_status,
+            None,
+        );
+        let cell_w_px = 7.2 * metrics.scale_factor;
+        let origin_x = metrics.status_bar_rect_px[0] + (10.0 * metrics.scale_factor).round();
+        let eol_needle = format!(" | {} | ", doc.line_ending().label());
+        if let Some(byte_idx) = status_text.find(&eol_needle) {
+            let start_chars = status_text[..byte_idx + 3].chars().count();
+            let len_chars = doc.line_ending().label().chars().count();
+            let rx = origin_x + start_chars as f32 * cell_w_px - 4.0;
+            let rw = len_chars as f32 * cell_w_px + 8.0;
+            if x_px >= rx && x_px < rx + rw {
+                return Some(CommandId::EditorToggleLineEnding);
+            }
+        }
+        let enc_needle = format!(" | {} | ", doc.encoding().short_label());
+        if let Some(byte_idx) = status_text.find(&enc_needle) {
+            let start_chars = status_text[..byte_idx + 3].chars().count();
+            let len_chars = doc.encoding().short_label().chars().count();
+            let rx = origin_x + start_chars as f32 * cell_w_px - 4.0;
+            let rw = len_chars as f32 * cell_w_px + 8.0;
+            if x_px >= rx && x_px < rx + rw {
+                return Some(CommandId::EditorChangeEncoding);
+            }
+        }
+        None
+    }
+
+    fn snippet_highlight_ranges(&self) -> Vec<(usize, usize)> {
+        self.snippet_session
+            .as_ref()
+            .filter(|s| s.is_active())
+            .map(SnippetSession::current_ranges)
+            .unwrap_or_default()
+    }
+
+    fn handle_document_highlight_dwell(
+        &mut self,
+        generation: u64,
+        kind: LspServerKind,
+        path: PathBuf,
+        buffer_id: BufferId,
+        line: usize,
+        col: usize,
+    ) {
+        if generation != self.doc_highlight_generation.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.lsp_ready_for_kind(kind) || !self.buffers.contains(buffer_id) {
+            return;
+        }
+        if let Some(request_id) = self.lsp_manager.route_document_highlight(&path, line, col) {
+            self.pending_doc_highlight = Some(PendingBufferRequest {
+                kind,
+                request_id,
+                generation,
+                buffer_id,
+            });
+        }
+    }
+
+    fn dispatch_range_formatting(&mut self) {
+        let Some((buffer_id, _pane_id, kind, path)) = self.active_buffer_lsp_context() else {
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) || !self.lsp_manager.supports_range_formatting(kind) {
+            self.set_status_flash("Range formatting unavailable", Duration::from_secs(3));
+            return;
+        }
+        let Some(doc) = self.buffers.get(buffer_id) else {
+            return;
+        };
+        let Some((start_char, end_char)) = doc.selection_range() else {
+            self.dispatch_formatting(false);
+            return;
+        };
+        let start_line = doc.rope().char_to_line(start_char);
+        let start_col = start_char - doc.rope().line_to_char(start_line);
+        let end_line = doc.rope().char_to_line(end_char);
+        let end_col = end_char - doc.rope().line_to_char(end_line);
+        let doc_revision = doc.undo_history().revision();
+        let tab_size = self.config.editor.tab_size.clamp(1, 16) as u32;
+        let insert_spaces = self.config.editor.insert_spaces;
+        let timeout_ms = self.config.editor.format_timeout_ms;
+        let generation = self.formatting_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(request_id) = self.lsp_manager.route_range_formatting(
+            &path,
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            tab_size,
+            insert_spaces,
+            timeout_ms,
+        ) {
+            self.pending_formatting = Some(PendingFormattingRequest {
+                kind,
+                request_id,
+                generation,
+                buffer_id,
+                doc_revision,
+                save_after: false,
+            });
+        }
+    }
+
+    fn dispatch_organize_imports(&mut self) {
+        let Some((buffer_id, _pane_id, kind, path)) = self.active_buffer_lsp_context() else {
+            self.set_status_flash("LSP not active (Ctrl+Shift+L)", Duration::from_secs(3));
+            return;
+        };
+        if !self.lsp_ready_for_kind(kind) {
+            return;
+        }
+        if let Some(request_id) = self.lsp_manager.route_organize_imports(&path) {
+            self.pending_organize_imports = Some(PendingBufferRequest {
+                kind,
+                request_id,
+                generation: 1,
+                buffer_id,
+            });
+        }
+    }
+
+    fn refresh_outline_for_buffer(&mut self, buffer_id: BufferId) {
+        let Some(doc) = self.buffers.get(buffer_id) else {
+            return;
+        };
+        let fallback = extract_tree_sitter_outline(doc);
+        self.outline_symbols_by_buffer.insert(buffer_id, fallback);
+    }
+
+    fn focus_outline_sidebar(&mut self) {
+        self.palette.close();
+        self.search_overlay.close();
+        let active_buf = self.active_buffer_id();
+        self.refresh_outline_for_buffer(active_buf);
+        let changed = !self.editor_view.sidebar_visible();
+        self.config.ui.sidebar_visible = true;
+        self.editor_view
+            .set_sidebar(true, self.config.ui.sidebar_width);
+        self.sidebar_mode = SidebarMode::Outline;
+        self.focus_target = FocusTarget::SidebarOutline;
+        self.clamp_sidebar_scroll();
+        self.clamp_all_pane_scrolls();
+        if changed {
+            self.persist_config_if_safe();
+        }
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        let Some(entry) = self.closed_tab_history.pop() else {
+            self.set_status_flash("No closed tabs to reopen", Duration::from_secs(2));
+            return;
+        };
+        let Some(path) = entry.path else {
+            return;
+        };
+        if self.open_document_path(&path, false) {
+            if entry.was_pinned
+                && let Some(pane_id) = self.active_code_pane_id()
+            {
+                let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+                if let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id)
+                {
+                    let active_idx = pane.active_tab;
+                    pane.pin_tab(active_idx, tab_state);
+                }
+            }
+            let total_lines = {
+                let doc = self.active_doc_mut();
+                doc.set_cursor_char(entry.cursor.min(doc.len_chars()), false);
+                doc.len_lines()
+            };
+            let pane_rect = self.active_pane_rect();
+            let clamped = self.editor_view.clamp_scroll_for_pane_with_folds(
+                entry.scroll_y,
+                &pane_rect,
+                total_lines,
+                self.active_fold_map().as_ref(),
+            );
+            self.set_active_scroll_y(clamped);
+            self.focus_target = FocusTarget::Editor;
+        }
+    }
+
+    fn toggle_pin_active_tab(&mut self) {
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return;
+        };
+        let pinned_now = {
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id) else {
+                return;
+            };
+            pane.toggle_pin_tab(pane.active_tab, tab_state)
+        };
+        if let Some(pinned) = pinned_now {
+            self.set_status_flash(
+                if pinned { "Tab pinned" } else { "Tab unpinned" },
+                Duration::from_secs(2),
+            );
+        }
+    }
+
+    fn close_other_tabs_active(&mut self) {
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return;
+        };
+        let (closed_ids, entries) = {
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id) else {
+                return;
+            };
+            let prev_views = pane.view_states.clone();
+            let ids = pane.close_other_tabs_respecting_pins(pane.active_tab, tab_state);
+            let entries: Vec<ClosedTabEntry> = ids
+                .iter()
+                .filter_map(|&bid| {
+                    let doc = self.buffers.get(bid)?;
+                    let p = doc.path()?.to_path_buf();
+                    let vs = prev_views.get(&bid).cloned().unwrap_or_default();
+                    Some(ClosedTabEntry {
+                        path: Some(p),
+                        title: doc.file_name().to_string(),
+                        pane_id: pane_id as usize,
+                        tab_index: 0,
+                        was_pinned: false,
+                        scroll_y: vs.scroll_y,
+                        cursor: vs.cursor,
+                    })
+                })
+                .collect();
+            (ids, entries)
+        };
+        for entry in entries {
+            self.closed_tab_history.push(entry);
+        }
+        for bid in closed_ids {
+            if !self.is_buffer_open_anywhere(bid) {
+                self.remove_git_diff_state(bid);
+                self.on_buffer_closed(bid);
+                if let Some(doc) = self.buffers.close_buffer(bid)
+                    && let Some(path) = doc.path()
+                {
+                    self.lsp_ui.clear_path(path);
+                    self.lsp_manager.route_did_close(path);
+                }
+            }
+        }
+        self.restore_active_pane_view_state();
+        self.after_tab_changed();
+    }
+
+    fn close_tabs_to_right_active(&mut self) {
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return;
+        };
+        let (closed_ids, entries) = {
+            let tab_state = self.tab_states_by_pane.entry(pane_id).or_default();
+            let Some(WorkspacePaneKind::Code(pane)) = self.workspace_panes.get_mut(&pane_id) else {
+                return;
+            };
+            let prev_views = pane.view_states.clone();
+            let ids = pane.close_tabs_to_right_respecting_pins(pane.active_tab, tab_state);
+            let entries: Vec<ClosedTabEntry> = ids
+                .iter()
+                .filter_map(|&bid| {
+                    let doc = self.buffers.get(bid)?;
+                    let p = doc.path()?.to_path_buf();
+                    let vs = prev_views.get(&bid).cloned().unwrap_or_default();
+                    Some(ClosedTabEntry {
+                        path: Some(p),
+                        title: doc.file_name().to_string(),
+                        pane_id: pane_id as usize,
+                        tab_index: 0,
+                        was_pinned: false,
+                        scroll_y: vs.scroll_y,
+                        cursor: vs.cursor,
+                    })
+                })
+                .collect();
+            (ids, entries)
+        };
+        for entry in entries {
+            self.closed_tab_history.push(entry);
+        }
+        for bid in closed_ids {
+            if !self.is_buffer_open_anywhere(bid) {
+                self.remove_git_diff_state(bid);
+                self.on_buffer_closed(bid);
+                if let Some(doc) = self.buffers.close_buffer(bid)
+                    && let Some(path) = doc.path()
+                {
+                    self.lsp_ui.clear_path(path);
+                    self.lsp_manager.route_did_close(path);
+                }
+            }
+        }
+        self.restore_active_pane_view_state();
+        self.after_tab_changed();
+    }
+
+    fn active_bookmark_key(&self) -> PathBuf {
+        self.active_doc()
+            .path()
+            .map(normalize_path)
+            .unwrap_or_else(|| PathBuf::from(format!("__untitled_{}", self.active_buffer_id().0)))
+    }
+
+    fn toggle_bookmark_active(&mut self) {
+        let line = self.active_doc().line_col().0;
+        let key = self.active_bookmark_key();
+        let added = self.bookmarks.toggle(&key, line);
+        self.set_status_flash(
+            if added {
+                format!("Bookmark added at line {}", line + 1)
+            } else {
+                format!("Bookmark removed at line {}", line + 1)
+            },
+            Duration::from_secs(2),
+        );
+    }
+
+    fn jump_bookmark(&mut self, next: bool) {
+        let line = self.active_doc().line_col().0;
+        let doc_path = self.active_doc().path().map(normalize_path);
+        let key = self.active_bookmark_key();
+        let target = if let Some(ref p) = doc_path {
+            if next {
+                self.bookmarks.next_bookmark(Some(p.as_path()), line)
+            } else {
+                self.bookmarks.prev_bookmark(Some(p.as_path()), line)
+            }
+        } else {
+            let line_opt = if next {
+                self.bookmarks.next_bookmark_in_file(&key, line)
+            } else {
+                self.bookmarks.prev_bookmark_in_file(&key, line)
+            };
+            line_opt.map(|l| (key, l))
+        };
+        if let Some((target_path, target_line)) = target {
+            if doc_path.as_ref().is_some_and(|p| *p == target_path) || doc_path.is_none() {
+                self.record_nav_origin();
+                let total_lines = {
+                    let doc = self.active_doc_mut();
+                    doc.set_cursor_line_col(target_line, 0);
+                    doc.len_lines()
+                };
+                let pane_rect = self.active_pane_rect();
+                let fold_map = self.active_fold_map();
+                let centered = self.editor_view.center_on_line_in_pane_with_folds(
+                    &pane_rect,
+                    target_line,
+                    total_lines,
+                    fold_map.as_ref(),
+                );
+                self.set_active_scroll_y(centered);
+            } else {
+                self.open_location_target(&LocationTarget {
+                    path: target_path,
+                    line: target_line,
+                    col: 0,
+                });
+            }
+        } else {
+            self.set_status_flash("No bookmarks", Duration::from_secs(2));
+        }
+    }
+
+    fn toggle_rulers(&mut self) {
+        if self.config.editor.rulers.is_empty() {
+            self.config.editor.rulers = vec![80, 100, 120];
+            self.set_status_flash("Rulers: 80, 100, 120", Duration::from_secs(2));
+        } else {
+            self.config.editor.rulers.clear();
+            self.set_status_flash("Rulers: Off", Duration::from_secs(2));
+        }
+    }
+
+    fn toggle_zen_mode(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        if self.zen_mode {
+            self.zen_saved_sidebar_visible = Some(self.editor_view.sidebar_visible());
+            self.zen_saved_terminal_visible = Some(self.terminal_visible);
+            self.config.ui.sidebar_visible = false;
+            self.editor_view
+                .set_sidebar(false, self.config.ui.sidebar_width);
+            self.terminal_visible = false;
+            self.editor_view
+                .set_terminal(false, self.config.terminal.height);
+            self.focus_target = FocusTarget::Editor;
+            self.set_status_flash("Zen mode: On (Ctrl+Alt+Z to exit)", Duration::from_secs(3));
+        } else {
+            if let Some(sb) = self.zen_saved_sidebar_visible.take() {
+                self.config.ui.sidebar_visible = sb;
+                self.editor_view
+                    .set_sidebar(sb, self.config.ui.sidebar_width);
+            }
+            if let Some(tv) = self.zen_saved_terminal_visible.take() {
+                self.terminal_visible = tv;
+                self.editor_view
+                    .set_terminal(tv, self.config.terminal.height);
+            }
+            self.set_status_flash("Zen mode: Off", Duration::from_secs(2));
+        }
+        let total_lines = self.active_doc().len_lines();
+        self.editor_view.set_zen_mode(self.zen_mode, total_lines);
+        self.clamp_all_pane_scrolls();
+        self.sync_terminal_pty_size();
     }
 
     fn focused_file_path(&self) -> Option<PathBuf> {
@@ -10827,7 +17872,10 @@ impl App {
                 .map(|row| row.path.clone()),
             FocusTarget::ProjectSearchResults => match self.sidebar_mode {
                 SidebarMode::Search => self.project_search.selected_path().map(Path::to_path_buf),
-                SidebarMode::Files | SidebarMode::Projects => self
+                SidebarMode::Files
+                | SidebarMode::Projects
+                | SidebarMode::Outline
+                | SidebarMode::SourceControl => self
                     .file_tree
                     .rows()
                     .get(self.file_tree.selected_index())
@@ -10843,11 +17891,7 @@ impl App {
                 .get(self.active_buffer_id())
                 .and_then(Document::path)
                 .map(Path::to_path_buf),
-            FocusTarget::Terminal
-            | FocusTarget::WorkspaceTerminal
-            | FocusTarget::ProjectSearchInput
-            | FocusTarget::Search
-            | FocusTarget::Palette => self
+            _ => self
                 .buffers
                 .get(self.active_buffer_id())
                 .and_then(Document::path)
@@ -10895,10 +17939,63 @@ impl App {
     }
 }
 
-impl ApplicationHandler<LumenEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+impl AppWindow {
+    fn new_detached(
+        doc: Document,
+        scroll_y: f32,
+        workspace_root: PathBuf,
+        lsp_proxy: EventLoopProxy<LumenEvent>,
+        focus_settings: bool,
+    ) -> Self {
+        let mut win = Self::new_with_options(
+            doc,
+            workspace_root,
+            lsp_proxy,
+            StartupOptions {
+                no_session: true,
+                extra_files: Vec::new(),
+                explicit_file_launch: true,
+                bench_exit_after_frame: false,
+                bench_log: None,
+                startup_instant: None,
+            },
+        );
+        if scroll_y.is_finite() && scroll_y > 0.0 {
+            let pane_rect = win.active_pane_rect();
+            let total_lines = win.active_doc().len_lines();
+            let fold_map = win.active_fold_map();
+            let clamped = win.editor_view.clamp_scroll_for_pane_with_folds(
+                scroll_y,
+                &pane_rect,
+                total_lines,
+                fold_map.as_ref(),
+            );
+            win.set_active_scroll_y(clamped);
+        }
+        if focus_settings {
+            win.open_settings_ui();
+        }
+        win
+    }
+
+    fn shutdown_all_resources(&mut self) {
+        self.save_session_if_enabled();
+        self.shutdown_terminal();
+        for kind in self.workspace_panes.values_mut() {
+            if let WorkspacePaneKind::Terminal(pane) = kind {
+                pane.session.kill();
+            }
+        }
+        self.shutdown_git_worker();
+        self.git_scm_worker.take();
+        self.file_watcher.take();
+        self.shutdown_search_worker();
+        self.shutdown_lsp();
+    }
+
+    fn create_os_window_and_renderer(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.renderer.is_some() {
-            return;
+            return true;
         }
 
         #[allow(unused_mut)]
@@ -10918,12 +18015,11 @@ impl ApplicationHandler<LumenEvent> for App {
             Ok(w) => Arc::new(w),
             Err(err) => {
                 eprintln!("lumen: failed to create window: {err}");
-                event_loop.exit();
-                return;
+                return false;
             }
         };
-        // UX-008: Enable OS IME composition / dead-key commits.
         window.set_ime_allowed(true);
+        self.window_id = Some(window.id());
 
         let saved_scroll = self.get_active_scroll_y();
         let size = window.inner_size();
@@ -10948,34 +18044,21 @@ impl ApplicationHandler<LumenEvent> for App {
                 self.renderer = Some(renderer);
                 self.update_window_title();
                 window.request_redraw();
+                true
             }
             Err(err) => {
                 eprintln!("lumen: GPU initialization failed: {err}");
-                event_loop.exit();
+                self.window_id = None;
+                false
             }
         }
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn handle_window_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
                 if self.request_quit() {
-                    self.save_session_if_enabled();
-                    self.shutdown_terminal();
-                    for kind in self.workspace_panes.values_mut() {
-                        if let WorkspacePaneKind::Terminal(pane) = kind {
-                            pane.session.kill();
-                        }
-                    }
-                    self.shutdown_git_worker();
-                    self.shutdown_search_worker();
-                    self.shutdown_lsp();
-                    event_loop.exit();
+                    self.close_requested = true;
                 } else {
                     self.request_redraw();
                 }
@@ -11083,7 +18166,13 @@ impl ApplicationHandler<LumenEvent> for App {
                 ..
             } => {
                 if self.handle_left_mouse_press() {
+                    if self.quit_requested {
+                        self.close_requested = true;
+                        return;
+                    }
                     self.request_redraw();
+                } else if self.quit_requested {
+                    self.close_requested = true;
                 }
             }
             WindowEvent::MouseInput {
@@ -11092,7 +18181,13 @@ impl ApplicationHandler<LumenEvent> for App {
                 ..
             } => {
                 if self.handle_left_mouse_release() {
+                    if self.quit_requested {
+                        self.close_requested = true;
+                        return;
+                    }
                     self.request_redraw();
+                } else if self.quit_requested {
+                    self.close_requested = true;
                 }
             }
             WindowEvent::MouseInput {
@@ -11165,17 +18260,7 @@ impl ApplicationHandler<LumenEvent> for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if self.handle_keyboard(&event) {
                     if self.quit_requested {
-                        self.save_session_if_enabled();
-                        self.shutdown_terminal();
-                        for kind in self.workspace_panes.values_mut() {
-                            if let WorkspacePaneKind::Terminal(pane) = kind {
-                                pane.session.kill();
-                            }
-                        }
-                        self.shutdown_git_worker();
-                        self.shutdown_search_worker();
-                        self.shutdown_lsp();
-                        event_loop.exit();
+                        self.close_requested = true;
                         return;
                     }
                     self.request_redraw();
@@ -11206,6 +18291,8 @@ impl ApplicationHandler<LumenEvent> for App {
 
                 let mut pane_rects = Vec::new();
                 let mut pane_tabs = Vec::new();
+                let mut pane_tab_metas = Vec::new();
+                let mut pane_tab_drag_visuals: Vec<Option<TabDragVisual>> = Vec::new();
                 let mut pane_docs = Vec::new();
                 let mut pane_selections: Vec<Vec<Selection>> = Vec::new();
                 let mut pane_primaries: Vec<usize> = Vec::new();
@@ -11214,9 +18301,17 @@ impl ApplicationHandler<LumenEvent> for App {
                 let mut pane_meta = Vec::new();
                 let mut pane_buffer_ids: Vec<u64> = Vec::new();
                 let mut pane_numbers: Vec<Option<usize>> = Vec::new();
+                let mut pane_fold_maps: Vec<Option<VisualLineMap>> = Vec::new();
+                let mut pane_enclosing_symbols: Vec<Vec<OutlineSymbol>> = Vec::new();
+                let mut pane_sticky_headers: Vec<Vec<StickyScrollHeader>> = Vec::new();
+                let mut pane_bookmark_keys: Vec<PathBuf> = Vec::new();
                 let mut choosers: Vec<ChooserRenderInput> = Vec::new();
+                let mut diff_panes: Vec<DiffPaneRenderInput<'_>> = Vec::new();
+                let mut settings_panes: Vec<SettingsPaneRenderInput<'_>> = Vec::new();
                 let mut ws_term_leaves: Vec<(usize, u64, [f32; 4])> = Vec::new();
                 let show_split_number = ws_leaves.len() > 1;
+                let snippet_ranges = self.snippet_highlight_ranges();
+                let inlay_hints_enabled = self.inlay_hints_enabled;
 
                 for (leaf_idx, leaf) in ws_leaves.iter().enumerate() {
                     match self.workspace_panes.get(&leaf.pane_id) {
@@ -11228,7 +18323,35 @@ impl ApplicationHandler<LumenEvent> for App {
                                 doc.len_lines(),
                                 tab_bar_override,
                             );
+                            let eff_pane_rect =
+                                self.effective_pane_rect_for_id(leaf.pane_id, &pane_rect);
+                            let fold_map = self.fold_map_for(buf_id, doc.len_lines());
                             let tabs = self.buffers.tab_infos_for(&pane.tabs, pane.active_tab);
+                            let tab_state = self
+                                .tab_states_by_pane
+                                .get(&leaf.pane_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            let tab_metas = pane.tab_metas_for(&self.buffers, &tab_state);
+                            let tab_drag_visual = if self.tab_drag_moved
+                                && let Some(ref drag) = self.tab_drag
+                                && drag.tab_id == leaf.pane_id
+                            {
+                                let (_, tabs_rect) = split_badge_partition(
+                                    pane_rect.tab_bar,
+                                    show_split_number.then_some(leaf_idx + 1),
+                                    metrics.scale_factor,
+                                );
+                                let t_layout = TabBarLayout::compute_meta_in_rect(
+                                    &tab_metas,
+                                    tabs_rect,
+                                    metrics.scale_factor,
+                                    self.config.ui.file_icons,
+                                );
+                                t_layout.compute_drag_visual(drag, tab_state.pinned.len())
+                            } else {
+                                None
+                            };
                             let diags = doc
                                 .path()
                                 .map(|p| self.lsp_ui.diagnostics_for_path(p))
@@ -11288,28 +18411,48 @@ impl ApplicationHandler<LumenEvent> for App {
                                     }
                                     None => (0.0, 0, None, vec![Selection::caret(0)], 0),
                                 };
-                                let clamped_scroll = self.editor_view.clamp_scroll_for_pane(
-                                    raw_scroll,
-                                    &pane_rect,
-                                    doc.len_lines(),
-                                );
+                                let clamped_scroll =
+                                    self.editor_view.clamp_scroll_for_pane_with_folds(
+                                        raw_scroll,
+                                        &eff_pane_rect,
+                                        doc.len_lines(),
+                                        fold_map.as_ref(),
+                                    );
                                 (clamped_scroll, raw_cursor, raw_anchor, sels, primary)
                             };
                             let show_search_highlights =
                                 self.search_overlay.is_open() && buf_id == active_buf_id;
+                            let enclosing =
+                                self.enclosing_symbols_for_pane(doc, buf_id, cursor_char);
+                            let sticky = self.sticky_headers_for_pane(
+                                doc,
+                                buf_id,
+                                scroll_y,
+                                fold_map.as_ref(),
+                            );
                             pane_rects.push(pane_rect);
                             pane_buffer_ids.push(buf_id.0);
                             pane_numbers.push(show_split_number.then_some(leaf_idx + 1));
                             pane_docs.push(doc);
                             pane_tabs.push(tabs);
+                            pane_tab_metas.push(tab_metas);
+                            pane_tab_drag_visuals.push(tab_drag_visual);
                             pane_selections.push(selections);
                             pane_primaries.push(primary_index);
                             pane_diags.push(diags);
                             pane_markers.push(markers);
+                            pane_fold_maps.push(fold_map);
+                            pane_enclosing_symbols.push(enclosing);
+                            pane_sticky_headers.push(sticky);
+                            pane_bookmark_keys.push(doc.path().map(normalize_path).unwrap_or_else(
+                                || PathBuf::from(format!("__untitled_{}", buf_id.0)),
+                            ));
                             let max_scroll_logical =
-                                self.editor_view.max_scroll_logical_for_height(
-                                    self.editor_view.editor_height_logical_for_pane(&pane_rect),
+                                self.editor_view.max_scroll_logical_for_height_with_folds(
+                                    self.editor_view
+                                        .editor_height_logical_for_pane(&eff_pane_rect),
                                     doc.len_lines(),
+                                    pane_fold_maps.last().and_then(Option::as_ref),
                                 );
                             let sb_hovered = self.editor_scrollbar_hover_pane == Some(leaf.pane_id);
                             let sb_dragging = self
@@ -11364,35 +18507,111 @@ impl ApplicationHandler<LumenEvent> for App {
                         Some(WorkspacePaneKind::Terminal(_)) => {
                             ws_term_leaves.push((leaf_idx + 1, leaf.pane_id, leaf.rect_px));
                         }
+                        Some(WorkspacePaneKind::Diff { state, .. }) => {
+                            diff_panes.push(DiffPaneRenderInput {
+                                pane_rect_px: leaf.rect_px,
+                                state,
+                                focused: focus_target == FocusTarget::DiffView
+                                    && leaf.pane_id == self.workspace_focused_pane_id,
+                            });
+                        }
+                        Some(WorkspacePaneKind::Settings { state, .. }) => {
+                            settings_panes.push(SettingsPaneRenderInput {
+                                pane_rect_px: leaf.rect_px,
+                                state,
+                                focused: focus_target == FocusTarget::Settings
+                                    && leaf.pane_id == self.workspace_focused_pane_id,
+                            });
+                        }
                         None => {}
                     }
                 }
 
                 let pane_count = pane_rects.len();
                 let show_diff_markers = self.config.git.diff_markers;
+                let show_breadcrumbs = self.config.ui.breadcrumbs && !self.zen_mode;
+                let show_sticky_scroll = self.config.ui.sticky_scroll;
+                let show_file_icons = self.config.ui.file_icons;
+                let indent_guides = self.config.editor.indent_guides;
+                let render_whitespace = self.config.editor.render_whitespace;
+                let tab_size = self.config.editor.tab_size.clamp(1, 16);
+                let rulers = self.config.editor.rulers.as_slice();
+                let pane_inline_blames: Vec<Option<String>> = (0..pane_count)
+                    .map(|idx| {
+                        let doc = pane_docs[idx];
+                        let cursor_line = doc.line_col().0;
+                        self.active_inline_blame_for_buffer(doc, cursor_line)
+                    })
+                    .collect();
+                let pane_conflicts: Vec<Vec<ConflictRegion>> = (0..pane_count)
+                    .map(|idx| Self::conflicts_for_doc(pane_docs[idx]))
+                    .collect();
                 let pane_inputs: Vec<PaneRenderInput<'_>> = (0..pane_count)
-                    .map(|idx| PaneRenderInput {
-                        doc: pane_docs[idx],
-                        tabs: &pane_tabs[idx],
-                        scroll_y: pane_meta[idx].0,
-                        cursor_char: pane_meta[idx].1,
-                        selection_anchor: pane_meta[idx].2,
-                        selections: &pane_selections[idx],
-                        primary_index: pane_primaries[idx],
-                        diagnostics: pane_diags[idx],
-                        diff_markers: pane_markers[idx],
-                        show_diff_markers,
-                        show_search_highlights: pane_meta[idx].3,
-                        is_active_pane: pane_meta[idx].4,
-                        pane_number: pane_numbers[idx],
-                        buffer_id: pane_buffer_ids[idx],
-                        max_scroll_logical: pane_meta[idx].5,
-                        scrollbar_hovered: pane_meta[idx].6,
-                        scrollbar_dragging: pane_meta[idx].7,
-                        scroll_x: pane_meta[idx].8,
-                        max_scroll_x_logical: pane_meta[idx].9,
-                        hscrollbar_hovered: pane_meta[idx].10,
-                        hscrollbar_dragging: pane_meta[idx].11,
+                    .map(|idx| {
+                        let buf_id = BufferId(pane_buffer_ids[idx]);
+                        let doc = pane_docs[idx];
+                        PaneRenderInput {
+                            doc,
+                            tabs: &pane_tabs[idx],
+                            tab_metas: &pane_tab_metas[idx],
+                            tab_drag_visual: pane_tab_drag_visuals[idx].as_ref(),
+                            scroll_y: pane_meta[idx].0,
+                            cursor_char: pane_meta[idx].1,
+                            selection_anchor: pane_meta[idx].2,
+                            selections: &pane_selections[idx],
+                            primary_index: pane_primaries[idx],
+                            diagnostics: pane_diags[idx],
+                            diff_markers: pane_markers[idx],
+                            show_diff_markers,
+                            show_search_highlights: pane_meta[idx].3,
+                            is_active_pane: pane_meta[idx].4,
+                            pane_number: pane_numbers[idx],
+                            buffer_id: pane_buffer_ids[idx],
+                            max_scroll_logical: pane_meta[idx].5,
+                            scrollbar_hovered: pane_meta[idx].6,
+                            scrollbar_dragging: pane_meta[idx].7,
+                            scroll_x: pane_meta[idx].8,
+                            max_scroll_x_logical: pane_meta[idx].9,
+                            hscrollbar_hovered: pane_meta[idx].10,
+                            hscrollbar_dragging: pane_meta[idx].11,
+                            fold_state: self.folds_by_buffer.get(&buf_id),
+                            fold_map: pane_fold_maps[idx].as_ref(),
+                            inlay_hints: if inlay_hints_enabled {
+                                self.inlay_hints_by_buffer
+                                    .get(&buf_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[])
+                            } else {
+                                &[]
+                            },
+                            document_highlights: self
+                                .document_highlights_by_buffer
+                                .get(&buf_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            semantic_tokens: self
+                                .semantic_tokens_by_buffer
+                                .get(&buf_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                            bookmarks: self.bookmarks.bookmarks_for(&pane_bookmark_keys[idx]),
+                            snippet_ranges: if pane_meta[idx].4 {
+                                &snippet_ranges
+                            } else {
+                                &[]
+                            },
+                            enclosing_symbols: pane_enclosing_symbols[idx].clone(),
+                            sticky_headers: pane_sticky_headers[idx].clone(),
+                            show_breadcrumbs,
+                            show_sticky_scroll,
+                            show_file_icons,
+                            indent_guides,
+                            render_whitespace,
+                            tab_size,
+                            rulers,
+                            inline_blame: pane_inline_blames[idx].as_deref(),
+                            conflicts: &pane_conflicts[idx],
+                        }
                     })
                     .collect();
 
@@ -11580,6 +18799,97 @@ impl ApplicationHandler<LumenEvent> for App {
                     )
                     .collect();
 
+                let active_outline_symbols = self
+                    .outline_symbols_by_buffer
+                    .get(&active_buf_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let inline_hunk_pane_idx = ws_leaves
+                    .iter()
+                    .position(|l| l.pane_id as usize == self.inline_hunk_diff.pane_id)
+                    .unwrap_or(0);
+                let branch_picker_items: Vec<(String, String, bool)> = self
+                    .branch_picker
+                    .as_ref()
+                    .map(|bp| {
+                        bp.filtered_branches()
+                            .into_iter()
+                            .map(|b| {
+                                (
+                                    b.name.clone(),
+                                    b.upstream.clone().unwrap_or_default(),
+                                    b.is_current,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let branch_picker_info =
+                    self.branch_picker
+                        .as_ref()
+                        .map(|bp| BranchPickerRenderInfo {
+                            title: "Switch Git Branch",
+                            query: &bp.query,
+                            placeholder: "Filter branches...",
+                            items: &branch_picker_items,
+                            selected: bp.selected,
+                        });
+                let action_input_info = self.action_input.as_ref().map(|ai| {
+                    let (title, placeholder, hint) = match &ai.mode {
+                        ActionInputMode::CreateBranch { .. } => (
+                            "Create Git Branch",
+                            "feature/branch-name",
+                            "Enter: create & checkout | Esc: cancel",
+                        ),
+                        ActionInputMode::NewFile { .. } => (
+                            "New File",
+                            "filename.rs",
+                            "Enter: create file | Esc: cancel",
+                        ),
+                        ActionInputMode::RenameTreePath { .. } => {
+                            ("Rename", "new-name", "Enter: rename | Esc: cancel")
+                        }
+                    };
+                    ActionInputRenderInfo {
+                        title,
+                        value: &ai.value,
+                        placeholder,
+                        hint,
+                        error: ai.error.as_deref(),
+                    }
+                });
+                let action_confirm_info =
+                    self.action_confirm
+                        .as_ref()
+                        .map(|ac| ActionConfirmRenderInfo {
+                            title: &ac.title,
+                            message: &ac.message,
+                            confirm_label: &ac.confirm_label,
+                            cancel_label: &ac.cancel_label,
+                        });
+                let render_aux = RenderAux {
+                    workspace_root: self.file_tree.root(),
+                    signature_help: &self.signature_help,
+                    peek_widget: &self.peek_widget,
+                    hierarchy_popup: &self.hierarchy_popup,
+                    bottom_panel_tab: self.bottom_panel_tab,
+                    problems_panel: &self.problems_panel,
+                    outline_panel: &self.outline_panel,
+                    outline_symbols: active_outline_symbols,
+                    zen_mode: self.zen_mode,
+                    scm_panel: Some(&self.scm_panel),
+                    inline_hunk_diff: Some((&self.inline_hunk_diff, inline_hunk_pane_idx)),
+                    git_tree_statuses: Some(&self.git_tree_statuses),
+                    file_tree_filter_active: self.file_tree_filter_active,
+                    tree_drop_target: self.tree_drop_target.as_deref(),
+                    show_file_icons: self.config.ui.file_icons,
+                    diff_panes: &diff_panes,
+                    settings_panes: &settings_panes,
+                    branch_picker: branch_picker_info,
+                    action_input: action_input_info,
+                    action_confirm: action_confirm_info,
+                };
+
                 match renderer.render(
                     &pane_inputs,
                     &metrics,
@@ -11615,6 +18925,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     &self.drag_overlay,
                     self.confirm_modal.as_ref(),
                     self.path_input.as_ref(),
+                    &render_aux,
                 ) {
                     RenderOutcome::Rendered => {
                         self.recovery_redraws = 0;
@@ -11635,11 +18946,7 @@ impl ApplicationHandler<LumenEvent> for App {
                                 }
                                 let _ = std::fs::write(log_path, format!("{line}\n"));
                             }
-                            self.shutdown_terminal();
-                            self.shutdown_git_worker();
-                            self.shutdown_search_worker();
-                            self.shutdown_lsp();
-                            event_loop.exit();
+                            self.close_requested = true;
                         }
                     }
                     RenderOutcome::SkippedZeroSize | RenderOutcome::SkippedOccludedOrTimeout => {}
@@ -11651,7 +18958,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     }
                     RenderOutcome::Fatal(err) => {
                         eprintln!("lumen: fatal render error: {err}");
-                        event_loop.exit();
+                        self.close_requested = true;
                     }
                 }
             }
@@ -11659,9 +18966,9 @@ impl ApplicationHandler<LumenEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: LumenEvent) {
+    fn handle_user_event(&mut self, event: WindowLumenEvent) {
         match event {
-            LumenEvent::Lsp {
+            WindowLumenEvent::Lsp {
                 kind,
                 session_id,
                 event: lsp_event,
@@ -11673,7 +18980,12 @@ impl ApplicationHandler<LumenEvent> for App {
                 LspEventAction::InitializedOpenCurrent => {
                     self.request_redraw();
                 }
+                LspEventAction::DiagnosticsUpdated => {
+                    self.sync_problems_panel_from_lsp();
+                    self.request_redraw();
+                }
                 LspEventAction::NoDefinitionFound => {
+                    self.pending_peek_definition = None;
                     self.set_status_flash("No definition found", Duration::from_secs(3));
                     self.request_redraw();
                 }
@@ -11682,31 +18994,11 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
                 LspEventAction::JumpToDefinition(loc) => {
-                    self.record_nav_origin();
-                    let same_file = self
-                        .active_doc()
-                        .path()
-                        .is_some_and(|cur| normalize_path(cur) == normalize_path(&loc.path));
-                    let opened = if same_file {
-                        true
-                    } else {
-                        self.open_document_path(&loc.path, false)
-                    };
-                    if opened {
-                        let (cursor_line, total_lines) = {
-                            let doc = self.active_doc_mut();
-                            doc.set_cursor_line_col(loc.line, loc.col);
-                            (doc.line_col().0, doc.len_lines())
-                        };
-                        let pane_rect = self.active_pane_rect();
-                        let centered = self.editor_view.center_on_line_in_pane(
-                            &pane_rect,
-                            cursor_line,
-                            total_lines,
-                        );
-                        self.set_active_scroll_y(centered);
-                        self.update_window_title();
+                    if self.pending_peek_definition.take().is_some() {
+                        self.open_peek_with_targets(PeekMode::Definition, vec![loc]);
                         self.request_redraw();
+                    } else {
+                        self.open_location_target(&loc);
                     }
                 }
                 LspEventAction::CompletionResult {
@@ -11908,8 +19200,350 @@ impl ApplicationHandler<LumenEvent> for App {
                         );
                     }
                 }
+                LspEventAction::ReferencesResult {
+                    request_id,
+                    targets,
+                    error,
+                } => {
+                    let is_peek = self
+                        .pending_peek_definition
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    let is_refs = self
+                        .pending_references
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    if is_peek {
+                        self.pending_peek_definition = None;
+                        if let Some(err) = error {
+                            self.set_error_flash(
+                                format!("Peek failed: {err}"),
+                                Duration::from_secs(4),
+                            );
+                        } else {
+                            self.open_peek_with_targets(PeekMode::Definition, targets);
+                        }
+                        self.request_redraw();
+                    } else if is_refs {
+                        self.pending_references = None;
+                        if let Some(err) = error {
+                            self.set_error_flash(
+                                format!("References failed: {err}"),
+                                Duration::from_secs(4),
+                            );
+                        } else {
+                            self.open_peek_with_targets(PeekMode::References, targets);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                LspEventAction::ImplementationResult {
+                    request_id,
+                    targets,
+                    error,
+                } => {
+                    if let Some(pending) = self.pending_implementation.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_implementation = None;
+                        if let Some(err) = error {
+                            self.set_error_flash(
+                                format!("Implementation lookup failed: {err}"),
+                                Duration::from_secs(4),
+                            );
+                        } else if targets.len() == 1 {
+                            self.open_location_target(&targets[0]);
+                        } else {
+                            self.open_peek_with_targets(PeekMode::Implementation, targets);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                LspEventAction::TypeDefinitionResult {
+                    request_id,
+                    targets,
+                    error,
+                } => {
+                    if let Some(pending) = self.pending_type_definition.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_type_definition = None;
+                        if let Some(err) = error {
+                            self.set_error_flash(
+                                format!("Type definition failed: {err}"),
+                                Duration::from_secs(4),
+                            );
+                        } else if targets.len() == 1 {
+                            self.open_location_target(&targets[0]);
+                        } else {
+                            self.open_peek_with_targets(PeekMode::TypeDefinition, targets);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                LspEventAction::WorkspaceSymbolsResult {
+                    request_id,
+                    symbols,
+                    error: _,
+                } => {
+                    if let Some(pos) = self
+                        .pending_workspace_symbols
+                        .iter()
+                        .position(|p| p.kind == kind && p.request_id == request_id)
+                    {
+                        let pending = self.pending_workspace_symbols.remove(pos);
+                        if pending.generation
+                            == self.workspace_symbols_generation.load(Ordering::Acquire)
+                        {
+                            self.workspace_symbols_acc.extend(symbols);
+                            if self.palette.is_open()
+                                && self.palette.mode() == PaletteMode::WorkspaceSymbols
+                            {
+                                self.palette
+                                    .set_workspace_symbols(self.workspace_symbols_acc.clone());
+                                if self.pending_workspace_symbols.is_empty() {
+                                    self.palette.set_workspace_symbols_loading(false);
+                                }
+                            }
+                            self.request_redraw();
+                        }
+                    }
+                }
+                LspEventAction::SignatureHelpResult {
+                    request_id,
+                    info,
+                    error: _,
+                } => {
+                    if let Some(pending) = self.pending_signature_help.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_signature_help = None;
+                        if pending.generation
+                            == self.signature_help_generation.load(Ordering::Acquire)
+                            && pending.buffer_id == self.active_buffer_id()
+                        {
+                            if let Some(sig_info) = info {
+                                let (line, col) = self.active_doc().line_col();
+                                let pane_id = self
+                                    .active_code_pane_id()
+                                    .unwrap_or(self.workspace_focused_pane_id)
+                                    as usize;
+                                self.signature_help.open(
+                                    pending.generation,
+                                    pending.buffer_id,
+                                    pane_id,
+                                    (line, col),
+                                    sig_info,
+                                );
+                            } else {
+                                self.signature_help.close();
+                            }
+                            self.request_redraw();
+                        }
+                    }
+                }
+                LspEventAction::InlayHintsResult {
+                    request_id,
+                    path: _,
+                    hints,
+                    error: _,
+                } => {
+                    if let Some(pending) = self.pending_inlay_hints.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_inlay_hints = None;
+                        if pending.generation == self.inlay_hints_generation.load(Ordering::Acquire)
+                            && self.buffers.contains(pending.buffer_id)
+                        {
+                            self.inlay_hints_by_buffer.insert(pending.buffer_id, hints);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                LspEventAction::DocumentHighlightResult {
+                    request_id,
+                    path: _,
+                    highlights,
+                    error: _,
+                } => {
+                    if let Some(pending) = self.pending_doc_highlight.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_doc_highlight = None;
+                        if pending.generation
+                            == self.doc_highlight_generation.load(Ordering::Acquire)
+                            && self.buffers.contains(pending.buffer_id)
+                        {
+                            self.document_highlights_by_buffer
+                                .insert(pending.buffer_id, highlights);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                LspEventAction::SemanticTokensResult {
+                    request_id,
+                    path: _,
+                    data,
+                    result_id: _,
+                    error: _,
+                } => {
+                    if let Some(pending) = self.pending_semantic_tokens.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_semantic_tokens = None;
+                        if pending.generation
+                            == self.semantic_tokens_generation.load(Ordering::Acquire)
+                            && let Some(doc) = self.buffers.get(pending.buffer_id)
+                            && let Some(legend) = self.lsp_manager.semantic_tokens_legend_for(kind)
+                        {
+                            let text = doc.rope().to_string();
+                            let encoding = self
+                                .lsp_manager
+                                .position_encoding_for(kind)
+                                .unwrap_or(PositionEncoding::Utf16);
+                            let spans =
+                                decode_semantic_tokens_data(&data, &text, legend, encoding);
+                            self.semantic_tokens_by_buffer
+                                .insert(pending.buffer_id, spans);
+                            self.request_redraw();
+                        }
+                    }
+                }
+                LspEventAction::CallHierarchyResult {
+                    request_id,
+                    items,
+                    error,
+                } => {
+                    let matched_prepare = self
+                        .pending_hierarchy_prepare
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    let matched_children = self
+                        .pending_hierarchy_children
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    let matched_dir = self
+                        .pending_hierarchy_dir_switch
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    if matched_prepare {
+                        self.pending_hierarchy_prepare = None;
+                        if let Some(err) = error {
+                            self.hierarchy_popup.set_error(err);
+                        } else {
+                            self.hierarchy_popup.open_with_roots(
+                                HierarchyKind::Call,
+                                HierarchyDirection::IncomingOrSupertypes,
+                                items,
+                            );
+                            if let HierarchyAction::RequestChildren { item, direction } =
+                                self.hierarchy_popup.toggle_expand_selected()
+                            {
+                                self.dispatch_hierarchy_children(item, direction);
+                            }
+                        }
+                        self.request_redraw();
+                    } else if matched_children || matched_dir {
+                        if matched_children {
+                            self.pending_hierarchy_children = None;
+                        }
+                        if matched_dir {
+                            self.pending_hierarchy_dir_switch = None;
+                        }
+                        if let Some(err) = error {
+                            self.hierarchy_popup.set_error(err);
+                        } else {
+                            self.hierarchy_popup.apply_children_response(items);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                LspEventAction::TypeHierarchyResult {
+                    request_id,
+                    items,
+                    error,
+                } => {
+                    let matched_prepare = self
+                        .pending_hierarchy_prepare
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    let matched_children = self
+                        .pending_hierarchy_children
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    let matched_dir = self
+                        .pending_hierarchy_dir_switch
+                        .as_ref()
+                        .is_some_and(|p| p.kind == kind && p.request_id == request_id);
+                    if matched_prepare {
+                        self.pending_hierarchy_prepare = None;
+                        if let Some(err) = error {
+                            self.hierarchy_popup.set_error(err);
+                        } else {
+                            self.hierarchy_popup.open_with_roots(
+                                HierarchyKind::Type,
+                                HierarchyDirection::IncomingOrSupertypes,
+                                items,
+                            );
+                            if let HierarchyAction::RequestChildren { item, direction } =
+                                self.hierarchy_popup.toggle_expand_selected()
+                            {
+                                self.dispatch_hierarchy_children(item, direction);
+                            }
+                        }
+                        self.request_redraw();
+                    } else if matched_children || matched_dir {
+                        if matched_children {
+                            self.pending_hierarchy_children = None;
+                        }
+                        if matched_dir {
+                            self.pending_hierarchy_dir_switch = None;
+                        }
+                        if let Some(err) = error {
+                            self.hierarchy_popup.set_error(err);
+                        } else {
+                            self.hierarchy_popup.apply_children_response(items);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                LspEventAction::OrganizeImportsResult {
+                    request_id,
+                    edits,
+                    error,
+                } => {
+                    if let Some(pending) = self.pending_organize_imports.clone()
+                        && pending.kind == kind
+                        && pending.request_id == request_id
+                    {
+                        self.pending_organize_imports = None;
+                        if let Some(err) = error {
+                            self.set_error_flash(
+                                format!("Organize imports failed: {err}"),
+                                Duration::from_secs(4),
+                            );
+                        } else if !edits.is_empty()
+                            && let Some(doc) = self.buffers.get_mut(pending.buffer_id)
+                        {
+                            let _ = doc.apply_batch_utf16_edits(edits);
+                            if pending.buffer_id == self.active_buffer_id() {
+                                self.sync_after_editor_change(true);
+                            }
+                            self.set_status_flash("Imports organized", Duration::from_secs(2));
+                        } else {
+                            self.set_status_flash("Imports already organized", Duration::from_secs(2));
+                        }
+                        self.request_redraw();
+                    }
+                }
             },
-            LumenEvent::CompletionResult {
+            WindowLumenEvent::CompletionResult {
                 generation,
                 buffer_id,
                 items,
@@ -11926,7 +19560,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
-            LumenEvent::HoverResult {
+            WindowLumenEvent::HoverResult {
                 generation,
                 buffer_id,
                 line,
@@ -11946,7 +19580,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     let _ = buffer_id;
                 }
             }
-            LumenEvent::CompletionDwell {
+            WindowLumenEvent::CompletionDwell {
                 generation,
                 kind,
                 path,
@@ -11977,7 +19611,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
-            LumenEvent::DragScrollTick => {
+            WindowLumenEvent::DragScrollTick => {
                 self.drag_scroll_active = false;
                 if self.mouse_dragging
                     && !self.palette.is_open()
@@ -11994,7 +19628,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     }
                 }
             }
-            LumenEvent::HoverDwell {
+            WindowLumenEvent::HoverDwell {
                 generation,
                 kind,
                 path,
@@ -12015,7 +19649,17 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_hover_now(generation, kind, path, buffer_id, pane_id, line, col);
                 }
             }
-            LumenEvent::PrepareRenameResult {
+            WindowLumenEvent::DocumentHighlightDwell {
+                generation,
+                kind,
+                path,
+                buffer_id,
+                line,
+                col,
+            } => {
+                self.handle_document_highlight_dwell(generation, kind, path, buffer_id, line, col);
+            }
+            WindowLumenEvent::PrepareRenameResult {
                 generation,
                 buffer_id,
                 range,
@@ -12037,7 +19681,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     let _ = buffer_id;
                 }
             }
-            LumenEvent::RenameResult {
+            WindowLumenEvent::RenameResult {
                 generation,
                 buffer_id,
                 new_name,
@@ -12056,7 +19700,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
-            LumenEvent::DocumentSymbolsResult {
+            WindowLumenEvent::DocumentSymbolsResult {
                 generation,
                 buffer_id,
                 symbols,
@@ -12066,7 +19710,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.apply_document_symbols_result(generation, buffer_id, symbols, error);
                 }
             }
-            LumenEvent::CodeActionsResult {
+            WindowLumenEvent::CodeActionsResult {
                 generation,
                 buffer_id,
                 actions,
@@ -12082,7 +19726,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
-            LumenEvent::CodeActionResolved {
+            WindowLumenEvent::CodeActionResolved {
                 generation,
                 buffer_id,
                 action,
@@ -12102,7 +19746,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     }
                 }
             }
-            LumenEvent::ExecuteCommandResult {
+            WindowLumenEvent::ExecuteCommandResult {
                 generation,
                 ok,
                 error,
@@ -12125,7 +19769,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
             }
-            LumenEvent::FormatResult {
+            WindowLumenEvent::FormatResult {
                 generation,
                 buffer_id,
                 doc_revision,
@@ -12146,7 +19790,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
-            LumenEvent::ProjectSearchProgress {
+            WindowLumenEvent::ProjectSearchProgress {
                 generation,
                 groups,
                 done,
@@ -12161,7 +19805,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
             }
-            LumenEvent::TerminalOutput => {
+            WindowLumenEvent::TerminalOutput => {
                 let has_ws_term = self
                     .workspace_panes
                     .values()
@@ -12170,7 +19814,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
             }
-            LumenEvent::TerminalExited { exit_code } => {
+            WindowLumenEvent::TerminalExited { exit_code } => {
                 let _ = exit_code;
                 let mut changed = false;
                 for pane in &mut self.terminal_panes {
@@ -12193,7 +19837,7 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
             }
-            LumenEvent::GitHeadLoaded {
+            WindowLumenEvent::GitHeadLoaded {
                 buffer_id,
                 path,
                 generation,
@@ -12205,26 +19849,172 @@ impl ApplicationHandler<LumenEvent> for App {
                     self.request_redraw();
                 }
             }
-            LumenEvent::PathPickerResult {
+            WindowLumenEvent::PathPickerResult {
                 mode,
                 path,
                 unavailable,
             } => {
                 if let Some(resolved) = path {
                     self.apply_path_input_result(mode, resolved);
+                    if self.quit_requested {
+                        self.close_requested = true;
+                    }
                 } else if unavailable {
                     self.open_path_inline_fallback(mode);
                 }
             }
+            WindowLumenEvent::GitWorkerResult { task_id, result } => {
+                if self.apply_git_worker_result(task_id, result) {
+                    self.request_redraw();
+                }
+            }
+            WindowLumenEvent::FileWatchEvents(events) => {
+                if self.handle_file_watch_events(events) {
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+}
+
+pub struct App {
+    windows: HashMap<AppWindowId, Box<AppWindow>>,
+    winit_to_app_id: HashMap<WindowId, AppWindowId>,
+    initial_window_id: Option<AppWindowId>,
+    event_proxy: Option<EventLoopProxy<LumenEvent>>,
+}
+
+impl App {
+    #[allow(dead_code)]
+    pub fn new(
+        doc: Document,
+        workspace_root: PathBuf,
+        lsp_proxy: EventLoopProxy<LumenEvent>,
+    ) -> Self {
+        Self::new_with_options(doc, workspace_root, lsp_proxy, StartupOptions::default())
+    }
+
+    pub fn new_with_options(
+        doc: Document,
+        workspace_root: PathBuf,
+        lsp_proxy: EventLoopProxy<LumenEvent>,
+        options: StartupOptions,
+    ) -> Self {
+        let initial = AppWindow::new_with_options(doc, workspace_root, lsp_proxy.clone(), options);
+        let initial_id = initial.app_window_id;
+        let mut windows = HashMap::new();
+        windows.insert(initial_id, Box::new(initial));
+        Self {
+            windows,
+            winit_to_app_id: HashMap::new(),
+            initial_window_id: Some(initial_id),
+            event_proxy: Some(lsp_proxy),
         }
     }
 
+    fn close_app_window(&mut self, app_id: AppWindowId, event_loop: &ActiveEventLoop) {
+        if let Some(mut win) = self.windows.remove(&app_id) {
+            if let Some(wid) = win.window_id {
+                self.winit_to_app_id.remove(&wid);
+            }
+            win.shutdown_all_resources();
+        }
+        if self.windows.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn drain_pending_spawns(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        let mut spawns = Vec::new();
+        for win in self.windows.values_mut() {
+            if !win.pending_spawns.is_empty() {
+                spawns.append(&mut win.pending_spawns);
+            }
+        }
+        for req in spawns {
+            let mut win = AppWindow::new_detached(
+                req.doc,
+                req.scroll_y,
+                req.workspace_root,
+                proxy.clone(),
+                req.focus_settings,
+            );
+            let app_id = win.app_window_id;
+            if win.create_os_window_and_renderer(event_loop) {
+                if let Some(wid) = win.window_id {
+                    self.winit_to_app_id.insert(wid, app_id);
+                }
+                self.windows.insert(app_id, Box::new(win));
+            } else {
+                win.shutdown_all_resources();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<LumenEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(initial_id) = self.initial_window_id {
+            let mut failed = false;
+            if let Some(win) = self.windows.get_mut(&initial_id)
+                && win.renderer.is_none()
+            {
+                if win.create_os_window_and_renderer(event_loop) {
+                    if let Some(wid) = win.window_id {
+                        self.winit_to_app_id.insert(wid, initial_id);
+                    }
+                } else {
+                    failed = true;
+                }
+            }
+            if failed {
+                self.close_app_window(initial_id, event_loop);
+                return;
+            }
+        }
+        self.drain_pending_spawns(event_loop);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(&app_id) = self.winit_to_app_id.get(&window_id) else {
+            return;
+        };
+        let mut should_close = false;
+        if let Some(win) = self.windows.get_mut(&app_id) {
+            win.handle_window_event(event);
+            should_close = win.close_requested;
+        }
+        if should_close {
+            self.close_app_window(app_id, event_loop);
+        }
+        self.drain_pending_spawns(event_loop);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LumenEvent) {
+        let (app_id, inner) = event.into_parts();
+        let mut should_close = false;
+        if let Some(win) = self.windows.get_mut(&app_id) {
+            win.handle_user_event(inner);
+            should_close = win.close_requested;
+        }
+        if should_close {
+            self.close_app_window(app_id, event_loop);
+        }
+        self.drain_pending_spawns(event_loop);
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.save_session_if_enabled();
-        self.shutdown_terminal();
-        self.shutdown_git_worker();
-        self.shutdown_search_worker();
-        self.shutdown_lsp();
+        for win in self.windows.values_mut() {
+            win.shutdown_all_resources();
+        }
     }
 }
 
@@ -12512,7 +20302,7 @@ fn detect_branch_for_doc_or_root(
 }
 
 #[cfg(test)]
-impl App {
+impl AppWindow {
     fn new_for_test(doc: Document, workspace_root: PathBuf) -> Self {
         Self::new_with_config(doc, workspace_root, LumenConfig::default(), None)
     }
@@ -12572,7 +20362,17 @@ impl App {
         let project_search =
             ProjectSearchPanelState::new(config.search.case_sensitive, config.search.use_regex);
         let lsp_manager = LspManager::with_config(config.lsp.clone());
+        let inlay_hints_enabled = config.lsp.inlay_hints;
+        let snippet_library = SnippetLibrary::load_default(Some(&workspace_root));
+
+        let git_blame_enabled = config.git.blame_inline;
+        let git_repo_root = discover_repo_root(&workspace_root).ok();
+
         let mut app = Self {
+            app_window_id: next_app_window_id(),
+            window_id: None,
+            close_requested: false,
+            pending_spawns: Vec::new(),
             buffers,
             workspace_tree,
             workspace_panes,
@@ -12652,6 +20452,50 @@ impl App {
             pending_resolve_action: None,
             pending_execute_command: None,
             pending_formatting: None,
+            folds_by_buffer: HashMap::new(),
+            snippet_library,
+            snippet_session: None,
+            signature_help: SignatureHelpState::new(),
+            signature_help_generation: Arc::new(AtomicU64::new(0)),
+            pending_signature_help: None,
+            inlay_hints_enabled,
+            inlay_hints_by_buffer: HashMap::new(),
+            inlay_hints_generation: Arc::new(AtomicU64::new(0)),
+            pending_inlay_hints: None,
+            document_highlights_by_buffer: HashMap::new(),
+            doc_highlight_generation: Arc::new(AtomicU64::new(0)),
+            pending_doc_highlight: None,
+            semantic_tokens_by_buffer: HashMap::new(),
+            semantic_tokens_generation: Arc::new(AtomicU64::new(0)),
+            pending_semantic_tokens: None,
+            peek_widget: PeekWidgetState::new(),
+            pending_references: None,
+            pending_implementation: None,
+            pending_type_definition: None,
+            pending_peek_definition: None,
+            hierarchy_popup: HierarchyPopupState::new(),
+            pending_hierarchy_prepare: None,
+            pending_hierarchy_children: None,
+            pending_hierarchy_dir_switch: None,
+            bottom_panel_tab: BottomPanelTab::Terminal,
+            problems_panel: ProblemsPanelState::new(),
+            pending_workspace_symbols: Vec::new(),
+            workspace_symbols_generation: Arc::new(AtomicU64::new(0)),
+            workspace_symbols_acc: Vec::new(),
+            last_workspace_symbols_query: None,
+            pending_organize_imports: None,
+            outline_panel: OutlinePanelState::new(),
+            outline_symbols_by_buffer: HashMap::new(),
+            tab_states_by_pane: HashMap::new(),
+            closed_tab_history: ClosedTabHistory::new(),
+            tab_drag: None,
+            tab_drag_moved: false,
+            last_sidebar_click: None,
+            bookmarks: BookmarkStore::new(),
+            last_line_count_by_buffer: HashMap::new(),
+            zen_mode: false,
+            zen_saved_sidebar_visible: None,
+            zen_saved_terminal_visible: None,
             goto_line_origin: None,
             palette_symbols_buffer: None,
             nav_history: NavigationHistory::new(),
@@ -12681,6 +20525,26 @@ impl App {
             next_git_generation: 0,
             git_latest_gen: Arc::new(Mutex::new(HashMap::new())),
             git_tx: None,
+            scm_panel: SourceControlPanelState::new(),
+            git_scm_worker: None,
+            pending_git_discards: HashMap::new(),
+            git_repo_root,
+            git_tree_statuses: HashMap::new(),
+            inline_hunk_diff: InlineHunkDiffState::default(),
+            git_blame_enabled,
+            git_blame_cache: HashMap::new(),
+            branch_picker: None,
+            action_input: None,
+            action_confirm: None,
+            file_watcher: None,
+            dirty_external_conflicts: Vec::new(),
+            recent_workspaces_store: RecentWorkspacesStore::default(),
+            file_tree_filter_active: false,
+            tree_drag_source: None,
+            tree_drag_start_y: 0.0,
+            tree_drag_active: false,
+            tree_drop_target: None,
+            settings_search_focused: false,
             modifiers: ModifiersState::empty(),
             renderer: None,
             recovery_redraws: 0,
@@ -12696,7 +20560,41 @@ impl App {
         app
     }
 
-    fn attach_test_search_worker(&mut self) -> mpsc::Receiver<LumenEvent> {
+    fn attach_test_event_channel(&mut self) -> mpsc::Receiver<WindowLumenEvent> {
+        let (ev_tx, ev_rx) = mpsc::channel();
+        self.event_sink = Some(SearchEventSink::Channel(ev_tx));
+        ev_rx
+    }
+
+    fn drain_test_events(
+        &mut self,
+        rx: &mpsc::Receiver<WindowLumenEvent>,
+        timeout: Duration,
+    ) -> usize {
+        let deadline = Instant::now() + timeout;
+        let mut count = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(20))) {
+                Ok(ev) => {
+                    self.handle_user_event(ev);
+                    count += 1;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if count > 0 {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        count
+    }
+
+    fn attach_test_search_worker(&mut self) -> mpsc::Receiver<WindowLumenEvent> {
         let (ev_tx, ev_rx) = mpsc::channel();
         let tx = spawn_project_search_worker(
             SearchEventSink::Channel(ev_tx),
@@ -12706,7 +20604,11 @@ impl App {
         ev_rx
     }
 
-    fn drain_test_search_events(&mut self, rx: &mpsc::Receiver<LumenEvent>, timeout: Duration) {
+    fn drain_test_search_events(
+        &mut self,
+        rx: &mpsc::Receiver<WindowLumenEvent>,
+        timeout: Duration,
+    ) {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -12714,7 +20616,7 @@ impl App {
                 break;
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
-                Ok(LumenEvent::ProjectSearchProgress {
+                Ok(WindowLumenEvent::ProjectSearchProgress {
                     generation,
                     groups,
                     done,
@@ -12728,23 +20630,7 @@ impl App {
                         break;
                     }
                 }
-                Ok(LumenEvent::Lsp { .. })
-                | Ok(LumenEvent::CompletionResult { .. })
-                | Ok(LumenEvent::HoverResult { .. })
-                | Ok(LumenEvent::CompletionDwell { .. })
-                | Ok(LumenEvent::HoverDwell { .. })
-                | Ok(LumenEvent::DragScrollTick)
-                | Ok(LumenEvent::PrepareRenameResult { .. })
-                | Ok(LumenEvent::RenameResult { .. })
-                | Ok(LumenEvent::DocumentSymbolsResult { .. })
-                | Ok(LumenEvent::CodeActionsResult { .. })
-                | Ok(LumenEvent::CodeActionResolved { .. })
-                | Ok(LumenEvent::ExecuteCommandResult { .. })
-                | Ok(LumenEvent::FormatResult { .. })
-                | Ok(LumenEvent::TerminalOutput)
-                | Ok(LumenEvent::TerminalExited { .. })
-                | Ok(LumenEvent::GitHeadLoaded { .. })
-                | Ok(LumenEvent::PathPickerResult { .. }) => {}
+                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     if !self.project_search.is_searching() {
                         break;
@@ -12752,6 +20638,95 @@ impl App {
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    fn new_headless_for_test(doc: Document, workspace_root: PathBuf) -> (Self, AppWindowId) {
+        let initial = AppWindow::new_for_test(doc, workspace_root);
+        let id = initial.app_window_id;
+        let mut windows = HashMap::new();
+        windows.insert(id, Box::new(initial));
+        (
+            Self {
+                windows,
+                winit_to_app_id: HashMap::new(),
+                initial_window_id: Some(id),
+                event_proxy: None,
+            },
+            id,
+        )
+    }
+
+    fn window_ids(&self) -> Vec<AppWindowId> {
+        let mut ids: Vec<AppWindowId> = self.windows.keys().copied().collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    }
+
+    fn window(&self, id: AppWindowId) -> Option<&AppWindow> {
+        self.windows.get(&id).map(Box::as_ref)
+    }
+
+    fn window_mut(&mut self, id: AppWindowId) -> Option<&mut AppWindow> {
+        self.windows.get_mut(&id).map(Box::as_mut)
+    }
+
+    fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    fn drain_pending_spawns_headless(&mut self) -> Vec<AppWindowId> {
+        let mut spawns = Vec::new();
+        for win in self.windows.values_mut() {
+            if !win.pending_spawns.is_empty() {
+                spawns.append(&mut win.pending_spawns);
+            }
+        }
+        let mut created = Vec::new();
+        for req in spawns {
+            let mut win = AppWindow::new_for_test(req.doc, req.workspace_root);
+            if req.scroll_y.is_finite() && req.scroll_y > 0.0 {
+                let pane_rect = win.active_pane_rect();
+                let total_lines = win.active_doc().len_lines();
+                let fold_map = win.active_fold_map();
+                let clamped = win.editor_view.clamp_scroll_for_pane_with_folds(
+                    req.scroll_y,
+                    &pane_rect,
+                    total_lines,
+                    fold_map.as_ref(),
+                );
+                win.set_active_scroll_y(clamped);
+            }
+            if req.focus_settings {
+                win.open_settings_ui();
+            }
+            let id = win.app_window_id;
+            self.windows.insert(id, Box::new(win));
+            created.push(id);
+        }
+        created
+    }
+
+    fn close_window_headless(&mut self, id: AppWindowId) -> bool {
+        if let Some(mut win) = self.windows.remove(&id) {
+            if let Some(wid) = win.window_id {
+                self.winit_to_app_id.remove(&wid);
+            }
+            win.shutdown_all_resources();
+        }
+        self.windows.is_empty()
+    }
+
+    fn route_event_headless(&mut self, event: LumenEvent) -> bool {
+        let (app_id, inner) = event.into_parts();
+        if let Some(win) = self.windows.get_mut(&app_id) {
+            win.handle_user_event(inner);
+            true
+        } else {
+            false
         }
     }
 }
@@ -12785,13 +20760,13 @@ mod tests {
         Key::Character(ch.into())
     }
 
-    fn send_key(app: &mut App, mods: ModifiersState, key: Key, text: Option<&str>) -> bool {
+    fn send_key(app: &mut AppWindow, mods: ModifiersState, key: Key, text: Option<&str>) -> bool {
         app.modifiers = mods;
         app.handle_key_input(ElementState::Pressed, &key, text)
     }
 
     fn send_key_with_physical(
-        app: &mut App,
+        app: &mut AppWindow,
         mods: ModifiersState,
         key: Key,
         physical: Option<PhysicalKey>,
@@ -12920,7 +20895,7 @@ mod tests {
         std::fs::write(&path_b, &long_b).unwrap();
 
         let doc_a = Document::open_file(&path_a).unwrap();
-        let mut app = App::new_for_test(doc_a, base.clone());
+        let mut app = AppWindow::new_for_test(doc_a, base.clone());
         assert_eq!(app.git_branch.as_deref(), Some("feat/ui-m4"));
         assert_eq!(app.buffers.len(), 1);
 
@@ -12992,7 +20967,7 @@ mod tests {
         std::fs::write(&file_b, "fn b() {}\n").unwrap();
 
         let doc_a = Document::open_file(&file_a).unwrap();
-        let mut app = App::new_for_test(doc_a, base.clone());
+        let mut app = AppWindow::new_for_test(doc_a, base.clone());
         assert!(app.open_document_path(&file_b, true));
         let tab_b_id = app.active_buffer_id();
         app.test_active_pane_mut().view_states.insert(
@@ -13080,7 +21055,7 @@ mod tests {
         std::fs::write(&file_a, &long_text).unwrap();
 
         let doc_a = Document::open_file(&file_a).unwrap();
-        let mut app = App::new_for_test(doc_a, base.clone());
+        let mut app = AppWindow::new_for_test(doc_a, base.clone());
         let active_id = app.active_buffer_id();
 
         app.editor_view
@@ -13107,7 +21082,7 @@ mod tests {
         std::fs::write(&file_b, "[package]\n").unwrap();
         let cfg_path = base.join("lumen/config.toml");
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::open_file(&file_b).unwrap(),
             base.clone(),
             LumenConfig::default(),
@@ -13180,7 +21155,7 @@ mod tests {
         std::fs::write(&cfg_path, broken_toml).unwrap();
         let (fallback_cfg, warn) = lumen_core::load_config_from_path(&cfg_path);
         assert!(warn.is_some());
-        let mut broken_app = App::new_with_config_and_path(
+        let mut broken_app = AppWindow::new_with_config_and_path(
             Document::open_file(&file_b).unwrap(),
             base.clone(),
             fallback_cfg,
@@ -13213,7 +21188,8 @@ mod tests {
         std::fs::write(&nested_file, "fn inner() {}\n").unwrap();
         std::fs::write(&root_file, "fn root() {}\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&root_file).unwrap(), base.clone());
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&root_file).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
 
         // Focus sidebar with Ctrl+Shift+E.
@@ -13226,7 +21202,8 @@ mod tests {
         assert_eq!(app.focus_target, FocusTarget::SidebarFiles);
         assert_eq!(app.file_tree.selected_row().unwrap().name, "alpha_dir");
 
-        // Typing text, Backspace, Delete, Ctrl+A, F12 while Sidebar is focused MUST NOT mutate or select Editor!
+        // Typing text, Backspace, Ctrl+A, F12 while Sidebar is focused MUST NOT mutate or select Editor!
+        // Delete triggers FileDeleteInTree confirmation (still leaving Editor unmodified).
         let before_text = app.active_doc().text();
         assert!(!send_key(
             &mut app,
@@ -13240,12 +21217,20 @@ mod tests {
             Key::Named(NamedKey::Backspace),
             None
         ));
-        assert!(!send_key(
+        assert!(send_key(
             &mut app,
             ModifiersState::empty(),
             Key::Named(NamedKey::Delete),
             None
         ));
+        assert!(app.action_confirm.is_some());
+        assert!(send_key(
+            &mut app,
+            ModifiersState::empty(),
+            Key::Named(NamedKey::Escape),
+            None
+        ));
+        assert!(app.action_confirm.is_none());
         assert!(!send_key(
             &mut app,
             ModifiersState::CONTROL,
@@ -13350,7 +21335,7 @@ mod tests {
         let work_file = base.join("work.rs");
         std::fs::write(&work_file, "fn main() {}\n").unwrap();
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::open_file(&work_file).unwrap(),
             base.clone(),
             LumenConfig::default(),
@@ -13584,7 +21569,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut app = App::new_with_config(Document::new(), base.clone(), cfg, None);
+        let mut app = AppWindow::new_with_config(Document::new(), base.clone(), cfg, None);
         app.editor_view.resize(1280, 720, 1.0, 1);
         let ev_rx = app.attach_test_search_worker();
 
@@ -13721,7 +21706,7 @@ mod tests {
         std::fs::write(&file_a, &text_a).unwrap();
         std::fs::write(&file_b, "fn other() {}\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view
             .resize(1200, 720, 1.0, app.active_doc().len_lines());
 
@@ -13919,7 +21904,7 @@ mod tests {
         std::fs::write(&file_a, "alpha_match\nalpha_match\nalpha_match\n").unwrap();
         std::fs::write(&file_b, "beta_only\n").unwrap();
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::open_file(&file_a).unwrap(),
             base.clone(),
             LumenConfig::default(),
@@ -13958,10 +21943,10 @@ mod tests {
 
         // Sidebar switcher click switches Search -> Files -> Search.
         let m = app.current_layout_metrics();
-        let sw = SidebarModeSwitcherLayout::compute(&m, app.sidebar_mode).unwrap();
+        let sw = SidebarModeSwitcherLayoutV2::compute(&m, app.sidebar_mode).unwrap();
         app.handle_cursor_moved(
-            (sw.files_tab_rect_px[0] + 10.0) as f64,
-            (sw.files_tab_rect_px[1] + 10.0) as f64,
+            (sw.tab_rects_px[0][0] + 10.0) as f64,
+            (sw.tab_rects_px[0][1] + 10.0) as f64,
         );
         assert!(app.handle_left_mouse_press());
         assert_eq!(app.sidebar_mode, SidebarMode::Files);
@@ -14022,7 +22007,7 @@ mod tests {
         let file = base.join("short_in_full_tall_in_split.rs");
         std::fs::write(&file, &text).unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file).unwrap(), base.clone());
         let total_lines = app.active_doc().len_lines();
         app.editor_view.resize(1280, 720, 1.0, total_lines);
         assert_eq!(app.editor_view.max_scroll_logical(total_lines), 0.0);
@@ -14094,8 +22079,12 @@ mod tests {
 
         let mut cfg = LumenConfig::default();
         cfg.terminal.auto_start = false;
-        let mut app =
-            App::new_with_config(Document::open_file(&file).unwrap(), base.clone(), cfg, None);
+        let mut app = AppWindow::new_with_config(
+            Document::open_file(&file).unwrap(),
+            base.clone(),
+            cfg,
+            None,
+        );
         app.editor_view.resize(1280, 720, 1.0, 1);
 
         assert!(app.terminal_panes.is_empty());
@@ -14157,7 +22146,7 @@ mod tests {
         // 1. Spawn failure flashes error and never traps focus in Terminal.
         let mut bad_cfg = LumenConfig::default();
         bad_cfg.terminal.shell = "/nonexistent_lumen_shell_binary_m8_test".to_string();
-        let mut bad_app = App::new_with_config(
+        let mut bad_app = AppWindow::new_with_config(
             Document::open_file(&file).unwrap(),
             base.clone(),
             bad_cfg,
@@ -14181,7 +22170,7 @@ mod tests {
         );
 
         // 2. Active Terminal focus isolates Ctrl+B / Ctrl+S / Ctrl+F / Ctrl+W / Ctrl+P / Ctrl+Shift+C.
-        let mut app = App::new_with_config(
+        let mut app = AppWindow::new_with_config(
             Document::open_file(&file).unwrap(),
             base.clone(),
             LumenConfig::default(),
@@ -14279,7 +22268,7 @@ mod tests {
         let cfg_path = base.join("lumen/config.toml");
         std::fs::write(&file, "fn main() {}\n").unwrap();
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::open_file(&file).unwrap(),
             base.clone(),
             LumenConfig::default(),
@@ -14347,7 +22336,7 @@ mod tests {
         std::fs::write(&file_a, "line0\nline1_mod\nline2\nline4_add\n").unwrap();
         std::fs::write(&file_b, "other\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 4);
         let buf_a = app.active_buffer_id();
 
@@ -14469,7 +22458,7 @@ mod tests {
         std::fs::write(&file_a, &lines_a).unwrap();
         std::fs::write(&file_b, &lines_b).unwrap();
 
-        let mut app = App::new_for_test(Document::new(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::new(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 100);
         let state = SessionState::new(
             base.clone(),
@@ -14606,7 +22595,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
 
         let initial = "// Ελληνικά 🦀\nlet x = fo;\n";
-        let mut app = App::new_for_test(
+        let mut app = AppWindow::new_for_test(
             Document::from_text_with_language(initial, Language::Rust),
             base.clone(),
         );
@@ -14648,7 +22637,7 @@ mod tests {
         );
 
         // Fallback without textEditRange replaces the word prefix including PHP `$`.
-        let mut php_app = App::new_for_test(
+        let mut php_app = AppWindow::new_for_test(
             Document::from_text_with_language("$va", Language::Php),
             base.clone(),
         );
@@ -14691,7 +22680,7 @@ mod tests {
         std::fs::write(&file_b, &content).unwrap();
         std::fs::write(&file_c, &content).unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 80);
         app.active_doc_mut().set_cursor_line_col(2, 1);
         app.record_nav_origin();
@@ -14766,7 +22755,7 @@ mod tests {
         let file = base.join("main.rs");
         let content: String = (0..100).map(|i| format!("line {i}\n")).collect();
         std::fs::write(&file, &content).unwrap();
-        let mut app = App::new_for_test(Document::open_file(&file).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 100);
         assert_eq!(app.active_doc().line_col(), (0, 0));
 
@@ -14836,7 +22825,8 @@ mod tests {
         std::fs::write(&open_file, open_initial).unwrap();
         std::fs::write(&closed_file, closed_initial).unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&open_file).unwrap(), base.clone());
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&open_file).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 4);
         let edits = vec![
             Utf16TextEdit::new(1, 4, 1, 7, "bar"),
@@ -14895,7 +22885,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let file = base.join("main.txt");
         std::fs::write(&file, "foo foo foo").unwrap();
-        let mut app = App::new_for_test(Document::open_file(&file).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
         app.active_doc_mut().set_cursor_char(0, false);
 
@@ -14948,7 +22938,7 @@ mod tests {
         let multi_file = base.join("multi.txt");
         std::fs::write(&multi_file, "abc\ndef\nghi").unwrap();
         let mut vertical_app =
-            App::new_for_test(Document::open_file(&multi_file).unwrap(), base.clone());
+            AppWindow::new_for_test(Document::open_file(&multi_file).unwrap(), base.clone());
         vertical_app.editor_view.resize(1280, 720, 1.0, 3);
         vertical_app.active_doc_mut().set_cursor_line_col(0, 0);
         assert!(send_key(
@@ -14968,7 +22958,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let file = base.join("main.rs");
         std::fs::write(&file, "fn main(){ }").unwrap();
-        let mut app = App::new_for_test(Document::open_file(&file).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
         let buf_id = app.active_buffer_id();
         let original = app.active_doc().text();
@@ -15024,7 +23014,7 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cfg_path = base.join("config.toml");
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::from_text("hello\n"),
             base.clone(),
             LumenConfig::default(),
@@ -15076,7 +23066,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
-        let app = App::new_with_config(
+        let app = AppWindow::new_with_config(
             Document::from_text("foo foo\n"),
             base.clone(),
             LumenConfig::default(),
@@ -15103,7 +23093,7 @@ mod tests {
         let cfg_path = base.join("config.toml");
         let kb_path = lumen_core::resolve_keybindings_path_for_config(&cfg_path);
 
-        let mut app = App::new_with_config_and_path(
+        let mut app = AppWindow::new_with_config_and_path(
             Document::from_text("hello\n"),
             base.clone(),
             LumenConfig::default(),
@@ -15149,7 +23139,7 @@ command = "does.not.exist"
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
-        let mut app = App::new_for_test(Document::from_text("hello\n"), base.clone());
+        let mut app = AppWindow::new_for_test(Document::from_text("hello\n"), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
         assert_eq!(app.focus_target, FocusTarget::Editor);
         assert!(!app.terminal_visible);
@@ -15192,7 +23182,7 @@ command = "does.not.exist"
         assert!(saved_term.visible);
         assert!(saved_term.focused);
 
-        let mut app2 = App::new_for_test(Document::from_text("hello\n"), base.clone());
+        let mut app2 = AppWindow::new_for_test(Document::from_text("hello\n"), base.clone());
         app2.editor_view.resize(1280, 720, 1.0, 1);
         app2.apply_session_state(saved);
         assert!(app2.terminal_visible);
@@ -15216,10 +23206,10 @@ command = "does.not.exist"
         std::fs::write(&file_a, "fn a() {}\n").unwrap();
         std::fs::write(&file_b, "fn b() {}\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
         let pane_a_id = app.workspace_focused_pane_id;
-        let leaf_count = |app: &App| {
+        let leaf_count = |app: &AppWindow| {
             let mut ids = Vec::new();
             app.workspace_tree.leaf_ids(&mut ids);
             ids.len()
@@ -15447,7 +23437,7 @@ command = "does.not.exist"
 
     #[test]
     fn f11_toggles_window_fullscreen() {
-        let mut app = App::new_for_test(Document::new(), std::env::temp_dir());
+        let mut app = AppWindow::new_for_test(Document::new(), std::env::temp_dir());
         assert!(!app.window_fullscreen);
 
         // Press F11 in editor context -> enters fullscreen.
@@ -15487,7 +23477,7 @@ command = "does.not.exist"
         std::fs::write(&file_b, "beta").unwrap();
 
         let doc = Document::open_file(&file_a).unwrap();
-        let mut app = App::new_for_test(doc, base.clone());
+        let mut app = AppWindow::new_for_test(doc, base.clone());
         let ctrl_l =
             lumen_core::KeyChord::new(true, false, false, false, lumen_core::KeyToken::Char('l'));
 
@@ -15574,7 +23564,7 @@ command = "does.not.exist"
         std::fs::write(&file_b, "fn b() {}\n").unwrap();
         std::fs::write(&file_c, "fn c() {}\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
 
         // Split and select Code -> starts with a single empty untitled tab.
@@ -15639,7 +23629,7 @@ command = "does.not.exist"
         let file_a = base.join("a.rs");
         std::fs::write(&file_a, "fn a() {}\n").unwrap();
 
-        let mut app = App::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), base.clone());
         app.editor_view.resize(1280, 720, 1.0, 1);
 
         // Create a 3-pane recursive split: Vertical(Code[1], Horizontal(Chooser[2], Chooser[3])).
@@ -15669,7 +23659,7 @@ command = "does.not.exist"
         assert_eq!(saved.focused_pane_id, Some(pane_3 as usize));
 
         // Restore into a fresh app instance (simulating switching away and back).
-        let mut restored = App::new_for_test(Document::new(), base.clone());
+        let mut restored = AppWindow::new_for_test(Document::new(), base.clone());
         restored.apply_session_state(saved);
 
         let mut leaf_ids = Vec::new();
@@ -15724,11 +23714,11 @@ command = "does.not.exist"
             std::env::temp_dir().join(format!("lumen_session_chooser_only_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&base);
 
-        let mut app = App::new_for_test(Document::new(), base.clone());
+        let mut app = AppWindow::new_for_test(Document::new(), base.clone());
         app.show_initial_chooser();
         let saved = app.build_session_state(&base);
 
-        let mut restored = App::new_for_test(Document::new(), base.clone());
+        let mut restored = AppWindow::new_for_test(Document::new(), base.clone());
         restored.apply_session_state(saved);
 
         assert!(matches!(
@@ -15746,5 +23736,1278 @@ command = "does.not.exist"
         let _ = restored.active_buffer_id();
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct AppTestTempDir {
+        path: PathBuf,
+    }
+
+    impl AppTestTempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("lumen_app_m6_{prefix}_{}_{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for AppTestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn m6_s1_app_editing_comments_replace_folding_eol_encoding_and_snippets() {
+        let dir = AppTestTempDir::new("s1");
+        let file_a = dir.path.join("main.rs");
+        let initial = "fn alpha() {\n    let foo_bar = 1;\n    let foo = 2;\n    let x = foo;\n}\n";
+        std::fs::write(&file_a, initial).unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 10);
+
+        // Shifted / physical-key chord fallbacks in winit_key_to_chord.
+        let chord_brace_l = winit_key_to_chord(
+            &key_char("{"),
+            None,
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        )
+        .unwrap();
+        assert_eq!(chord_brace_l.key, lumen_core::KeyToken::Char('['));
+        let chord_q = winit_key_to_chord(&key_char("?"), None, ModifiersState::CONTROL).unwrap();
+        assert_eq!(chord_q.key, lumen_core::KeyToken::Char('/'));
+
+        // Ctrl+Shift+[ in Editor toggles fold; in Terminal focuses prev pane (no conflict).
+        assert_eq!(
+            app.keymap
+                .lookup(chord_brace_l, lumen_core::KeyContext::Editor),
+            Some(CommandId::EditToggleFold)
+        );
+        assert_ne!(
+            app.keymap
+                .lookup(chord_brace_l, lumen_core::KeyContext::Terminal),
+            Some(CommandId::EditToggleFold)
+        );
+
+        // Line comment & block comment commands.
+        app.active_doc_mut().set_cursor_line_col(1, 4);
+        app.execute_command(CommandId::EditToggleLineComment);
+        assert!(app.active_doc().line_str(1).unwrap().contains("//"));
+        app.execute_command(CommandId::EditToggleLineComment);
+        assert_eq!(app.active_doc().text(), initial);
+
+        // In-file Replace (Ctrl+H) with whole-word toggle.
+        app.execute_command(CommandId::EditReplaceInFile);
+        assert!(app.search_overlay.is_open());
+        assert!(app.search_overlay.is_replace_mode());
+        let active_buf = app.active_buffer_id();
+        let _ = app
+            .search_overlay
+            .toggle_whole_word(app.buffers.get(active_buf).unwrap());
+        let _ = app
+            .search_overlay
+            .handle_text("foo", app.buffers.get(active_buf).unwrap());
+        assert_eq!(app.search_overlay.matches().len(), 2); // `foo` on lines 2 & 3, not `foo_bar`.
+        app.search_overlay.set_replace_query("baz");
+        let replaced = app
+            .search_overlay
+            .replace_all(app.buffers.get_mut(active_buf).unwrap());
+        assert_eq!(replaced, 2);
+        assert!(app.active_doc().text().contains("let baz = 2;"));
+        assert!(app.active_doc().text().contains("let foo_bar = 1;"));
+        app.search_overlay.close();
+
+        // Folding: fold function at line 0, verify visual_line_count shrinks, then unfold.
+        app.active_doc_mut().set_cursor_line_col(0, 0);
+        app.execute_command(CommandId::EditToggleFold);
+        assert!(app.active_fold_map().is_some());
+        assert!(app.active_fold_map().unwrap().visual_line_count() < app.active_doc().len_lines());
+        app.execute_command(CommandId::EditUnfoldAll);
+        assert!(app.active_fold_map().is_none());
+
+        // Project Search & Replace (Ctrl+Shift+H) diff preview & apply.
+        app.execute_command(CommandId::SearchReplaceInProject);
+        assert_eq!(app.sidebar_mode, SidebarMode::Search);
+        assert!(app.project_search.is_replace_mode());
+        let _ = app.project_search.handle_text("alpha");
+        let _ = app.project_search.set_replace_query("beta");
+        app.refresh_project_replace_preview();
+        assert!(app.project_search.replace_plan().is_some());
+        assert_eq!(
+            app.project_search
+                .replace_plan()
+                .unwrap()
+                .total_replacements,
+            1
+        );
+        app.apply_project_replace_action(None);
+        assert!(
+            std::fs::read_to_string(&file_a)
+                .unwrap()
+                .contains("fn beta()")
+        );
+
+        // Auto-pair selection wrap + non-mutating closing delimiter skip.
+        app.focus_target = FocusTarget::Editor;
+        app.active_doc_mut()
+            .set_selections_clamped(&[Selection::new(0, 2)], 0);
+        assert!(app.handle_key_input(ElementState::Pressed, &key_char("("), Some("(")));
+        assert!(app.active_doc().text().starts_with("(fn)"));
+        assert!(app.active_doc_mut().undo());
+
+        // EOL toggle & trim trailing whitespace on save.
+        app.execute_command(CommandId::EditorToggleLineEnding);
+        assert_eq!(app.active_doc().line_ending(), lumen_core::LineEnding::CrLf);
+        let line0_len = app.active_doc().line_len_chars(0);
+        app.active_doc_mut().set_cursor_line_col(0, line0_len);
+        app.active_doc_mut().insert_str("   ");
+        app.config.editor.trim_trailing_whitespace_on_save = true;
+        let bid = app.active_buffer_id();
+        app.save_buffer_with_note(bid, None);
+        assert!(!app.active_doc().line_str(0).unwrap().ends_with(' '));
+
+        // Snippet session Tab / Shift+Tab / Esc navigation.
+        let mut sdoc = Document::from_text_with_language("", Language::Rust);
+        let sess = SnippetSession::start(&mut sdoc, "fn ${1:name}(${2:arg}) { $0 }").unwrap();
+        *app.active_doc_mut() = sdoc;
+        app.snippet_session = Some(sess);
+        assert_eq!(app.active_doc().selected_text().as_deref(), Some("name"));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Tab), None));
+        assert_eq!(app.active_doc().selected_text().as_deref(), Some("arg"));
+        app.modifiers = ModifiersState::SHIFT;
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Tab), None));
+        app.modifiers = ModifiersState::empty();
+        assert_eq!(app.active_doc().selected_text().as_deref(), Some("name"));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Escape), None));
+        assert!(app.snippet_session.is_none());
+    }
+
+    #[test]
+    fn m6_s2_app_lsp_peek_hierarchy_problems_inlay_and_workspace_symbols() {
+        let dir = AppTestTempDir::new("s2");
+        let file_a = dir.path.join("a.rs");
+        let file_b = dir.path.join("b.rs");
+        std::fs::write(
+            &file_a,
+            "fn one() {\n    let val = 1;\n    let res = val;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(&file_b, "fn two() {}\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 10);
+        let buf_a = app.active_buffer_id();
+
+        // Multi-target References opens Peek widget; Up/Down/Enter jumps to selected target.
+        app.open_peek_with_targets(
+            PeekMode::References,
+            vec![
+                LocationTarget {
+                    path: file_a.clone(),
+                    line: 1,
+                    col: 8,
+                },
+                LocationTarget {
+                    path: file_b.clone(),
+                    line: 0,
+                    col: 3,
+                },
+            ],
+        );
+        assert!(app.peek_widget.is_visible());
+        assert!(app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::ArrowDown),
+            None
+        ));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
+        assert!(!app.peek_widget.is_visible());
+        assert_eq!(app.active_doc().path().unwrap(), file_b.as_path());
+
+        // Problems panel toggle + diagnostic jump.
+        app.lsp_ui
+            .kind_state_mut(LspServerKind::Rust)
+            .diagnostic_store
+            .replace_for_path(
+                &file_a,
+                vec![lumen_core::DiagnosticItem {
+                    line: 2,
+                    col_start: 8,
+                    col_end: 11,
+                    severity: lumen_core::DiagnosticSeverity::Error,
+                    message: "bad val".to_string(),
+                }],
+            );
+        app.sync_problems_panel_from_lsp();
+        app.execute_command(CommandId::ViewToggleProblemsPanel);
+        assert!(app.terminal_visible);
+        assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+        assert_eq!(app.focus_target, FocusTarget::ProblemsPanel);
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
+        assert_eq!(app.active_doc().path().unwrap(), file_a.as_path());
+        assert_eq!(app.active_doc().line_col(), (2, 8));
+
+        // Inlay hints shift caret_rect_px_for_pane & toggle cleanly.
+        app.inlay_hints_by_buffer.insert(
+            buf_a,
+            vec![InlayHintItem {
+                line: 1,
+                col_utf16: 11,
+                label: ": i32".to_string(),
+                kind: lumen_core::semantic_tokens::InlayHintKind::Type,
+                padding_left: false,
+                padding_right: true,
+            }],
+        );
+        let caret_on = app.caret_rect_px_for_pane(0, 1, 14).unwrap();
+        app.execute_command(CommandId::LspToggleInlayHints);
+        assert!(!app.inlay_hints_enabled);
+        let caret_off = app.caret_rect_px_for_pane(0, 1, 14).unwrap();
+        assert!(caret_on[0] > caret_off[0]);
+
+        // Workspace symbols (# prefix / Ctrl+T) preserves results on ArrowDown.
+        app.execute_command(CommandId::LspWorkspaceSymbols);
+        assert!(app.palette.is_open());
+        assert_eq!(app.palette.mode(), PaletteMode::WorkspaceSymbols);
+        app.palette.set_workspace_symbols(vec![
+            lumen_lsp::WorkspaceSymbolItem {
+                name: "one".to_string(),
+                kind_tag: "fn",
+                container_name: None,
+                target: LocationTarget {
+                    path: file_a.clone(),
+                    line: 0,
+                    col: 3,
+                },
+            },
+            lumen_lsp::WorkspaceSymbolItem {
+                name: "two".to_string(),
+                kind_tag: "fn",
+                container_name: None,
+                target: LocationTarget {
+                    path: file_b.clone(),
+                    line: 0,
+                    col: 3,
+                },
+            },
+        ]);
+        app.palette.set_workspace_symbols_loading(false);
+        assert!(app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::ArrowDown),
+            None
+        ));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
+        assert_eq!(app.active_doc().path().unwrap(), file_b.as_path());
+
+        // Hierarchy popup navigation & direction switch.
+        app.hierarchy_popup.open_with_roots(
+            HierarchyKind::Call,
+            HierarchyDirection::IncomingOrSupertypes,
+            vec![
+                lumen_lsp::HierarchyItemInfo {
+                    name: "two".to_string(),
+                    kind_tag: "fn",
+                    detail: None,
+                    target: LocationTarget {
+                        path: file_b,
+                        line: 0,
+                        col: 3,
+                    },
+                    selection_line: 0,
+                    selection_col_utf16: 3,
+                    children: Vec::new(),
+                },
+                lumen_lsp::HierarchyItemInfo {
+                    name: "one".to_string(),
+                    kind_tag: "fn",
+                    detail: None,
+                    target: LocationTarget {
+                        path: file_a.clone(),
+                        line: 0,
+                        col: 3,
+                    },
+                    selection_line: 0,
+                    selection_col_utf16: 3,
+                    children: Vec::new(),
+                },
+            ],
+        );
+        assert!(app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::ArrowDown),
+            None
+        ));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Enter), None));
+        assert!(!app.hierarchy_popup.is_visible());
+        assert_eq!(app.active_doc().path().unwrap(), file_a.as_path());
+    }
+
+    #[test]
+    fn m6_s3_app_breadcrumbs_sticky_scroll_outline_tabs_bookmarks_rulers_and_zen() {
+        let dir = AppTestTempDir::new("s3");
+        let file_a = dir.path.join("main.rs");
+        let file_b = dir.path.join("mod_b.rs");
+        let file_c = dir.path.join("mod_c.rs");
+        let mut body_lines = String::from(
+            "struct AppCore {\n    count: i32,\n}\n\nimpl AppCore {\n    fn tick(&self) {\n        let x = self.count;\n",
+        );
+        for i in 0..50 {
+            body_lines.push_str(&format!("        let v{i} = x + {i};\n"));
+        }
+        body_lines.push_str("    }\n}\n");
+        std::fs::write(&file_a, body_lines).unwrap();
+        std::fs::write(&file_b, "pub fn b() {}\n").unwrap();
+        std::fs::write(&file_c, "pub fn c() {}\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 10);
+
+        // Outline panel (Ctrl+Shift+U) + SidebarModeSwitcherLayoutV2 5-tab click.
+        app.execute_command(CommandId::ViewFocusOutline);
+        assert!(app.editor_view.sidebar_visible());
+        assert_eq!(app.sidebar_mode, SidebarMode::Outline);
+        assert_eq!(app.focus_target, FocusTarget::SidebarOutline);
+        assert!(!app.outline_for_buffer(app.active_buffer_id()).is_empty());
+
+        let m = app.current_layout_metrics();
+        let sw = SidebarModeSwitcherLayoutV2::compute(&m, app.sidebar_mode).unwrap();
+        app.handle_cursor_moved(
+            (sw.tab_rects_px[0][0] + 6.0) as f64,
+            (sw.tab_rects_px[0][1] + 6.0) as f64,
+        );
+        assert!(app.handle_left_mouse_press());
+        assert_eq!(app.sidebar_mode, SidebarMode::Files);
+
+        // Breadcrumbs & Sticky Scroll insets computed when cursor is inside method body.
+        app.active_doc_mut().set_cursor_line_col(10, 12);
+        app.set_active_scroll_y(200.0);
+        let pane_id = app.active_code_pane_id().unwrap();
+        let buf_id = app.active_buffer_id();
+        let raw_rect = app.active_pane_rect();
+        let (eff_rect, bc_opt, ss_opt) = app.pane_insets_for_id(pane_id, buf_id, &raw_rect, 1.0);
+        assert!(bc_opt.is_some());
+        assert!(ss_opt.is_some());
+        assert!(eff_rect.editor_top_y_px > raw_rect.editor_top_y_px);
+
+        // Tabs: preview tab via sidebar single-click, promotion on edit, pin, close others, reopen closed.
+        assert!(app.open_document_path_ex(&file_b, true, true));
+        assert!(app.tab_states_by_pane[&pane_id].is_preview(app.active_buffer_id()));
+        app.active_doc_mut().insert_str("// edit\n");
+        app.sync_after_editor_change(true);
+        assert!(!app.tab_states_by_pane[&pane_id].is_preview(app.active_buffer_id()));
+
+        assert!(app.open_document_path(&file_c, true));
+        app.execute_command(CommandId::TabsTogglePin);
+        assert_eq!(app.test_active_pane().tabs[0], app.active_buffer_id());
+        app.execute_command(CommandId::TabsCloseRight);
+        assert_eq!(app.test_active_pane().tabs.len(), 1);
+        app.execute_command(CommandId::FileReopenClosedTab);
+        assert_eq!(app.test_active_pane().tabs.len(), 2);
+
+        // Bookmarks toggle & cycling.
+        app.active_doc_mut().set_cursor_line_col(0, 0);
+        app.execute_command(CommandId::EditToggleBookmark);
+        app.active_doc_mut().set_cursor_line_col(1, 0);
+        app.execute_command(CommandId::NavigatePrevBookmark);
+        assert_eq!(app.active_doc().line_col().0, 0);
+
+        // Column Rulers (80/100/120).
+        app.execute_command(CommandId::EditorToggleRulers);
+        assert_eq!(app.config.editor.rulers, vec![80, 100, 120]);
+        app.execute_command(CommandId::EditorToggleRulers);
+        assert!(app.config.editor.rulers.is_empty());
+
+        // Zen Mode hides sidebar & terminal, and restores them on exit.
+        app.terminal_visible = true;
+        app.editor_view.set_terminal(true, 200.0);
+        app.execute_command(CommandId::ViewToggleZenMode);
+        assert!(app.zen_mode);
+        assert!(!app.editor_view.sidebar_visible());
+        assert!(!app.terminal_visible);
+        app.execute_command(CommandId::ViewToggleZenMode);
+        assert!(!app.zen_mode);
+        assert!(app.editor_view.sidebar_visible());
+        assert!(app.terminal_visible);
+    }
+
+    fn init_git_repo_for_test(root: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+    }
+
+    #[test]
+    fn m7_s4_git_scm_inline_diff_tab_blame_and_conflicts() {
+        let dir = AppTestTempDir::new("m7_s4");
+        init_git_repo_for_test(&dir.path);
+        let file_a = dir.path.join("lib.rs");
+        std::fs::write(&file_a, "fn a() -> i32 {\n    1\n}\n").unwrap();
+        let add_out = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["add", "lib.rs"])
+            .output()
+            .unwrap();
+        assert!(add_out.status.success());
+        let commit_out = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(commit_out.status.success());
+
+        // Modify working tree so we have unstaged diff hunk.
+        std::fs::write(&file_a, "fn a() -> i32 {\n    42\n}\n").unwrap();
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 20);
+        let rx = app.attach_test_event_channel();
+
+        // Focus SCM panel and wait for async GitWorker status refresh.
+        app.execute_command(CommandId::ViewFocusSourceControl);
+        assert_eq!(app.sidebar_mode, SidebarMode::SourceControl);
+        assert_eq!(app.focus_target, FocusTarget::SidebarSourceControl);
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        assert!(app.scm_panel.report().is_some());
+        assert_eq!(
+            app.git_tree_statuses.get(&normalize_path(&file_a)),
+            Some(&GitFileStatusKind::Modified)
+        );
+
+        // Stage & unstage via GitWorker.
+        app.execute_command(CommandId::GitStageFile);
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        assert_eq!(app.scm_panel.report().unwrap().staged.len(), 1);
+        app.execute_command(CommandId::GitUnstageFile);
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        assert_eq!(app.scm_panel.report().unwrap().staged.len(), 0);
+        assert_eq!(app.scm_panel.report().unwrap().changes.len(), 1);
+
+        // Inline hunk diff card toggle.
+        app.focus_target = FocusTarget::Editor;
+        app.active_doc_mut().set_cursor_line_col(1, 4);
+        app.execute_command(CommandId::GitPreviewHunkDiff);
+        assert!(app.inline_hunk_diff.visible);
+        assert!(!app.inline_hunk_diff.hunks.is_empty());
+
+        // Promote inline hunk diff -> side-by-side Diff Tab, then close back to Code.
+        assert!(app.handle_inline_hunk_action(InlineHunkDiffAction::OpenSideBySide));
+        assert!(!app.inline_hunk_diff.visible);
+        assert_eq!(app.focus_target, FocusTarget::DiffView);
+        assert!(matches!(
+            app.workspace_panes.get(&app.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Diff { .. })
+        ));
+        assert!(app.close_diff_or_settings_pane());
+        assert_eq!(app.focus_target, FocusTarget::Editor);
+        assert!(matches!(
+            app.workspace_panes.get(&app.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Code(_))
+        ));
+
+        // Inline blame toggle fetches blame off-thread on GitWorker.
+        app.execute_command(CommandId::GitToggleBlame);
+        assert!(app.git_blame_enabled);
+        app.request_blame_for_cursor();
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        let blame_text = app.active_inline_blame_for_buffer(app.active_doc(), 1);
+        assert!(blame_text.is_some());
+
+        // Merge conflict resolution + navigation + undoable edit.
+        let conflict_src =
+            "fn m() {\n<<<<<<< HEAD\n    let x = 1;\n=======\n    let x = 2;\n>>>>>>> branch\n}\n";
+        app.active_doc_mut().select_all();
+        app.active_doc_mut().insert_str(conflict_src);
+        assert_eq!(AppWindow::conflicts_for_doc(app.active_doc()).len(), 1);
+        app.active_doc_mut().set_cursor_line_col(0, 0);
+        app.execute_command(CommandId::GitNextConflict);
+        assert_eq!(app.active_doc().line_col().0, 1);
+        app.execute_command(CommandId::GitAcceptConflictBoth);
+        let after = app.active_doc().text();
+        assert!(!after.contains("<<<<<<<"));
+        assert!(after.contains("let x = 1;"));
+        assert!(after.contains("let x = 2;"));
+    }
+
+    #[test]
+    fn m7_s5_file_ops_watcher_recent_workspaces_and_settings() {
+        let dir = AppTestTempDir::new("m7_s5");
+        let file_a = dir.path.join("alpha.txt");
+        let sub_dir = dir.path.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&file_a, "initial\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 20);
+        let watcher = FileWatcher::new_manual();
+        watcher.watch_workspace_root(&dir.path);
+        watcher.watch_file(&file_a);
+        app.file_watcher = Some(watcher);
+
+        // Tree CRUD + open-buffer path sync.
+        let created_path = dir.path.join("beta.txt");
+        app.apply_tree_create_file(created_path.clone()).unwrap();
+        assert!(created_path.is_file());
+        let renamed_path = dir.path.join("beta_renamed.txt");
+        app.apply_tree_rename(created_path.clone(), renamed_path.clone())
+            .unwrap();
+        assert!(!created_path.exists());
+        assert!(renamed_path.is_file());
+        assert!(app.buffers.find_by_path(&renamed_path).is_some());
+
+        // Drag-and-drop move into sub/.
+        app.apply_tree_move(renamed_path.clone(), sub_dir.clone())
+            .unwrap();
+        let moved_path = sub_dir.join("beta_renamed.txt");
+        assert!(moved_path.is_file());
+        assert!(app.buffers.find_by_path(&moved_path).is_some());
+
+        // Self-write suppression on save vs external reload on clean/dirty buffers.
+        let buf_id = app.buffers.find_by_path(&file_a).unwrap();
+        app.buffers.get_mut(buf_id).unwrap().insert_str("x");
+        app.save_buffer_with_note(buf_id, None);
+        let events_after_self = app.file_watcher.as_mut().unwrap().poll_once();
+        assert!(
+            !events_after_self
+                .iter()
+                .any(|e| matches!(e, FileWatchEvent::ModifiedOnDisk(p) if normalize_path(p) == normalize_path(&file_a))),
+            "self-write should be suppressed"
+        );
+
+        // Clean external modification reloads automatically.
+        std::fs::write(&file_a, "from_disk\n").unwrap();
+        assert!(app.handle_file_watch_events(vec![FileWatchEvent::ModifiedOnDisk(file_a.clone())]));
+        assert_eq!(app.buffers.get(buf_id).unwrap().text(), "from_disk\n");
+
+        // Dirty external modification triggers non-destructive confirm modal without overwriting edits.
+        {
+            let doc = app.buffers.get_mut(buf_id).unwrap();
+            doc.set_cursor_char(0, false);
+            doc.insert_str("local ");
+            assert!(doc.is_dirty());
+        }
+        std::fs::write(&file_a, "disk_conflict\n").unwrap();
+        assert!(app.handle_file_watch_events(vec![FileWatchEvent::ModifiedOnDisk(file_a.clone())]));
+        assert!(app.action_confirm.is_some());
+        assert!(
+            app.buffers
+                .get(buf_id)
+                .unwrap()
+                .text()
+                .starts_with("local ")
+        );
+
+        // Recent workspaces switcher + dotfiles/gitignore toggles.
+        app.action_confirm = None;
+        app.recent_workspaces_store.record_open(&dir.path);
+        app.execute_command(CommandId::WorkspaceOpenRecent);
+        assert!(app.palette.is_open());
+        assert_eq!(app.palette.mode(), PaletteMode::RecentWorkspaces);
+        assert_eq!(app.palette.match_count(), 1);
+        app.palette.close();
+
+        let prev_dot = app.file_tree.show_dotfiles();
+        app.execute_command(CommandId::ViewToggleDotfiles);
+        assert_ne!(app.file_tree.show_dotfiles(), prev_dot);
+
+        // GUI Settings page tab open, edit, and close back to Code.
+        app.execute_command(CommandId::ConfigOpenSettingsUi);
+        assert_eq!(app.focus_target, FocusTarget::Settings);
+        assert!(matches!(
+            app.workspace_panes.get(&app.workspace_focused_pane_id),
+            Some(WorkspacePaneKind::Settings { .. })
+        ));
+        assert!(app.close_diff_or_settings_pane());
+        assert_eq!(app.focus_target, FocusTarget::Editor);
+    }
+
+    #[test]
+    fn m7_multi_window_spawn_detach_routing_and_close() {
+        let dir = AppTestTempDir::new("m7_mw");
+        init_git_repo_for_test(&dir.path);
+        let file_a = dir.path.join("a.rs");
+        let file_b = dir.path.join("b.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+        std::fs::write(&file_b, "fn b() {}\n").unwrap();
+
+        let (mut app, win1_id) =
+            App::new_headless_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        assert_eq!(app.window_count(), 1);
+        assert_eq!(app.window_ids(), vec![win1_id]);
+
+        // Open second tab and insert undoable edit in window 1.
+        {
+            let w1 = app.window_mut(win1_id).unwrap();
+            assert!(w1.open_document_path(&file_b, true));
+            w1.active_doc_mut().insert_str("// detached edit\n");
+            assert!(w1.active_doc().is_dirty());
+            assert!(w1.detach_active_tab());
+        }
+
+        let spawned = app.drain_pending_spawns_headless();
+        assert_eq!(spawned.len(), 1);
+        let win2_id = spawned[0];
+        assert_ne!(win1_id, win2_id);
+        assert_eq!(app.window_count(), 2);
+
+        // Window 2 preserves Document + undo history, while Window 1 stays on file_a.
+        {
+            let w1 = app.window(win1_id).unwrap();
+            assert_eq!(
+                w1.active_doc().path().map(normalize_path),
+                Some(normalize_path(&file_a))
+            );
+            let w2 = app.window_mut(win2_id).unwrap();
+            assert_eq!(
+                w2.active_doc().path().map(normalize_path),
+                Some(normalize_path(&file_b))
+            );
+            assert!(w2.active_doc().text().contains("// detached edit"));
+            assert!(w2.active_doc_mut().undo());
+            assert!(!w2.active_doc().text().contains("// detached edit"));
+        }
+
+        // Route LumenEvent::ForWindow deterministically to owning window only.
+        let ev_to_w2 = LumenEvent::ForWindow {
+            app_window_id: win2_id,
+            event: Box::new(WindowLumenEvent::GitWorkerResult {
+                task_id: 1,
+                result: GitTaskResult::Branches(Ok(vec![GitBranchInfo {
+                    name: "feat/test".to_string(),
+                    is_current: true,
+                    is_remote: false,
+                    upstream: None,
+                    ahead: 0,
+                    behind: 0,
+                }])),
+            }),
+        };
+        assert_eq!(ev_to_w2.app_window_id(), win2_id);
+        assert!(app.route_event_headless(ev_to_w2));
+        assert!(app.window(win1_id).unwrap().branch_picker.is_none());
+        assert!(app.window(win2_id).unwrap().branch_picker.is_some());
+
+        // Closing secondary window drops only win2; app does not exit until last window closes.
+        assert!(!app.close_window_headless(win2_id));
+        assert_eq!(app.window_count(), 1);
+        assert!(app.window(win1_id).is_some());
+        assert!(app.close_window_headless(win1_id));
+        assert_eq!(app.window_count(), 0);
+    }
+
+    #[test]
+    fn repair_settings_ctrl_s_and_focus_isolation_no_editor_leak() {
+        let dir = AppTestTempDir::new("rep_settings");
+        let file_a = dir.path.join("doc.rs");
+        let cfg_path = dir.path.join("config.toml");
+        std::fs::write(&file_a, "let alpha = 1;\nlet beta = 2;\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 20);
+        app.config_path_override = Some(cfg_path.clone());
+
+        let bg_buf = app.active_buffer_id();
+        app.buffers
+            .get_mut(bg_buf)
+            .unwrap()
+            .set_cursor_line_col(0, 6);
+        app.buffers.get_mut(bg_buf).unwrap().insert_str("/*x*/");
+        let expected_bg_text = app.buffers.get(bg_buf).unwrap().text();
+        let expected_bg_cursor = app.buffers.get(bg_buf).unwrap().cursor_char();
+
+        // Open Settings UI via Ctrl+,
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(app.handle_key_input(ElementState::Pressed, &key_char(","), Some(",")));
+        app.modifiers = ModifiersState::empty();
+        assert_eq!(app.focus_target, FocusTarget::Settings);
+        assert_eq!(app.active_key_context(), lumen_core::KeyContext::Global);
+
+        // Mutate a setting and press Ctrl+S: saves config.toml without saving background doc.
+        let pane_id = app.workspace_focused_pane_id;
+        if let Some(WorkspacePaneKind::Settings { state, .. }) =
+            app.workspace_panes.get_mut(&pane_id)
+        {
+            let _ = state.trigger_hit(SettingsHitTarget::Increment(0));
+        }
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(app.handle_key_input(ElementState::Pressed, &key_char("s"), Some("s")));
+        app.modifiers = ModifiersState::empty();
+        assert!(
+            cfg_path.is_file(),
+            "Settings Ctrl+S should write config.toml"
+        );
+        assert!(
+            app.buffers.get(bg_buf).unwrap().is_dirty(),
+            "Settings Ctrl+S must NOT execute FileSave on background document"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "let alpha = 1;\nlet beta = 2;\n"
+        );
+
+        // Editor-only shortcuts must NOT mutate or navigate background doc in Settings.
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(!app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::Backspace),
+            None
+        ));
+        assert!(!app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Delete), None));
+        assert!(!app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::ArrowLeft),
+            None
+        ));
+        assert!(!app.handle_key_input(ElementState::Pressed, &key_char("h"), Some("h")));
+        assert!(!app.handle_key_input(ElementState::Pressed, &key_char("/"), Some("/")));
+        app.modifiers = ModifiersState::empty();
+        assert!(!app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::F2), None));
+        assert!(!app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::F12), None));
+        assert!(!app.search_overlay.is_open());
+        assert!(!app.rename_popup.is_visible());
+        assert_eq!(app.buffers.get(bg_buf).unwrap().text(), expected_bg_text);
+        assert_eq!(
+            app.buffers.get(bg_buf).unwrap().cursor_char(),
+            expected_bg_cursor
+        );
+
+        // Ctrl+, toggles Settings closed back to Editor.
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(app.handle_key_input(ElementState::Pressed, &key_char(","), Some(",")));
+        app.modifiers = ModifiersState::empty();
+        assert_eq!(app.focus_target, FocusTarget::Editor);
+
+        // DiffView and ProblemsPanel also do not leak Editor chords to background doc.
+        app.open_side_by_side_diff(None);
+        assert_eq!(app.focus_target, FocusTarget::DiffView);
+        assert_eq!(app.active_key_context(), lumen_core::KeyContext::Global);
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(!app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::Backspace),
+            None
+        ));
+        assert!(!app.handle_key_input(ElementState::Pressed, &key_char("h"), Some("h")));
+        assert!(!app.handle_key_input(ElementState::Pressed, &key_char("/"), Some("/")));
+        app.modifiers = ModifiersState::empty();
+        assert!(app.close_diff_or_settings_pane());
+
+        app.execute_command(CommandId::ViewToggleProblemsPanel);
+        assert_eq!(app.focus_target, FocusTarget::ProblemsPanel);
+        assert_eq!(app.active_key_context(), lumen_core::KeyContext::Global);
+        app.modifiers = ModifiersState::CONTROL;
+        assert!(!app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::Backspace),
+            None
+        ));
+        assert!(!app.handle_key_input(ElementState::Pressed, &key_char("/"), Some("/")));
+        app.modifiers = ModifiersState::empty();
+        assert_eq!(app.buffers.get(bg_buf).unwrap().text(), expected_bg_text);
+        assert_eq!(
+            app.buffers.get(bg_buf).unwrap().cursor_char(),
+            expected_bg_cursor
+        );
+    }
+
+    #[test]
+    fn repair_sidebar_delete_scoping_scm_projects_and_filter() {
+        let dir = AppTestTempDir::new("rep_sidebar_del");
+        let file_a = dir.path.join("a.rs");
+        std::fs::write(&file_a, "fn main() {}\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 20);
+
+        // 1. SCM commit input Delete edits commit message without triggering FileDeleteInTree.
+        app.focus_source_control_sidebar();
+        app.scm_panel.set_commit_input_focused(true);
+        app.scm_panel.insert_text("ab");
+        assert!(app.handle_key_input(
+            ElementState::Pressed,
+            &Key::Named(NamedKey::ArrowLeft),
+            None
+        ));
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Delete), None));
+        assert_eq!(app.scm_panel.commit_message(), "a");
+        assert!(app.action_confirm.is_none());
+
+        // 2. Projects sidebar Delete removes saved project without triggering FileDeleteInTree.
+        let _ = app.project_store.upsert("Demo", &dir.path);
+        assert_eq!(app.project_store.len(), 1);
+        app.sidebar_mode = SidebarMode::Projects;
+        app.focus_target = FocusTarget::SidebarProjects;
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Delete), None));
+        assert_eq!(app.project_store.len(), 0);
+        assert!(app.action_confirm.is_none());
+
+        // 3. File tree filter active suppresses Delete/F2 tree CRUD modals.
+        app.focus_file_tree_filter();
+        assert!(app.file_tree_filter_active);
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Delete), None));
+        assert!(app.action_confirm.is_none());
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::F2), None));
+        assert!(app.action_input.is_none());
+
+        // 4. File tree focused (filter inactive) still triggers Delete confirmation.
+        app.file_tree_filter_active = false;
+        assert!(app.handle_key_input(ElementState::Pressed, &Key::Named(NamedKey::Delete), None));
+        assert!(matches!(
+            app.action_confirm.as_ref().map(|c| &c.pending),
+            Some(PendingActionConfirm::DeleteTreePath { .. })
+        ));
+    }
+
+    #[test]
+    fn repair_gutter_diff_marker_click_uses_line_height() {
+        let dir = AppTestTempDir::new("rep_gutter");
+        let file_a = dir.path.join("long.rs");
+        let mut head = String::new();
+        let mut work = String::new();
+        for i in 0..35 {
+            head.push_str(&format!("let line_{i} = {i};\n"));
+            if i == 20 {
+                work.push_str("let line_20 = 999;\n");
+            } else {
+                work.push_str(&format!("let line_{i} = {i};\n"));
+            }
+        }
+        std::fs::write(&file_a, &work).unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 35);
+        app.config.git.diff_markers = true;
+        let buf_id = app.active_buffer_id();
+        let mut markers = DiffMarkers::default();
+        markers.lines.insert(20, lumen_core::LineDiffKind::Modified);
+        markers.modified_count = 1;
+        app.git_diffs.insert(
+            buf_id,
+            BufferGitDiffState {
+                generation: 1,
+                loaded: true,
+                head_text: Some(head),
+                is_untracked: false,
+                markers,
+            },
+        );
+
+        let pane_id = app.active_code_pane_id().unwrap();
+        let raw_pane = app.code_pane_rect_for_id(pane_id).unwrap();
+        let pane = app.effective_pane_rect_for_id(pane_id, &raw_pane);
+        let line_h = app.editor_view.line_height_logical();
+        let click_x = (pane.gutter[0] + 4.0) as f64;
+        let click_y =
+            (pane.editor_top_y_px + TOP_PAD_LOGICAL + 20.0 * line_h + line_h * 0.5) as f64;
+        app.handle_cursor_moved(click_x, click_y);
+        assert!(app.handle_left_mouse_press());
+        assert!(
+            app.inline_hunk_diff.visible,
+            "gutter click on line 20 should open InlineHunkDiff"
+        );
+        assert!(
+            app.inline_hunk_diff
+                .active_hunk()
+                .is_some_and(|h| h.contains_new_line(20))
+        );
+    }
+
+    #[test]
+    fn repair_peek_widget_anchor_uses_effective_pane_and_bottom_flip() {
+        let dir = AppTestTempDir::new("rep_peek");
+        let file_a = dir.path.join("peek.rs");
+        let file_b = dir.path.join("target.rs");
+        let mut src = String::from("struct S {}\nimpl S {\n    fn run(&self) {\n");
+        for i in 0..30 {
+            src.push_str(&format!("        let x{i} = {i};\n"));
+        }
+        src.push_str("    }\n}\n");
+        std::fs::write(&file_a, &src).unwrap();
+        std::fs::write(&file_b, "pub fn target_fn() {}\n").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 35);
+        // Put cursor near bottom of pane inside `impl S -> fn run` so breadcrumbs & sticky scroll apply.
+        app.active_doc_mut().set_cursor_line_col(24, 12);
+        app.open_peek_with_targets(
+            PeekMode::References,
+            vec![
+                LocationTarget {
+                    path: file_a.clone(),
+                    line: 2,
+                    col: 7,
+                },
+                LocationTarget {
+                    path: file_b.clone(),
+                    line: 0,
+                    col: 7,
+                },
+            ],
+        );
+        let metrics = app.current_layout_metrics();
+        let layout = app.peek_widget_layout(&metrics).expect("peek layout");
+        let caret = app.caret_rect_px_for_pane(0, 24, 12).expect("caret rect");
+        assert!(
+            layout.card_rect_px[1] + layout.card_rect_px[3] <= caret[1] + 1.0,
+            "peek card near bottom should flip above caret: card={:?}, caret={:?}",
+            layout.card_rect_px,
+            caret
+        );
+
+        // Clicking row 1 inside the bottom-flipped card selects row 1, then second click jumps.
+        let target_x = (layout.list_rect_px[0] + 12.0) as f64;
+        let target_y = (layout.list_first_row_y_px + layout.row_height_px * 1.5) as f64;
+        app.handle_cursor_moved(target_x, target_y);
+        assert!(app.handle_left_mouse_press());
+        assert_eq!(app.peek_widget.selected_index, 1);
+        assert!(app.peek_widget.is_visible());
+        assert!(app.handle_left_mouse_press());
+        assert!(!app.peek_widget.is_visible());
+        assert_eq!(
+            app.active_doc().path().map(normalize_path),
+            Some(normalize_path(&file_b))
+        );
+    }
+
+    #[test]
+    fn repair_async_git_discard_and_config_save_watcher_suppression() {
+        let dir = AppTestTempDir::new("rep_watcher_git");
+        init_git_repo_for_test(&dir.path);
+        let tracked = dir.path.join("tracked.txt");
+        let untracked = dir.path.join("untracked.txt");
+        let cfg_path = dir.path.join("config.toml");
+        std::fs::write(&tracked, "v1\n").unwrap();
+        let add = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["add", "tracked.txt"])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        std::fs::write(&tracked, "modified\n").unwrap();
+        std::fs::write(&untracked, "temp\n").unwrap();
+        std::fs::write(&cfg_path, "").unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&tracked).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 10);
+        app.config_path_override = Some(cfg_path.clone());
+        let _ = app.open_document_path(&cfg_path, true);
+        let watcher = FileWatcher::new_manual();
+        watcher.watch_file(&tracked);
+        watcher.watch_file(&untracked);
+        watcher.watch_file(&cfg_path);
+        app.file_watcher = Some(watcher);
+        let rx = app.attach_test_event_channel();
+
+        // Async discard of tracked file suppresses watcher ModifiedOnDisk.
+        app.discard_git_file_confirmed(dir.path.clone(), "tracked.txt".to_string(), false);
+        let mid_events = app.file_watcher.as_ref().unwrap().poll_once();
+        assert!(
+            !mid_events
+                .iter()
+                .any(|e| matches!(e, FileWatchEvent::ModifiedOnDisk(_))),
+            "pending self-write should suppress mid-flight ModifiedOnDisk"
+        );
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v1\n");
+        let after_tracked = app.file_watcher.as_ref().unwrap().poll_once();
+        assert!(
+            !after_tracked.iter().any(|e| matches!(
+                e,
+                FileWatchEvent::ModifiedOnDisk(p) if normalize_path(p) == normalize_path(&tracked)
+            )),
+            "post-discard poll must not emit ModifiedOnDisk for tracked file: {after_tracked:?}"
+        );
+
+        // Async discard of untracked file calls record_self_delete and suppresses DeletedOnDisk.
+        app.discard_git_file_confirmed(dir.path.clone(), "untracked.txt".to_string(), true);
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        assert!(!untracked.exists());
+        let after_untracked = app.file_watcher.as_ref().unwrap().poll_once();
+        assert!(
+            !after_untracked.iter().any(|e| matches!(
+                e,
+                FileWatchEvent::DeletedOnDisk(p) if normalize_path(p) == normalize_path(&untracked)
+            )),
+            "post-discard poll must not emit DeletedOnDisk for untracked file: {after_untracked:?}"
+        );
+
+        // persist_config_if_safe suppresses ModifiedOnDisk on open config.toml.
+        app.persist_config_if_safe();
+        let after_cfg = app.file_watcher.as_ref().unwrap().poll_once();
+        assert!(
+            !after_cfg.iter().any(|e| matches!(
+                e,
+                FileWatchEvent::ModifiedOnDisk(p) if normalize_path(p) == normalize_path(&cfg_path)
+            )),
+            "persist_config_if_safe must suppress ModifiedOnDisk for config.toml: {after_cfg:?}"
+        );
+    }
+
+    #[test]
+    fn repair_index_vs_head_hunk_stage_unstage_and_inline_diff() {
+        let dir = AppTestTempDir::new("rep_hunks");
+        init_git_repo_for_test(&dir.path);
+        let file_a = dir.path.join("lib.rs");
+        let base = (0..16)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file_a, &base).unwrap();
+        let add = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["add", "lib.rs"])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+
+        // Stage a change on line 1 into index.
+        let staged_text = base.replace("let line_1 = 1;", "let line_1 = 101;");
+        std::fs::write(&file_a, &staged_text).unwrap();
+        let add2 = std::process::Command::new("git")
+            .current_dir(&dir.path)
+            .args(["add", "lib.rs"])
+            .output()
+            .unwrap();
+        assert!(add2.status.success());
+
+        // Make an unstaged change on line 14 in working tree.
+        let working_text = staged_text.replace("let line_14 = 14;", "let line_14 = 214;");
+        std::fs::write(&file_a, &working_text).unwrap();
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 20);
+        let rx = app.attach_test_event_channel();
+
+        // Cursor on line 14 (unstaged) -> inline hunk diff opens with is_staged == false and index->work hunk.
+        app.active_doc_mut().set_cursor_line_col(14, 0);
+        app.toggle_inline_hunk_diff();
+        assert!(app.inline_hunk_diff.visible);
+        assert!(!app.inline_hunk_diff.is_staged);
+        assert_eq!(app.inline_hunk_diff.hunks.len(), 1);
+        assert!(
+            app.inline_hunk_diff
+                .active_hunk()
+                .unwrap()
+                .contains_new_line(14)
+        );
+        app.inline_hunk_diff.close();
+
+        // Cursor on line 1 (staged only) -> inline hunk diff falls back to staged hunk (HEAD->index) with is_staged == true.
+        app.active_doc_mut().set_cursor_line_col(1, 0);
+        app.toggle_inline_hunk_diff();
+        assert!(app.inline_hunk_diff.visible);
+        assert!(app.inline_hunk_diff.is_staged);
+        assert_eq!(app.inline_hunk_diff.hunks.len(), 1);
+        assert!(
+            app.inline_hunk_diff
+                .active_hunk()
+                .unwrap()
+                .contains_new_line(1)
+        );
+
+        let pane_rect = app.active_pane_rect();
+        let il =
+            InlineHunkDiffLayout::compute(&app.inline_hunk_diff, &pane_rect, 0.0, 1.0).unwrap();
+        assert!(
+            il.buttons
+                .iter()
+                .any(|b| b.action == InlineHunkDiffAction::UnstageHunk),
+            "staged inline hunk card must show Unstage button"
+        );
+
+        // Unstage line 1 hunk via InlineHunkDiffAction::UnstageHunk -> index reverts line 1 to HEAD.
+        assert!(app.handle_inline_hunk_action(InlineHunkDiffAction::UnstageHunk));
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        let idx_after_unstage = git_show_index_content(&dir.path, "lib.rs")
+            .unwrap()
+            .unwrap();
+        assert!(idx_after_unstage.contains("let line_1 = 1;"));
+        assert!(idx_after_unstage.contains("let line_14 = 14;"));
+
+        // Stage line 14 hunk via stage_hunk_at_cursor -> index now has line 14 == 214, line 1 == 1.
+        app.active_doc_mut().set_cursor_line_col(14, 0);
+        app.stage_hunk_at_cursor();
+        app.drain_test_events(&rx, Duration::from_secs(3));
+        let idx_after_stage = git_show_index_content(&dir.path, "lib.rs")
+            .unwrap()
+            .unwrap();
+        assert!(idx_after_stage.contains("let line_1 = 1;"));
+        assert!(idx_after_stage.contains("let line_14 = 214;"));
+    }
+
+    #[test]
+    fn repair_minor_problems_badge_quit_scroll_detach_drag_alt_c_focus_reset() {
+        let dir = AppTestTempDir::new("rep_minor");
+        let file_a = dir.path.join("long.rs");
+        let long_src = (0..120)
+            .map(|i| format!("let v{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&file_a, &long_src).unwrap();
+
+        // 1. Multi-window detach preserves scroll_y.
+        let (mut mw_app, w1_id) =
+            App::new_headless_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        {
+            let w1 = mw_app.window_mut(w1_id).unwrap();
+            w1.editor_view.resize(1280, 720, 1.0, 120);
+            w1.set_active_scroll_y(240.0);
+            assert!((w1.get_active_scroll_y() - 240.0).abs() < 0.01);
+            assert!(w1.detach_active_tab());
+        }
+        let spawned = mw_app.drain_pending_spawns_headless();
+        assert_eq!(spawned.len(), 1);
+        let w2 = mw_app.window(spawned[0]).unwrap();
+        assert!(
+            w2.get_active_scroll_y() > 100.0,
+            "detached window should preserve scroll_y, got {}",
+            w2.get_active_scroll_y()
+        );
+
+        let mut app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        app.editor_view.resize(1280, 720, 1.0, 120);
+
+        // 2. Problems badge hit-test matches left-side placement (#1 TERMINAL | Problems (E/W)).
+        app.terminal_visible = true;
+        app.editor_view.set_terminal(true, 220.0);
+        app.bottom_panel_tab = BottomPanelTab::Terminal;
+        let metrics = app.current_layout_metrics();
+        let [bx, by, bw, bh] =
+            app.terminal_header_problems_badge_rect(&metrics, metrics.terminal_header_rect_px, 1);
+        assert!(bw > 0.0);
+        assert!(
+            bx < metrics.terminal_header_rect_px[0] + metrics.terminal_header_rect_px[2] * 0.5,
+            "Problems badge should be on left side of terminal header"
+        );
+        // Far right of terminal header must NOT switch to Problems.
+        app.handle_cursor_moved(
+            (metrics.terminal_header_rect_px[0] + metrics.terminal_header_rect_px[2] - 8.0) as f64,
+            (by + bh * 0.5) as f64,
+        );
+        let _ = app.handle_left_mouse_press();
+        assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+
+        // Clicking inside left-side Problems badge switches to Problems panel.
+        app.handle_cursor_moved((bx + bw * 0.5) as f64, (by + bh * 0.5) as f64);
+        assert!(app.handle_left_mouse_press());
+        assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+        assert_eq!(app.focus_target, FocusTarget::ProblemsPanel);
+
+        // 3. Vertical-only tab drag sets tab_drag_moved.
+        app.tab_drag = Some(TabDragState {
+            source_index: 0,
+            tab_id: 1,
+            is_pinned: false,
+            current_x_px: 100.0,
+            current_y_px: 12.0,
+            grab_offset_x_px: 10.0,
+            tab_width_px: 80.0,
+        });
+        app.tab_drag_moved = false;
+        assert!(app.handle_cursor_moved(100.0, 32.0));
+        assert!(app.tab_drag_moved);
+        app.tab_drag = None;
+        app.tab_drag_moved = false;
+
+        // 4. apply_config_to_view resets SidebarOutline and SidebarSourceControl focus when hidden.
+        app.config.ui.sidebar_visible = false;
+        app.focus_target = FocusTarget::SidebarOutline;
+        app.apply_config_to_view();
+        assert_eq!(app.focus_target, FocusTarget::Editor);
+        app.focus_target = FocusTarget::SidebarSourceControl;
+        app.apply_config_to_view();
+        assert_eq!(app.focus_target, FocusTarget::Editor);
+
+        // 5. ProjectSearchInput Alt+C refreshes replace preview in replace mode.
+        app.execute_command(CommandId::SearchReplaceInProject);
+        assert_eq!(app.focus_target, FocusTarget::ProjectSearchInput);
+        let _ = app.project_search.handle_text("v1");
+        let _ = app.project_search.set_replace_query("w1");
+        app.project_search.clear_replace_plan();
+        app.modifiers = ModifiersState::ALT;
+        assert!(app.handle_key_input(ElementState::Pressed, &key_char("c"), Some("c")));
+        app.modifiers = ModifiersState::empty();
+        assert!(app.project_search.replace_plan().is_some());
+
+        // 6. Deferred quit_requested propagates on MouseInput click (App: Quit in Palette).
+        let mut quit_mouse_app =
+            AppWindow::new_for_test(Document::open_file(&file_a).unwrap(), dir.path.clone());
+        quit_mouse_app.editor_view.resize(1280, 720, 1.0, 120);
+        quit_mouse_app
+            .palette
+            .open(PaletteMode::Commands, &mut quit_mouse_app.workspace_index);
+        let _ = quit_mouse_app
+            .palette
+            .handle_text("App: Quit", &mut quit_mouse_app.workspace_index);
+        let p_layout = quit_mouse_app.palette.layout(1280.0, 720.0, 1.0).unwrap();
+        let row_x = (p_layout.list_origin_px[0] + 12.0) as f64;
+        let row_y = (p_layout.list_origin_px[1] + p_layout.list_row_height_px * 0.5) as f64;
+        quit_mouse_app.handle_cursor_moved(row_x, row_y);
+        quit_mouse_app.handle_window_event(WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        });
+        assert!(quit_mouse_app.quit_requested);
+        assert!(quit_mouse_app.close_requested);
+
+        // 7. Deferred quit_requested propagates on PathPickerResult SaveAs quit_after_save.
+        let save_as_target = dir.path.join("saved_on_quit.rs");
+        let active_bid = app.active_buffer_id();
+        app.handle_user_event(WindowLumenEvent::PathPickerResult {
+            mode: PathInputMode::SaveAs {
+                buffer_id: active_bid,
+                close_after_save: false,
+                quit_after_save: true,
+                switch_workspace_after: None,
+            },
+            path: Some(save_as_target),
+            unavailable: false,
+        });
+        assert!(app.quit_requested);
+        assert!(app.close_requested);
     }
 }

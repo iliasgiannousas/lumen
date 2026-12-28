@@ -316,33 +316,60 @@ pub fn parse_publish_diagnostics_with_text(
     Some((path, items))
 }
 
+pub fn parse_locations_response(
+    resp: Option<lsp_types::GotoDefinitionResponse>,
+) -> Vec<LocationTarget> {
+    let Some(resp) = resp else {
+        return Vec::new();
+    };
+    match resp {
+        lsp_types::GotoDefinitionResponse::Scalar(loc) => uri_to_path(&loc.uri)
+            .map(|path| {
+                vec![LocationTarget {
+                    path,
+                    line: loc.range.start.line as usize,
+                    col: loc.range.start.character as usize,
+                }]
+            })
+            .unwrap_or_default(),
+        lsp_types::GotoDefinitionResponse::Array(locs) => locs
+            .into_iter()
+            .filter_map(|loc| {
+                Some(LocationTarget {
+                    path: uri_to_path(&loc.uri)?,
+                    line: loc.range.start.line as usize,
+                    col: loc.range.start.character as usize,
+                })
+            })
+            .collect(),
+        lsp_types::GotoDefinitionResponse::Link(links) => links
+            .into_iter()
+            .filter_map(|link| {
+                Some(LocationTarget {
+                    path: uri_to_path(&link.target_uri)?,
+                    line: link.target_selection_range.start.line as usize,
+                    col: link.target_selection_range.start.character as usize,
+                })
+            })
+            .collect(),
+    }
+}
+
+pub fn parse_locations_response_value(
+    value: serde_json::Value,
+) -> Result<Vec<LocationTarget>, String> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let parsed: lsp_types::GotoDefinitionResponse = serde_json::from_value(value)
+        .map_err(|err| format!("invalid locations response: {err}"))?;
+    Ok(parse_locations_response(Some(parsed)))
+}
+
 pub fn parse_goto_definition_response(
     resp: Option<lsp_types::GotoDefinitionResponse>,
 ) -> Option<LocationTarget> {
-    let resp = resp?;
-    match resp {
-        lsp_types::GotoDefinitionResponse::Scalar(loc) => Some(LocationTarget {
-            path: uri_to_path(&loc.uri)?,
-            line: loc.range.start.line as usize,
-            col: loc.range.start.character as usize,
-        }),
-        lsp_types::GotoDefinitionResponse::Array(locs) => {
-            let loc = locs.first()?;
-            Some(LocationTarget {
-                path: uri_to_path(&loc.uri)?,
-                line: loc.range.start.line as usize,
-                col: loc.range.start.character as usize,
-            })
-        }
-        lsp_types::GotoDefinitionResponse::Link(links) => {
-            let link = links.first()?;
-            Some(LocationTarget {
-                path: uri_to_path(&link.target_uri)?,
-                line: link.target_selection_range.start.line as usize,
-                col: link.target_selection_range.start.character as usize,
-            })
-        }
-    }
+    parse_locations_response(resp).into_iter().next()
 }
 
 pub(crate) fn convert_location_target_col(
@@ -364,6 +391,127 @@ pub(crate) fn convert_location_target_col(
         target.col = lsp_col_to_char_col(line_str, target.col as u32, encoding);
     }
     target
+}
+
+pub fn lsp_col_to_utf16_col(line_str: &str, lsp_col: u32, encoding: PositionEncoding) -> u32 {
+    if encoding == PositionEncoding::Utf16 {
+        let char_col = lsp_col_to_char_col(line_str, lsp_col, PositionEncoding::Utf16);
+        return lumen_core::char_col_to_utf16(line_str, char_col);
+    }
+    let char_col = lsp_col_to_char_col(line_str, lsp_col, encoding);
+    lumen_core::char_col_to_utf16(line_str, char_col)
+}
+
+pub fn lsp_col_to_byte_in_line(line_str: &str, lsp_col: u32, encoding: PositionEncoding) -> usize {
+    match encoding {
+        PositionEncoding::Utf8 => {
+            let mut target = (lsp_col as usize).min(line_str.len());
+            while target > 0 && !line_str.is_char_boundary(target) {
+                target -= 1;
+            }
+            target
+        }
+        PositionEncoding::Utf32 => line_str
+            .char_indices()
+            .nth(lsp_col as usize)
+            .map(|(b, _)| b)
+            .unwrap_or(line_str.len()),
+        PositionEncoding::Utf16 => {
+            let char_col = lsp_col_to_char_col(line_str, lsp_col, PositionEncoding::Utf16);
+            line_str
+                .char_indices()
+                .nth(char_col)
+                .map(|(b, _)| b)
+                .unwrap_or(line_str.len())
+        }
+    }
+}
+
+pub fn extract_semantic_tokens_legend(
+    caps: &lsp_types::ServerCapabilities,
+) -> Option<lumen_core::SemanticTokenLegend> {
+    let provider = caps.semantic_tokens_provider.as_ref()?;
+    let legend = match provider {
+        lsp_types::SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => &opts.legend,
+        lsp_types::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(reg) => {
+            &reg.semantic_tokens_options.legend
+        }
+    };
+    Some(lumen_core::SemanticTokenLegend {
+        token_types: legend
+            .token_types
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect(),
+        token_modifiers: legend
+            .token_modifiers
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect(),
+    })
+}
+
+/// Decodes LSP delta-encoded `semanticTokens/full` integer arrays into document-absolute
+/// UTF-8 byte `SemanticTokenSpan`s, respecting the negotiated `PositionEncoding`.
+pub fn decode_semantic_tokens_data(
+    data: &[u32],
+    text: &str,
+    legend: &lumen_core::SemanticTokenLegend,
+    encoding: PositionEncoding,
+) -> Vec<lumen_core::SemanticTokenSpan> {
+    if data.len() < 5 || text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut line_slices: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in text.split('\n') {
+        let stripped = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        line_slices.push((offset, stripped));
+        offset += raw_line.len() + 1;
+    }
+
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let mut cur_line = 0usize;
+    let mut cur_col_lsp = 0u32;
+
+    for chunk in data.as_chunks::<5>().0 {
+        let delta_line = chunk[0] as usize;
+        let delta_start = chunk[1];
+        let length = chunk[2];
+        let token_type = chunk[3];
+        let modifiers = chunk[4];
+
+        cur_line = cur_line.saturating_add(delta_line);
+        if delta_line > 0 {
+            cur_col_lsp = delta_start;
+        } else {
+            cur_col_lsp = cur_col_lsp.saturating_add(delta_start);
+        }
+
+        let Some(&(line_start_byte, line_str)) = line_slices.get(cur_line) else {
+            break;
+        };
+        if length == 0 {
+            continue;
+        }
+        let start_in_line = lsp_col_to_byte_in_line(line_str, cur_col_lsp, encoding);
+        let end_in_line =
+            lsp_col_to_byte_in_line(line_str, cur_col_lsp.saturating_add(length), encoding);
+        if start_in_line >= end_in_line {
+            continue;
+        }
+        let Some(kind) = legend.map_highlight_kind(token_type, modifiers) else {
+            continue;
+        };
+        out.push(lumen_core::SemanticTokenSpan {
+            start_byte: line_start_byte + start_in_line,
+            end_byte: line_start_byte + end_in_line,
+            kind,
+        });
+    }
+
+    out
 }
 
 #[cfg(test)]

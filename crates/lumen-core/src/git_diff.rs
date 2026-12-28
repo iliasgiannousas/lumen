@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use similar::{DiffOp, TextDiff};
+use similar::{ChangeTag, DiffOp, TextDiff};
 
 pub const MAX_GIT_DIFF_BYTES: usize = 1024 * 1024;
 pub const MAX_GIT_DIFF_LINES: usize = 20_000;
@@ -76,6 +76,113 @@ impl DiffMarkers {
             .rfind(|&h| h < from_line)
             .or_else(|| starts.last().copied())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffHunkLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunkLine {
+    pub kind: DiffHunkLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+    pub has_newline: bool,
+    pub(crate) old_has_cr: bool,
+    pub(crate) new_has_cr: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub header: String,
+    pub lines: Vec<DiffHunkLine>,
+}
+
+impl DiffHunk {
+    pub fn added_count(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| l.kind == DiffHunkLineKind::Added)
+            .count()
+    }
+
+    pub fn removed_count(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|l| l.kind == DiffHunkLineKind::Removed)
+            .count()
+    }
+
+    /// Returns the 0-based line in the new text where this hunk begins (or the
+    /// line immediately preceding a pure deletion at the end of a block).
+    pub fn anchor_line_0based(&self) -> usize {
+        if let Some(first_changed) = self
+            .lines
+            .iter()
+            .find(|l| l.kind != DiffHunkLineKind::Context)
+        {
+            if let Some(new_l) = first_changed.new_line {
+                return new_l.saturating_sub(1);
+            }
+            // Pure deletion: find nearest context line's new_line or use new_start.
+            if let Some(prev_ctx) = self
+                .lines
+                .iter()
+                .take_while(|l| l.kind == DiffHunkLineKind::Context)
+                .last()
+                && let Some(new_l) = prev_ctx.new_line
+            {
+                return new_l.saturating_sub(1);
+            }
+        }
+        self.new_start.saturating_sub(1)
+    }
+
+    pub fn contains_new_line(&self, line_0based: usize) -> bool {
+        let line_1based = line_0based + 1;
+        let has_changed_at_line = self
+            .lines
+            .iter()
+            .any(|l| l.kind != DiffHunkLineKind::Context && l.new_line == Some(line_1based));
+        if has_changed_at_line {
+            return true;
+        }
+        // For pure deletions (where removed lines have new_line == None), match
+        // the anchor line in the new buffer.
+        let has_pure_deletion = self
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffHunkLineKind::Removed)
+            && !self.lines.iter().any(|l| l.kind == DiffHunkLineKind::Added);
+        has_pure_deletion && self.anchor_line_0based() == line_0based
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideBySideCellKind {
+    Context,
+    Added,
+    Removed,
+    Modified,
+    Empty,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideBySideRow {
+    pub left_line: Option<usize>,
+    pub left_text: Option<String>,
+    pub left_kind: SideBySideCellKind,
+    pub right_line: Option<usize>,
+    pub right_text: Option<String>,
+    pub right_kind: SideBySideCellKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +368,324 @@ pub fn compute_line_diff_guarded(
         }
         None => DiffMarkers::default(),
     }
+}
+
+fn strip_line_newline(s: &str) -> (&str, bool) {
+    if let Some(stripped) = s.strip_suffix('\n') {
+        (stripped, true)
+    } else {
+        (s, false)
+    }
+}
+
+fn collect_line_has_cr(s: &str) -> Vec<bool> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut line_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                out.push(true);
+                i += 2;
+            } else {
+                out.push(false);
+                i += 1;
+            }
+            line_start = i;
+        } else if bytes[i] == b'\n' {
+            out.push(false);
+            i += 1;
+            line_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if line_start < bytes.len() {
+        out.push(false);
+    }
+    out
+}
+
+pub fn compute_hunks(old_text: &str, new_text: &str, context_lines: usize) -> Vec<DiffHunk> {
+    let old_norm = normalize_line_endings_cow(old_text);
+    let new_norm = normalize_line_endings_cow(new_text);
+    let old_cr = collect_line_has_cr(old_text);
+    let new_cr = collect_line_has_cr(new_text);
+
+    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
+    let groups = diff.grouped_ops(context_lines);
+    let mut hunks = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let Some(last) = group.last() else {
+            continue;
+        };
+
+        let old_min = first.old_range().start;
+        let old_max = last.old_range().end;
+        let new_min = first.new_range().start;
+        let new_max = last.new_range().end;
+
+        let old_count = old_max.saturating_sub(old_min);
+        let new_count = new_max.saturating_sub(new_min);
+        let old_start = if old_count == 0 { old_min } else { old_min + 1 };
+        let new_start = if new_count == 0 { new_min } else { new_min + 1 };
+        let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+
+        let mut lines = Vec::new();
+        for op in &group {
+            for change in diff.iter_changes(op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => DiffHunkLineKind::Context,
+                    ChangeTag::Delete => DiffHunkLineKind::Removed,
+                    ChangeTag::Insert => DiffHunkLineKind::Added,
+                };
+                let (text, has_newline) = strip_line_newline(change.value());
+                let old_has_cr = change
+                    .old_index()
+                    .and_then(|idx| old_cr.get(idx).copied())
+                    .unwrap_or(false);
+                let new_has_cr = change
+                    .new_index()
+                    .and_then(|idx| new_cr.get(idx).copied())
+                    .unwrap_or(false);
+                lines.push(DiffHunkLine {
+                    kind,
+                    old_line: change.old_index().map(|i| i + 1),
+                    new_line: change.new_index().map(|i| i + 1),
+                    text: text.to_string(),
+                    has_newline: has_newline && !change.missing_newline(),
+                    old_has_cr,
+                    new_has_cr,
+                });
+            }
+        }
+
+        hunks.push(DiffHunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            header,
+            lines,
+        });
+    }
+
+    hunks
+}
+
+pub fn build_hunk_patch(rel_path: &str, hunk: &DiffHunk) -> String {
+    build_hunk_patch_inner(rel_path, hunk, false, false)
+}
+
+pub fn build_hunk_patch_with_eol(
+    rel_path: &str,
+    hunk: &DiffHunk,
+    prefer_new_context_eol: bool,
+) -> String {
+    build_hunk_patch_inner(rel_path, hunk, true, prefer_new_context_eol)
+}
+
+pub fn hunk_has_mixed_context_cr(hunk: &DiffHunk) -> bool {
+    hunk.lines
+        .iter()
+        .any(|l| l.kind == DiffHunkLineKind::Context && l.old_has_cr != l.new_has_cr)
+}
+
+fn build_hunk_patch_inner(
+    rel_path: &str,
+    hunk: &DiffHunk,
+    preserve_cr: bool,
+    prefer_new_context_eol: bool,
+) -> String {
+    let clean_path = rel_path.trim_start_matches("./");
+    let mut patch = String::new();
+    patch.push_str(&format!("diff --git a/{clean_path} b/{clean_path}\n"));
+    patch.push_str(&format!("--- a/{clean_path}\n"));
+    patch.push_str(&format!("+++ b/{clean_path}\n"));
+    patch.push_str(&hunk.header);
+    patch.push('\n');
+
+    for line in &hunk.lines {
+        let prefix = match line.kind {
+            DiffHunkLineKind::Context => ' ',
+            DiffHunkLineKind::Added => '+',
+            DiffHunkLineKind::Removed => '-',
+        };
+        patch.push(prefix);
+        patch.push_str(&line.text);
+        if preserve_cr && line.has_newline {
+            let has_cr = match line.kind {
+                DiffHunkLineKind::Context => {
+                    if prefer_new_context_eol {
+                        line.new_has_cr
+                    } else {
+                        line.old_has_cr
+                    }
+                }
+                DiffHunkLineKind::Removed => line.old_has_cr,
+                DiffHunkLineKind::Added => line.new_has_cr,
+            };
+            if has_cr {
+                patch.push('\r');
+            }
+        }
+        patch.push('\n');
+        if !line.has_newline {
+            patch.push_str("\\ No newline at end of file\n");
+        }
+    }
+
+    patch
+}
+
+pub fn compute_side_by_side_diff(old_text: &str, new_text: &str) -> Vec<SideBySideRow> {
+    let old_norm = normalize_line_endings_cow(old_text);
+    let new_norm = normalize_line_endings_cow(new_text);
+
+    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
+
+    let raw_ops = diff.ops();
+    let mut ops: Vec<DiffOp> = Vec::with_capacity(raw_ops.len());
+    for &op in raw_ops {
+        match (ops.last_mut(), op) {
+            (
+                Some(DiffOp::Delete {
+                    old_index: d_old,
+                    old_len: d_old_len,
+                    new_index: d_new,
+                }),
+                DiffOp::Insert {
+                    new_index: i_new,
+                    new_len: i_new_len,
+                    ..
+                },
+            ) if *d_new == i_new => {
+                *ops.last_mut().unwrap() = DiffOp::Replace {
+                    old_index: *d_old,
+                    old_len: *d_old_len,
+                    new_index: *d_new,
+                    new_len: i_new_len,
+                };
+            }
+            _ => ops.push(op),
+        }
+    }
+
+    let old_line_at = |idx: usize| -> String {
+        diff.old_slice(idx)
+            .map_or_else(String::new, |s| strip_line_newline(s).0.to_string())
+    };
+    let new_line_at = |idx: usize| -> String {
+        diff.new_slice(idx)
+            .map_or_else(String::new, |s| strip_line_newline(s).0.to_string())
+    };
+
+    let mut rows = Vec::new();
+    for op in ops {
+        match op {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => {
+                for i in 0..len {
+                    let left_text = old_line_at(old_index + i);
+                    let right_text = new_line_at(new_index + i);
+                    rows.push(SideBySideRow {
+                        left_line: Some(old_index + i + 1),
+                        left_text: Some(left_text),
+                        left_kind: SideBySideCellKind::Context,
+                        right_line: Some(new_index + i + 1),
+                        right_text: Some(right_text),
+                        right_kind: SideBySideCellKind::Context,
+                    });
+                }
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for i in 0..old_len {
+                    let left_text = old_line_at(old_index + i);
+                    rows.push(SideBySideRow {
+                        left_line: Some(old_index + i + 1),
+                        left_text: Some(left_text),
+                        left_kind: SideBySideCellKind::Removed,
+                        right_line: None,
+                        right_text: None,
+                        right_kind: SideBySideCellKind::Empty,
+                    });
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for i in 0..new_len {
+                    let right_text = new_line_at(new_index + i);
+                    rows.push(SideBySideRow {
+                        left_line: None,
+                        left_text: None,
+                        left_kind: SideBySideCellKind::Empty,
+                        right_line: Some(new_index + i + 1),
+                        right_text: Some(right_text),
+                        right_kind: SideBySideCellKind::Added,
+                    });
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let total = old_len.max(new_len);
+                let paired = old_len.min(new_len);
+                for i in 0..total {
+                    if i < paired {
+                        let left_text = old_line_at(old_index + i);
+                        let right_text = new_line_at(new_index + i);
+                        rows.push(SideBySideRow {
+                            left_line: Some(old_index + i + 1),
+                            left_text: Some(left_text),
+                            left_kind: SideBySideCellKind::Modified,
+                            right_line: Some(new_index + i + 1),
+                            right_text: Some(right_text),
+                            right_kind: SideBySideCellKind::Modified,
+                        });
+                    } else if i < old_len {
+                        let left_text = old_line_at(old_index + i);
+                        rows.push(SideBySideRow {
+                            left_line: Some(old_index + i + 1),
+                            left_text: Some(left_text),
+                            left_kind: SideBySideCellKind::Removed,
+                            right_line: None,
+                            right_text: None,
+                            right_kind: SideBySideCellKind::Empty,
+                        });
+                    } else {
+                        let right_text = new_line_at(new_index + i);
+                        rows.push(SideBySideRow {
+                            left_line: None,
+                            left_text: None,
+                            left_kind: SideBySideCellKind::Empty,
+                            right_line: Some(new_index + i + 1),
+                            right_text: Some(right_text),
+                            right_kind: SideBySideCellKind::Added,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    rows
 }
 
 pub fn to_git_relative_path(repo_root: &Path, file_path: &Path) -> Option<String> {
@@ -518,8 +943,9 @@ pub fn fetch_git_head_content(file_path: &Path) -> GitHeadResult {
 }
 
 fn git_command() -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new("git");
+    cmd.stdin(Stdio::null());
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

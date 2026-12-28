@@ -323,7 +323,13 @@ fn config_terminal_and_git_defaults_parsing_sanitize_and_roundtrip() {
             auto_start: false,
         }
     );
-    assert_eq!(default_cfg.git, GitConfig { diff_markers: true });
+    assert_eq!(
+        default_cfg.git,
+        GitConfig {
+            diff_markers: true,
+            ..GitConfig::default()
+        }
+    );
 
     let parsed_default: LumenConfig =
         toml::from_str(default_config_toml()).expect("parse default_config_toml");
@@ -398,7 +404,7 @@ fn milestone8_commands_registered_and_searchable() {
     ];
 
     let all = builtin_commands();
-    assert_eq!(all.len(), 74);
+    assert_eq!(all.len(), lumen_core::all_command_ids().len());
 
     let mut matcher = CommandMatcher::new();
     for (id, label, shortcut) in expected {

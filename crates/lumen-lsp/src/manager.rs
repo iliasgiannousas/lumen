@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use lumen_core::{Language, LspConfig};
 
-use crate::{LspClient, LspError, LspEvent, LspServerConfig};
+pub use crate::PositionEncoding;
+use crate::{HierarchyItemInfo, LspClient, LspError, LspEvent, LspServerConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LspServerKind {
@@ -409,6 +410,113 @@ impl LspManager {
             .is_some_and(|client| client.supports_execute_command())
     }
 
+    pub fn supports_references(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_references())
+    }
+
+    pub fn supports_implementation(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_implementation())
+    }
+
+    pub fn supports_type_definition(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_type_definition())
+    }
+
+    pub fn supports_workspace_symbols(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_workspace_symbols())
+    }
+
+    pub fn supports_signature_help(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_signature_help())
+    }
+
+    pub fn signature_help_trigger_chars_for(&self, kind: LspServerKind) -> &[String] {
+        self.clients
+            .get(&kind)
+            .map(|client| client.signature_help_trigger_chars())
+            .unwrap_or(&[])
+    }
+
+    pub fn supports_inlay_hints(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_inlay_hints())
+    }
+
+    pub fn supports_document_highlight(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_document_highlight())
+    }
+
+    pub fn supports_semantic_tokens(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_semantic_tokens())
+    }
+
+    pub fn semantic_tokens_legend_for(
+        &self,
+        kind: LspServerKind,
+    ) -> Option<&lumen_core::SemanticTokenLegend> {
+        self.clients
+            .get(&kind)
+            .and_then(|client| client.semantic_tokens_legend())
+    }
+
+    pub fn semantic_tokens_legend_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<&lumen_core::SemanticTokenLegend> {
+        let kind = server_kind_for_path(path)?;
+        self.semantic_tokens_legend_for(kind)
+    }
+
+    pub fn position_encoding_for(&self, kind: LspServerKind) -> Option<PositionEncoding> {
+        self.clients
+            .get(&kind)
+            .map(|client| client.position_encoding())
+    }
+
+    pub fn position_encoding_for_path(&self, path: &Path) -> Option<PositionEncoding> {
+        let kind = server_kind_for_path(path)?;
+        self.position_encoding_for(kind)
+    }
+
+    pub fn supports_call_hierarchy(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_call_hierarchy())
+    }
+
+    pub fn supports_type_hierarchy(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_type_hierarchy())
+    }
+
+    pub fn supports_range_formatting(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_range_formatting())
+    }
+
+    pub fn supports_folding_range(&self, kind: LspServerKind) -> bool {
+        self.clients
+            .get(&kind)
+            .is_some_and(|client| client.supports_folding_range())
+    }
+
     pub fn set_event_handler<F>(&mut self, handler: F)
     where
         F: FnMut(LspServerKind, u64, LspEvent) + Send + 'static,
@@ -531,6 +639,7 @@ impl LspManager {
                         | LspEvent::CodeActionResolved { .. }
                         | LspEvent::ExecuteCommandResult { .. }
                         | LspEvent::FormatResult { .. } => None,
+                        _ => None,
                     };
                     if let Some(next) = next {
                         map.insert(kind, next);
@@ -732,6 +841,149 @@ impl LspManager {
         let kind = server_kind_for_path(path)?;
         let client = self.clients.get_mut(&kind)?;
         client.request_formatting(path, tab_size, insert_spaces, timeout_ms)
+    }
+
+    pub fn route_references(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_references(path, line, col)
+    }
+
+    pub fn route_implementation(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_implementation(path, line, col)
+    }
+
+    pub fn route_type_definition(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_type_definition(path, line, col)
+    }
+
+    pub fn route_workspace_symbols(&mut self, kind: LspServerKind, query: &str) -> Option<u64> {
+        let client = self.clients.get_mut(&kind)?;
+        client.request_workspace_symbols(query)
+    }
+
+    pub fn route_workspace_symbols_all(&mut self, query: &str) -> Vec<(LspServerKind, u64)> {
+        let mut reqs = Vec::new();
+        for (&kind, client) in &mut self.clients {
+            if client.supports_workspace_symbols()
+                && let Some(req_id) = client.request_workspace_symbols(query)
+            {
+                reqs.push((kind, req_id));
+            }
+        }
+        reqs
+    }
+
+    pub fn route_signature_help(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: usize,
+        trigger_char: Option<&str>,
+    ) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_signature_help_with_trigger(path, line, col, trigger_char)
+    }
+
+    pub fn route_inlay_hints(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_inlay_hints(path, start_line, end_line)
+    }
+
+    pub fn route_document_highlight(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col: usize,
+    ) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_document_highlight(path, line, col)
+    }
+
+    pub fn route_semantic_tokens_full(&mut self, path: &Path) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_semantic_tokens_full(path)
+    }
+
+    pub fn route_call_hierarchy(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_call_hierarchy(path, line, col)
+    }
+
+    pub fn route_call_hierarchy_incoming(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let kind = server_kind_for_path(&item.target.path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_call_hierarchy_incoming(item)
+    }
+
+    pub fn route_call_hierarchy_outgoing(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let kind = server_kind_for_path(&item.target.path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_call_hierarchy_outgoing(item)
+    }
+
+    pub fn route_type_hierarchy(&mut self, path: &Path, line: usize, col: usize) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_type_hierarchy(path, line, col)
+    }
+
+    pub fn route_type_hierarchy_supertypes(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let kind = server_kind_for_path(&item.target.path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_type_hierarchy_supertypes(item)
+    }
+
+    pub fn route_type_hierarchy_subtypes(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let kind = server_kind_for_path(&item.target.path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_type_hierarchy_subtypes(item)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_range_formatting(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout_ms: u64,
+    ) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_range_formatting(
+            path,
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+            tab_size,
+            insert_spaces,
+            timeout_ms,
+        )
+    }
+
+    pub fn route_organize_imports(&mut self, path: &Path) -> Option<u64> {
+        let kind = server_kind_for_path(path)?;
+        let client = self.clients.get_mut(&kind)?;
+        client.request_organize_imports(path)
     }
 
     pub fn cancel_request(&mut self, kind: LspServerKind, id: u64) {
@@ -969,5 +1221,86 @@ mod tests {
         let _ = Duration::from_millis(1);
         let _ = ClientState::Disconnected;
         let _ = root;
+    }
+
+    #[test]
+    fn position_encoding_for_reports_negotiated_encoding_and_none_when_absent() {
+        let mut manager = LspManager::new();
+        assert_eq!(manager.position_encoding_for(LspServerKind::Rust), None);
+        assert_eq!(
+            manager.position_encoding_for_path(Path::new("main.rs")),
+            None
+        );
+        assert_eq!(
+            manager.position_encoding_for_path(Path::new("notes.txt")),
+            None
+        );
+
+        let (client_read, mut server_write) = std::io::pipe().unwrap();
+        let (mut server_read, client_write) = std::io::pipe().unwrap();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+
+        let server_thread = std::thread::spawn(move || {
+            let init_bytes = crate::transport::read_message(&mut server_read)
+                .unwrap()
+                .unwrap();
+            let init_val: serde_json::Value = serde_json::from_slice(&init_bytes).unwrap();
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": init_val["id"],
+                "result": {
+                    "capabilities": {
+                        "positionEncoding": "utf-8"
+                    }
+                }
+            });
+            crate::transport::write_message(&mut server_write, &serde_json::to_vec(&resp).unwrap())
+                .unwrap();
+            while let Ok(Some(msg_bytes)) = crate::transport::read_message(&mut server_read) {
+                let val: serde_json::Value = serde_json::from_slice(&msg_bytes).unwrap();
+                match val["method"].as_str() {
+                    Some("shutdown") => {
+                        let ok = json!({ "jsonrpc": "2.0", "id": val["id"], "result": null });
+                        crate::transport::write_message(
+                            &mut server_write,
+                            &serde_json::to_vec(&ok).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Some("exit") => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let mut client = LspClient::new();
+        let root = std::env::temp_dir();
+        client
+            .start_with_io(&root, client_read, client_write, move |ev| {
+                let _ = ev_tx.send(ev);
+            })
+            .unwrap();
+        let ev = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            ev,
+            LspEvent::Initialized {
+                position_encoding: PositionEncoding::Utf8
+            }
+        );
+
+        manager.clients.insert(LspServerKind::Rust, client);
+        assert_eq!(
+            manager.position_encoding_for(LspServerKind::Rust),
+            Some(PositionEncoding::Utf8)
+        );
+        assert_eq!(
+            manager.position_encoding_for_path(Path::new("lib.rs")),
+            Some(PositionEncoding::Utf8)
+        );
+        assert_eq!(manager.position_encoding_for(LspServerKind::Python), None);
+
+        manager.shutdown_all();
+        server_thread.join().unwrap();
+        assert_eq!(manager.position_encoding_for(LspServerKind::Rust), None);
     }
 }

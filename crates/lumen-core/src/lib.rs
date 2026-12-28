@@ -1,19 +1,31 @@
+pub mod bookmarks;
 pub mod buffers;
 pub mod commands;
 pub mod config;
 pub mod diagnostics;
+pub mod editing;
+pub mod encoding;
+pub mod file_ops;
 pub mod file_tree;
+pub mod file_watcher;
+pub mod folding;
 pub mod git;
 pub mod git_diff;
+pub mod git_scm;
 pub mod keybindings;
 pub mod lsp_ui_helpers;
+pub mod merge_conflict;
 pub mod nav_history;
 pub mod pane;
 pub mod project_search;
 pub mod projects;
+pub mod recent_workspaces;
 pub mod search;
 pub mod selection;
+pub mod semantic_tokens;
 pub mod session;
+pub mod snippets;
+pub mod symbols_fallback;
 pub mod syntax;
 pub mod text_pos;
 pub mod theme;
@@ -30,23 +42,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ropey::{Rope, RopeSlice};
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 
-pub use buffers::{BufferId, BufferManager, TabInfo};
+pub use buffers::{BufferId, BufferManager, TabInfo, TabMeta};
 pub use commands::{
     CommandEntry, CommandId, CommandMatch, CommandMatcher, all_command_ids, builtin_commands,
     command_entry,
 };
 pub use config::{
     EditorConfig, GitConfig, LspConfig, LspServerConfig, LumenConfig, MergedConfigResult,
-    SearchConfig, SessionConfig, TerminalConfig, ThemeConfig, UiConfig, config_path,
-    default_config_toml, default_workspace_config_toml, ensure_default_config_file,
+    SearchConfig, SessionConfig, TerminalConfig, ThemeConfig, UiConfig, WhitespaceRenderMode,
+    config_path, default_config_toml, default_workspace_config_toml, ensure_default_config_file,
     ensure_default_workspace_config_file, load_config, load_config_from_path, load_merged_config,
     load_merged_config_from_paths, merge_toml_tables, parse_hex_color, parse_hex_color_or,
     resolve_config_path_with_env, save_config, save_config_to_path,
     strip_restricted_workspace_keys, workspace_config_path,
 };
 pub use diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticStore, normalize_path};
+pub use encoding::{
+    DecodedText, FileEncoding, LineEnding, decode_bytes, decode_bytes_as, encode_raw_str,
+    encode_string, ensure_final_newline, trim_trailing_whitespace,
+};
 pub use file_tree::{FileTree, TreeRow};
-pub use git::detect_git_branch;
+pub use git::{GitFileStatusKind, GitStatusBadge, detect_git_branch, git_badge_for_status};
 pub use git_diff::{
     DiffMarkers, GitHeadResult, GitHeadStatus, LineDiffKind, MAX_GIT_DIFF_BYTES,
     MAX_GIT_DIFF_LINES, compute_line_diff, compute_line_diff_guarded, exceeds_diff_caps,
@@ -78,6 +94,10 @@ pub use projects::{
 };
 pub use search::{MatchSpan, SearchState};
 pub use selection::Selection;
+pub use semantic_tokens::{
+    DocumentHighlightItem, DocumentHighlightKind, InlayHintItem, InlayHintKind,
+    SemanticTokenLegend, SemanticTokenSpan,
+};
 pub use session::{
     LAST_WORKSPACE_FILENAME, SESSION_SCHEMA_VERSION, SavedLayout, SavedPane, SavedTerminalNode,
     SavedTerminalSession, SavedTerminalSplitAxis, SavedViewState, SavedWorkspaceNode,
@@ -136,12 +156,12 @@ pub const MAX_CURSORS: usize = 200;
 /// Process-wide unique content-generation tokens. Every Document state gets a value
 /// never handed out before, so equal generations imply identical content/syntax
 /// even across document replacement (reload) at the same buffer id.
-fn next_content_generation() -> u64 {
+pub(crate) fn next_content_generation() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn write_rope_atomic(path: &Path, rope: &Rope) -> io::Result<()> {
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static DOC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     if path.as_os_str().is_empty() {
@@ -185,7 +205,7 @@ fn write_rope_atomic(path: &Path, rope: &Rope) -> io::Result<()> {
 
     let write_res = (|| -> io::Result<()> {
         let mut writer = BufWriter::new(file);
-        rope.write_to(&mut writer)?;
+        writer.write_all(bytes)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
         Ok(())
@@ -205,21 +225,23 @@ fn write_rope_atomic(path: &Path, rope: &Rope) -> io::Result<()> {
 }
 
 pub struct Document {
-    rope: Rope,
-    cursor_char: usize,
-    selection_anchor: Option<usize>,
-    preferred_col: Option<usize>,
-    selections: Vec<Selection>,
-    primary_index: usize,
-    preferred_cols: Vec<Option<usize>>,
-    path: Option<PathBuf>,
-    dirty: bool,
-    undo_history: UndoHistory,
-    language: Language,
-    syntax_tree: Option<Tree>,
-    parser: Option<Parser>,
-    parse_stats: ParseStats,
-    content_generation: u64,
+    pub(crate) rope: Rope,
+    pub(crate) cursor_char: usize,
+    pub(crate) selection_anchor: Option<usize>,
+    pub(crate) preferred_col: Option<usize>,
+    pub(crate) selections: Vec<Selection>,
+    pub(crate) primary_index: usize,
+    pub(crate) preferred_cols: Vec<Option<usize>>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) dirty: bool,
+    pub(crate) undo_history: UndoHistory,
+    pub(crate) language: Language,
+    pub(crate) syntax_tree: Option<Tree>,
+    pub(crate) parser: Option<Parser>,
+    pub(crate) parse_stats: ParseStats,
+    pub(crate) content_generation: u64,
+    pub(crate) encoding: FileEncoding,
+    pub(crate) line_ending: LineEnding,
 }
 
 impl Default for Document {
@@ -246,6 +268,8 @@ impl Clone for Document {
             parser: Self::create_parser(self.language),
             parse_stats: self.parse_stats,
             content_generation: self.content_generation,
+            encoding: self.encoding,
+            line_ending: self.line_ending,
         }
     }
 }
@@ -264,6 +288,8 @@ impl fmt::Debug for Document {
             .field("language", &self.language)
             .field("has_syntax_tree", &self.syntax_tree.is_some())
             .field("parse_stats", &self.parse_stats)
+            .field("encoding", &self.encoding)
+            .field("line_ending", &self.line_ending)
             .finish()
     }
 }
@@ -286,10 +312,13 @@ impl Document {
             parser: None,
             parse_stats: ParseStats::default(),
             content_generation: next_content_generation(),
+            encoding: FileEncoding::Utf8,
+            line_ending: LineEnding::Lf,
         }
     }
 
     pub fn from_text(text: &str) -> Self {
+        let line_ending = LineEnding::detect(text);
         Self {
             rope: Rope::from_str(text),
             cursor_char: 0,
@@ -306,10 +335,13 @@ impl Document {
             parser: None,
             parse_stats: ParseStats::default(),
             content_generation: next_content_generation(),
+            encoding: FileEncoding::Utf8,
+            line_ending,
         }
     }
 
     pub fn from_text_with_language(text: &str, language: Language) -> Self {
+        let line_ending = LineEnding::detect(text);
         let mut doc = Self {
             rope: Rope::from_str(text),
             cursor_char: 0,
@@ -326,6 +358,8 @@ impl Document {
             parser: None,
             parse_stats: ParseStats::default(),
             content_generation: next_content_generation(),
+            encoding: FileEncoding::Utf8,
+            line_ending,
         };
         if language != Language::PlainText {
             doc.full_parse();
@@ -335,10 +369,18 @@ impl Document {
 
     pub fn open_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let path_ref = path.as_ref();
-        let content = std::fs::read_to_string(path_ref)?;
-        let language = Language::from_path_and_content(Some(path_ref), &content);
+        let bytes = std::fs::read(path_ref)?;
+        let (encoding, text_slice) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            (FileEncoding::Utf8Bom, rest)
+        } else {
+            (FileEncoding::Utf8, bytes.as_slice())
+        };
+        let content = std::str::from_utf8(text_slice)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let line_ending = LineEnding::detect(content);
+        let language = Language::from_path_and_content(Some(path_ref), content);
         let mut doc = Self {
-            rope: Rope::from_str(&content),
+            rope: Rope::from_str(content),
             cursor_char: 0,
             selection_anchor: None,
             preferred_col: None,
@@ -353,6 +395,8 @@ impl Document {
             parser: None,
             parse_stats: ParseStats::default(),
             content_generation: next_content_generation(),
+            encoding,
+            line_ending,
         };
         if language != Language::PlainText {
             doc.full_parse();
@@ -360,23 +404,197 @@ impl Document {
         Ok(doc)
     }
 
-    pub fn save_file(&mut self) -> io::Result<()> {
+    pub fn open_file_with_encoding<P: AsRef<Path>>(
+        path: P,
+        explicit_encoding: Option<FileEncoding>,
+    ) -> io::Result<Self> {
+        let path_ref = path.as_ref();
+        let bytes = std::fs::read(path_ref)?;
+        let decoded = match explicit_encoding {
+            Some(enc) => decode_bytes_as(&bytes, enc),
+            None => decode_bytes(&bytes),
+        };
+        let language = Language::from_path_and_content(Some(path_ref), &decoded.text);
+        let mut doc = Self {
+            rope: Rope::from_str(&decoded.text),
+            cursor_char: 0,
+            selection_anchor: None,
+            preferred_col: None,
+            selections: vec![Selection::caret(0)],
+            primary_index: 0,
+            preferred_cols: vec![None],
+            path: Some(path_ref.to_path_buf()),
+            dirty: false,
+            undo_history: UndoHistory::new(),
+            language,
+            syntax_tree: None,
+            parser: None,
+            parse_stats: ParseStats::default(),
+            content_generation: next_content_generation(),
+            encoding: decoded.encoding,
+            line_ending: decoded.line_ending,
+        };
+        if language != Language::PlainText {
+            doc.full_parse();
+        }
+        Ok(doc)
+    }
+
+    pub fn reopen_with_encoding(&mut self, encoding: FileEncoding) -> io::Result<()> {
         let Some(path) = self.path.as_deref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot reopen unnamed document without a path",
+            ));
+        };
+        let bytes = std::fs::read(path)?;
+        let decoded = decode_bytes_as(&bytes, encoding);
+        let new_lang = Language::from_path_and_content(Some(path), &decoded.text);
+        self.rope = Rope::from_str(&decoded.text);
+        self.encoding = decoded.encoding;
+        self.line_ending = decoded.line_ending;
+        self.undo_history = UndoHistory::new();
+        self.dirty = false;
+        self.commit_single(0, None);
+        self.language = new_lang;
+        self.full_parse();
+        Ok(())
+    }
+
+    pub fn encoding(&self) -> FileEncoding {
+        self.encoding
+    }
+
+    pub fn set_encoding(&mut self, encoding: FileEncoding) {
+        self.encoding = encoding;
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    pub fn set_line_ending(&mut self, eol: LineEnding) {
+        self.line_ending = eol;
+    }
+
+    pub fn convert_line_ending(&mut self, eol: LineEnding) {
+        self.line_ending = eol;
+        let current = self.rope.to_string();
+        let converted = LineEnding::apply_to_str(&current, eol);
+        if converted != current {
+            self.replace_all_text_undoable(&converted);
+        }
+    }
+
+    pub(crate) fn replace_all_text_undoable(&mut self, new_text: &str) {
+        let before_sels = self.selections.clone();
+        let before_primary = self.primary_index;
+        let old_text = self.rope.to_string();
+        if old_text == new_text {
+            return;
+        }
+        let mut ops = Vec::with_capacity(2);
+        if !old_text.is_empty() {
+            let del_op = EditOp {
+                pos_char: 0,
+                text: old_text,
+                is_insert: false,
+            };
+            self.apply_edit_op(&del_op, false);
+            ops.push(del_op);
+        }
+        if !new_text.is_empty() {
+            let ins_op = EditOp {
+                pos_char: 0,
+                text: new_text.to_string(),
+                is_insert: true,
+            };
+            self.apply_edit_op(&ins_op, true);
+            ops.push(ins_op);
+        }
+        let new_len = self.rope.len_chars();
+        let clamped: Vec<(Selection, Option<usize>, bool)> = before_sels
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                (
+                    Selection::new(s.anchor.min(new_len), s.head.min(new_len)),
+                    None,
+                    idx == before_primary,
+                )
+            })
+            .collect();
+        self.commit_items(clamped);
+        self.undo_history.record_with_selections(
+            ops,
+            before_sels,
+            before_primary,
+            self.selections.clone(),
+            self.primary_index,
+            false,
+        );
+        self.dirty = self.undo_history.is_dirty();
+    }
+
+    fn prepare_text_for_save(&mut self, trim_trailing_ws: bool, insert_final_nl: bool) {
+        if !trim_trailing_ws && !insert_final_nl {
+            return;
+        }
+        let current = self.rope.to_string();
+        let mut updated = if trim_trailing_ws {
+            trim_trailing_whitespace(&current)
+        } else {
+            current.clone()
+        };
+        if insert_final_nl {
+            updated = ensure_final_newline(&updated, self.line_ending).into_owned();
+        }
+        if updated != current {
+            self.replace_all_text_undoable(&updated);
+        }
+    }
+
+    pub fn save_file(&mut self) -> io::Result<()> {
+        self.save_file_with_options(false, false)
+    }
+
+    pub fn save_file_with_options(
+        &mut self,
+        trim_trailing_ws: bool,
+        insert_final_nl: bool,
+    ) -> io::Result<()> {
+        if self.path.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot save unnamed document without a path",
             ));
-        };
-        write_rope_atomic(path, &self.rope)?;
+        }
+        self.prepare_text_for_save(trim_trailing_ws, insert_final_nl);
+        let text = self.rope.to_string();
+        let bytes = encode_raw_str(&text, self.encoding);
+        let path = self.path.as_deref().expect("checked path.is_none()");
+        write_bytes_atomic(path, &bytes)?;
         self.undo_history.mark_saved();
         self.dirty = self.undo_history.is_dirty();
         Ok(())
     }
 
     pub fn save_file_as<P: AsRef<Path>>(&mut self, path: P) -> io::Result<()> {
+        self.save_file_as_with_options(path, false, false)
+    }
+
+    pub fn save_file_as_with_options<P: AsRef<Path>>(
+        &mut self,
+        path: P,
+        trim_trailing_ws: bool,
+        insert_final_nl: bool,
+    ) -> io::Result<()> {
         let path_buf = path.as_ref().to_path_buf();
-        write_rope_atomic(&path_buf, &self.rope)?;
-        let new_lang = Language::from_path_and_content(Some(&path_buf), &self.text());
+        self.prepare_text_for_save(trim_trailing_ws, insert_final_nl);
+        let text = self.rope.to_string();
+        let bytes = encode_raw_str(&text, self.encoding);
+        write_bytes_atomic(&path_buf, &bytes)?;
+        let new_lang = Language::from_path_and_content(Some(&path_buf), &text);
         self.path = Some(path_buf);
         self.undo_history.mark_saved();
         self.dirty = self.undo_history.is_dirty();
@@ -429,7 +647,7 @@ impl Document {
             .unwrap_or_else(|| Selection::caret(self.cursor_char))
     }
 
-    fn snap_char(&self, pos: usize) -> usize {
+    pub(crate) fn snap_char(&self, pos: usize) -> usize {
         let len = self.rope.len_chars();
         let mut clamped = pos.min(len);
         if clamped > 0
@@ -442,7 +660,7 @@ impl Document {
         clamped
     }
 
-    fn sync_legacy_from_primary(&mut self) {
+    pub(crate) fn sync_legacy_from_primary(&mut self) {
         let Some(primary) = self
             .selections
             .get(self.primary_index)
@@ -468,7 +686,7 @@ impl Document {
             .flatten();
     }
 
-    fn commit_items(&mut self, mut items: Vec<(Selection, Option<usize>, bool)>) {
+    pub(crate) fn commit_items(&mut self, mut items: Vec<(Selection, Option<usize>, bool)>) {
         if items.is_empty() {
             let pos = self.snap_char(self.cursor_char);
             items.push((Selection::caret(pos), self.preferred_col, true));
@@ -539,7 +757,7 @@ impl Document {
         self.sync_legacy_from_primary();
     }
 
-    fn commit_single(&mut self, head: usize, anchor: Option<usize>) {
+    pub(crate) fn commit_single(&mut self, head: usize, anchor: Option<usize>) {
         let head = self.snap_char(head);
         let anchor = anchor.map(|a| self.snap_char(a)).unwrap_or(head);
         self.commit_items(vec![(Selection::new(anchor, head), None, true)]);
@@ -1504,7 +1722,7 @@ impl Document {
         self.commit_items(items);
     }
 
-    fn apply_edit_op(&mut self, op: &EditOp, is_insert: bool) {
+    pub(crate) fn apply_edit_op(&mut self, op: &EditOp, is_insert: bool) {
         self.content_generation = next_content_generation();
         if is_insert {
             let pending_edit = if self.syntax_tree.is_some() {
@@ -1925,7 +2143,7 @@ impl Document {
         (tree, bytes_read)
     }
 
-    fn usable_line_len_chars(slice: RopeSlice<'_>) -> usize {
+    pub(crate) fn usable_line_len_chars(slice: RopeSlice<'_>) -> usize {
         let len = slice.len_chars();
         if len >= 2 && slice.char(len - 2) == '\r' && slice.char(len - 1) == '\n' {
             len - 2
@@ -1936,11 +2154,11 @@ impl Document {
         }
     }
 
-    fn is_word_char(ch: char) -> bool {
+    pub(crate) fn is_word_char(ch: char) -> bool {
         ch.is_alphanumeric() || ch == '_'
     }
 
-    fn is_line_break_char(ch: char) -> bool {
+    pub(crate) fn is_line_break_char(ch: char) -> bool {
         matches!(
             ch,
             '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'

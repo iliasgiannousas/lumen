@@ -5,13 +5,19 @@ pub mod transport;
 
 pub use features::{
     CodeActionItem, CommandDto, CompletionCandidate, HoverInfo, ParsedCompletion,
-    ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto, cancel_request_notification,
-    code_action_kind_tag, completion_kind_tag, hover_contents_to_markdown,
+    ParsedOrganizeImports, ParsedWorkspaceEdit, PrepareRenameInfo, RangeDto,
+    cancel_request_notification, code_action_kind_tag, completion_kind_tag,
+    hover_contents_to_markdown, parse_call_hierarchy_incoming_value,
+    parse_call_hierarchy_outgoing_value, parse_call_hierarchy_prepare_value,
     parse_code_action_item_value, parse_code_actions_response_value, parse_completion_response,
-    parse_completion_response_value, parse_document_symbols_response,
-    parse_document_symbols_response_value, parse_formatting_response_value, parse_hover_response,
-    parse_hover_response_value, parse_prepare_rename_response, parse_prepare_rename_response_value,
-    parse_workspace_edit, parse_workspace_edit_value, symbol_kind_tag,
+    parse_completion_response_value, parse_document_highlights_response_value,
+    parse_document_symbols_response, parse_document_symbols_response_value,
+    parse_formatting_response_value, parse_formatting_response_value_with_encoding,
+    parse_hover_response, parse_hover_response_value, parse_inlay_hints_response_value,
+    parse_locations_value, parse_organize_imports_response_value, parse_prepare_rename_response,
+    parse_prepare_rename_response_value, parse_semantic_tokens_response_value,
+    parse_signature_help_response_value, parse_type_hierarchy_items_value, parse_workspace_edit,
+    parse_workspace_edit_value, parse_workspace_symbols_response_value, symbol_kind_tag,
 };
 pub use manager::{
     LspManager, LspServerKind, LspStatus, OpenDocument, ResolvedServerConfig,
@@ -19,12 +25,12 @@ pub use manager::{
     server_kind_for_language, server_kind_for_path,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,8 +38,10 @@ use std::time::{Duration, Instant};
 pub use lsp_types;
 pub use lumen_core::{DiagnosticItem, DiagnosticSeverity, normalize_path};
 pub use protocol::{
-    LocationTarget, LspError, PositionEncoding, char_col_to_lsp_col, lsp_col_to_char_col,
-    parse_goto_definition_response, parse_publish_diagnostics, parse_publish_diagnostics_with_text,
+    LocationTarget, LspError, PositionEncoding, char_col_to_lsp_col, decode_semantic_tokens_data,
+    extract_semantic_tokens_legend, lsp_col_to_byte_in_line, lsp_col_to_char_col,
+    lsp_col_to_utf16_col, parse_goto_definition_response, parse_locations_response,
+    parse_locations_response_value, parse_publish_diagnostics, parse_publish_diagnostics_with_text,
     path_to_uri, uri_to_path,
 };
 
@@ -145,6 +153,55 @@ fn find_windows_executable(
 const DID_CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
 const SHUTDOWN_RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CHILD_EXIT_TIMEOUT: Duration = Duration::from_millis(200);
+const HIERARCHY_CACHE_MAX_ENTRIES: usize = 512;
+
+type HierarchyCacheKey = (PathBuf, usize, u32);
+
+struct BoundedHierarchyCache<V> {
+    map: HashMap<HierarchyCacheKey, V>,
+    order: VecDeque<HierarchyCacheKey>,
+    max_entries: usize,
+}
+
+impl<V> BoundedHierarchyCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, key: &HierarchyCacheKey) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: HierarchyCacheKey, value: V) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+
+    fn remove_path(&mut self, norm_path: &Path) {
+        self.map.retain(|(p, _, _), _| p.as_path() != norm_path);
+        self.order.retain(|(p, _, _)| p.as_path() != norm_path);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClientState {
@@ -206,6 +263,46 @@ impl LspServerConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbolItem {
+    pub name: String,
+    pub kind_tag: &'static str,
+    pub container_name: Option<String>,
+    pub target: LocationTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureInfo {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<ParameterInfo>,
+    pub active_parameter: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHelpInfo {
+    pub signatures: Vec<SignatureInfo>,
+    pub active_signature: Option<u32>,
+    pub active_parameter: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HierarchyItemInfo {
+    pub name: String,
+    pub kind_tag: &'static str,
+    pub detail: Option<String>,
+    pub target: LocationTarget,
+    pub selection_line: usize,
+    pub selection_col_utf16: u32,
+    pub children: Vec<HierarchyItemInfo>,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum LspEvent {
@@ -219,6 +316,65 @@ pub enum LspEvent {
     DefinitionResult {
         request_id: u64,
         target: Option<LocationTarget>,
+    },
+    ReferencesResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    ImplementationResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    TypeDefinitionResult {
+        request_id: u64,
+        targets: Vec<LocationTarget>,
+        error: Option<String>,
+    },
+    WorkspaceSymbolsResult {
+        request_id: u64,
+        symbols: Vec<WorkspaceSymbolItem>,
+        error: Option<String>,
+    },
+    SignatureHelpResult {
+        request_id: u64,
+        info: Option<SignatureHelpInfo>,
+        error: Option<String>,
+    },
+    InlayHintsResult {
+        request_id: u64,
+        path: PathBuf,
+        hints: Vec<lumen_core::InlayHintItem>,
+        error: Option<String>,
+    },
+    DocumentHighlightResult {
+        request_id: u64,
+        path: PathBuf,
+        highlights: Vec<lumen_core::DocumentHighlightItem>,
+        error: Option<String>,
+    },
+    SemanticTokensResult {
+        request_id: u64,
+        path: PathBuf,
+        data: Vec<u32>,
+        result_id: Option<String>,
+        error: Option<String>,
+    },
+    CallHierarchyResult {
+        request_id: u64,
+        items: Vec<HierarchyItemInfo>,
+        error: Option<String>,
+    },
+    TypeHierarchyResult {
+        request_id: u64,
+        items: Vec<HierarchyItemInfo>,
+        error: Option<String>,
+    },
+    OrganizeImportsResult {
+        request_id: u64,
+        edits: Vec<lumen_core::Utf16TextEdit>,
+        error: Option<String>,
     },
     CompletionResult {
         request_id: u64,
@@ -300,6 +456,88 @@ enum CoordMsg {
         line: usize,
         col_chars: usize,
     },
+    RequestReferences {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+        include_declaration: bool,
+    },
+    RequestImplementation {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+    },
+    RequestTypeDefinition {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+    },
+    RequestWorkspaceSymbols {
+        request_id: u64,
+        query: String,
+    },
+    RequestSignatureHelp {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+        trigger_char: Option<String>,
+    },
+    RequestInlayHints {
+        request_id: u64,
+        path: PathBuf,
+        start_line: usize,
+        end_line: usize,
+    },
+    RequestDocumentHighlight {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+    },
+    RequestSemanticTokensFull {
+        request_id: u64,
+        path: PathBuf,
+    },
+    RequestCallHierarchy {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+    },
+    RequestCallHierarchyIncoming {
+        request_id: u64,
+        path: PathBuf,
+        selection_line: usize,
+        selection_col_utf16: u32,
+    },
+    RequestCallHierarchyOutgoing {
+        request_id: u64,
+        path: PathBuf,
+        selection_line: usize,
+        selection_col_utf16: u32,
+    },
+    RequestTypeHierarchy {
+        request_id: u64,
+        path: PathBuf,
+        line: usize,
+        col_chars: usize,
+    },
+    RequestTypeHierarchySupertypes {
+        request_id: u64,
+        path: PathBuf,
+        selection_line: usize,
+        selection_col_utf16: u32,
+    },
+    RequestTypeHierarchySubtypes {
+        request_id: u64,
+        path: PathBuf,
+        selection_line: usize,
+        selection_col_utf16: u32,
+    },
     RequestCompletion {
         request_id: u64,
         path: PathBuf,
@@ -354,6 +592,21 @@ enum CoordMsg {
         insert_spaces: bool,
         timeout_ms: u64,
     },
+    RequestRangeFormatting {
+        request_id: u64,
+        path: PathBuf,
+        start_line: usize,
+        start_col_chars: usize,
+        end_line: usize,
+        end_col_chars: usize,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout_ms: u64,
+    },
+    RequestOrganizeImports {
+        request_id: u64,
+        path: PathBuf,
+    },
     CancelRequest {
         id: u64,
     },
@@ -373,6 +626,20 @@ struct OpenDoc {
 enum PendingRequestKind {
     Initialize,
     Definition,
+    References,
+    Implementation,
+    TypeDefinition,
+    WorkspaceSymbols,
+    SignatureHelp,
+    InlayHints,
+    DocumentHighlight,
+    SemanticTokensFull,
+    CallHierarchyPrepare,
+    CallHierarchyIncoming,
+    CallHierarchyOutgoing,
+    TypeHierarchyPrepare,
+    TypeHierarchySupertypes,
+    TypeHierarchySubtypes,
     Completion,
     Hover,
     PrepareRename,
@@ -382,6 +649,10 @@ enum PendingRequestKind {
     CodeActionResolve,
     ExecuteCommand,
     Formatting,
+    RangeFormatting,
+    OrganizeImports,
+    OrganizeImportsResolve,
+    OrganizeImportsExecuteCommand,
     Shutdown,
 }
 
@@ -389,6 +660,8 @@ pub struct LspClient {
     state_code: Arc<AtomicU8>,
     encoding_code: Arc<AtomicU8>,
     server_capabilities: Arc<OnceLock<lsp_types::ServerCapabilities>>,
+    type_hierarchy_supported: Arc<AtomicBool>,
+    semantic_tokens_legend: Arc<OnceLock<lumen_core::SemanticTokenLegend>>,
     next_request_id: Arc<AtomicU64>,
     cmd_tx: Option<mpsc::Sender<CoordMsg>>,
     child: Option<Child>,
@@ -426,6 +699,8 @@ impl LspClient {
             state_code: Arc::new(AtomicU8::new(ClientState::Disconnected.to_u8())),
             encoding_code: Arc::new(AtomicU8::new(encoding_to_u8(PositionEncoding::Utf16))),
             server_capabilities: Arc::new(OnceLock::new()),
+            type_hierarchy_supported: Arc::new(AtomicBool::new(false)),
+            semantic_tokens_legend: Arc::new(OnceLock::new()),
             next_request_id: Arc::new(AtomicU64::new(2)),
             cmd_tx: None,
             child: None,
@@ -510,6 +785,110 @@ impl LspClient {
             .get()
             .and_then(|caps| caps.execute_command_provider.as_ref())
             .is_some()
+    }
+
+    pub fn supports_references(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.references_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
+    }
+
+    pub fn supports_implementation(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.implementation_provider.as_ref())
+            .is_some_and(|p| {
+                !matches!(
+                    p,
+                    lsp_types::ImplementationProviderCapability::Simple(false)
+                )
+            })
+    }
+
+    pub fn supports_type_definition(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.type_definition_provider.as_ref())
+            .is_some_and(|p| {
+                !matches!(
+                    p,
+                    lsp_types::TypeDefinitionProviderCapability::Simple(false)
+                )
+            })
+    }
+
+    pub fn supports_workspace_symbols(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.workspace_symbol_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
+    }
+
+    pub fn supports_signature_help(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.signature_help_provider.as_ref())
+            .is_some()
+    }
+
+    pub fn signature_help_trigger_chars(&self) -> &[String] {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.signature_help_provider.as_ref())
+            .and_then(|p| p.trigger_characters.as_ref())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn supports_inlay_hints(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.inlay_hint_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
+    }
+
+    pub fn supports_document_highlight(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.document_highlight_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
+    }
+
+    pub fn supports_semantic_tokens(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.semantic_tokens_provider.as_ref())
+            .is_some()
+    }
+
+    pub fn semantic_tokens_legend(&self) -> Option<&lumen_core::SemanticTokenLegend> {
+        self.semantic_tokens_legend.get()
+    }
+
+    pub fn supports_call_hierarchy(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.call_hierarchy_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::CallHierarchyServerCapability::Simple(false)))
+    }
+
+    pub fn supports_type_hierarchy(&self) -> bool {
+        self.type_hierarchy_supported.load(Ordering::Acquire)
+    }
+
+    pub fn supports_range_formatting(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.document_range_formatting_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::OneOf::Left(false)))
+    }
+
+    pub fn supports_folding_range(&self) -> bool {
+        self.server_capabilities
+            .get()
+            .and_then(|caps| caps.folding_range_provider.as_ref())
+            .is_some_and(|p| !matches!(p, lsp_types::FoldingRangeProviderCapability::Simple(false)))
     }
 
     pub fn state(&self) -> ClientState {
@@ -644,6 +1023,9 @@ impl LspClient {
             .to_string();
 
         self.server_capabilities = Arc::new(OnceLock::new());
+        self.type_hierarchy_supported
+            .store(false, Ordering::Release);
+        self.semantic_tokens_legend = Arc::new(OnceLock::new());
         self.encoding_code
             .store(encoding_to_u8(PositionEncoding::Utf16), Ordering::Release);
         self.next_request_id.store(2, Ordering::Release);
@@ -665,6 +1047,8 @@ impl LspClient {
         let state_code = Arc::clone(&self.state_code);
         let encoding_code = Arc::clone(&self.encoding_code);
         let server_caps = Arc::clone(&self.server_capabilities);
+        let type_hierarchy_supported = Arc::clone(&self.type_hierarchy_supported);
+        let semantic_tokens_legend = Arc::clone(&self.semantic_tokens_legend);
         let next_req_id = Arc::clone(&self.next_request_id);
         let max_completion_items = self.max_completion_items;
 
@@ -679,6 +1063,8 @@ impl LspClient {
                     state_code,
                     encoding_code,
                     server_caps,
+                    type_hierarchy_supported,
+                    semantic_tokens_legend,
                     next_req_id,
                     max_completion_items,
                     initialization_options,
@@ -970,6 +1356,250 @@ impl LspClient {
         Some(request_id)
     }
 
+    fn send_ready_msg(&mut self, build: impl FnOnce(u64) -> CoordMsg) -> Option<u64> {
+        if self.state() != ClientState::Ready {
+            return None;
+        }
+        let tx = self.cmd_tx.as_ref()?;
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        if tx.send(build(request_id)).is_err() {
+            return None;
+        }
+        Some(request_id)
+    }
+
+    pub fn request_references(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        self.request_references_ex(path, line, col_chars, true)
+    }
+
+    pub fn request_references_ex(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+        include_declaration: bool,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestReferences {
+            request_id,
+            path,
+            line,
+            col_chars,
+            include_declaration,
+        })
+    }
+
+    pub fn request_implementation(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestImplementation {
+            request_id,
+            path,
+            line,
+            col_chars,
+        })
+    }
+
+    pub fn request_type_definition(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestTypeDefinition {
+            request_id,
+            path,
+            line,
+            col_chars,
+        })
+    }
+
+    pub fn request_workspace_symbols(&mut self, query: &str) -> Option<u64> {
+        let query = query.to_string();
+        self.send_ready_msg(|request_id| CoordMsg::RequestWorkspaceSymbols { request_id, query })
+    }
+
+    pub fn request_signature_help(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        self.request_signature_help_with_trigger(path, line, col_chars, None)
+    }
+
+    pub fn request_signature_help_with_trigger(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+        trigger_char: Option<&str>,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        let trigger_char = trigger_char.map(str::to_string);
+        self.send_ready_msg(|request_id| CoordMsg::RequestSignatureHelp {
+            request_id,
+            path,
+            line,
+            col_chars,
+            trigger_char,
+        })
+    }
+
+    pub fn request_inlay_hints(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestInlayHints {
+            request_id,
+            path,
+            start_line,
+            end_line,
+        })
+    }
+
+    pub fn request_document_highlight(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestDocumentHighlight {
+            request_id,
+            path,
+            line,
+            col_chars,
+        })
+    }
+
+    pub fn request_semantic_tokens_full(&mut self, path: &Path) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestSemanticTokensFull { request_id, path })
+    }
+
+    pub fn request_call_hierarchy(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestCallHierarchy {
+            request_id,
+            path,
+            line,
+            col_chars,
+        })
+    }
+
+    pub fn request_call_hierarchy_incoming(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let path = item.target.path.clone();
+        let selection_line = item.selection_line;
+        let selection_col_utf16 = item.selection_col_utf16;
+        self.send_ready_msg(|request_id| CoordMsg::RequestCallHierarchyIncoming {
+            request_id,
+            path,
+            selection_line,
+            selection_col_utf16,
+        })
+    }
+
+    pub fn request_call_hierarchy_outgoing(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let path = item.target.path.clone();
+        let selection_line = item.selection_line;
+        let selection_col_utf16 = item.selection_col_utf16;
+        self.send_ready_msg(|request_id| CoordMsg::RequestCallHierarchyOutgoing {
+            request_id,
+            path,
+            selection_line,
+            selection_col_utf16,
+        })
+    }
+
+    pub fn request_type_hierarchy(
+        &mut self,
+        path: &Path,
+        line: usize,
+        col_chars: usize,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestTypeHierarchy {
+            request_id,
+            path,
+            line,
+            col_chars,
+        })
+    }
+
+    pub fn request_type_hierarchy_supertypes(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let path = item.target.path.clone();
+        let selection_line = item.selection_line;
+        let selection_col_utf16 = item.selection_col_utf16;
+        self.send_ready_msg(|request_id| CoordMsg::RequestTypeHierarchySupertypes {
+            request_id,
+            path,
+            selection_line,
+            selection_col_utf16,
+        })
+    }
+
+    pub fn request_type_hierarchy_subtypes(&mut self, item: &HierarchyItemInfo) -> Option<u64> {
+        let path = item.target.path.clone();
+        let selection_line = item.selection_line;
+        let selection_col_utf16 = item.selection_col_utf16;
+        self.send_ready_msg(|request_id| CoordMsg::RequestTypeHierarchySubtypes {
+            request_id,
+            path,
+            selection_line,
+            selection_col_utf16,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_range_formatting(
+        &mut self,
+        path: &Path,
+        start_line: usize,
+        start_col_chars: usize,
+        end_line: usize,
+        end_col_chars: usize,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout_ms: u64,
+    ) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestRangeFormatting {
+            request_id,
+            path,
+            start_line,
+            start_col_chars,
+            end_line,
+            end_col_chars,
+            tab_size,
+            insert_spaces,
+            timeout_ms,
+        })
+    }
+
+    pub fn request_organize_imports(&mut self, path: &Path) -> Option<u64> {
+        let path = path.to_path_buf();
+        self.send_ready_msg(|request_id| CoordMsg::RequestOrganizeImports { request_id, path })
+    }
+
     pub fn cancel_request(&mut self, id: u64) {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(CoordMsg::CancelRequest { id });
@@ -1027,6 +1657,9 @@ impl LspClient {
         }
 
         self.server_capabilities = Arc::new(OnceLock::new());
+        self.type_hierarchy_supported
+            .store(false, Ordering::Release);
+        self.semantic_tokens_legend = Arc::new(OnceLock::new());
         self.encoding_code
             .store(encoding_to_u8(PositionEncoding::Utf16), Ordering::Release);
         self.state_code
@@ -1071,10 +1704,17 @@ struct CoordContext<W: Write, F: FnMut(LspEvent)> {
     pending_changes: HashMap<PathBuf, Instant>,
     pending_requests: HashMap<u64, PendingRequestKind>,
     pending_formatting: HashMap<u64, Instant>,
+    pending_paths: HashMap<u64, PathBuf>,
+    pending_organize_resolve: HashMap<u64, (u64, PathBuf)>,
+    pending_organize_execute: HashMap<u64, (u64, PathBuf)>,
+    call_hierarchy_cache: BoundedHierarchyCache<lsp_types::CallHierarchyItem>,
+    type_hierarchy_cache: BoundedHierarchyCache<lsp_types::TypeHierarchyItem>,
     deferred_cmds: Vec<CoordMsg>,
     state_code: Arc<AtomicU8>,
     encoding_code: Arc<AtomicU8>,
     server_caps: Arc<OnceLock<lsp_types::ServerCapabilities>>,
+    type_hierarchy_supported: Arc<AtomicBool>,
+    semantic_tokens_legend: Arc<OnceLock<lumen_core::SemanticTokenLegend>>,
     next_req_id: Arc<AtomicU64>,
     max_completion_items: usize,
     on_event: F,
@@ -1230,6 +1870,7 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
         for id in expired {
             self.pending_formatting.remove(&id);
             self.pending_requests.remove(&id);
+            self.pending_paths.remove(&id);
             self.emit(LspEvent::FormatResult {
                 request_id: id,
                 edits: Vec::new(),
@@ -1351,6 +1992,8 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
             CoordMsg::DidClose { path } => {
                 let norm = normalize_path(&path);
                 self.pending_changes.remove(&norm);
+                self.call_hierarchy_cache.remove_path(&norm);
+                self.type_hierarchy_cache.remove_path(&norm);
                 let uri = match self.docs.remove(&norm) {
                     Some(doc) => doc.uri,
                     None => match path_to_uri(&norm) {
@@ -1748,6 +2391,7 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                     },
                     work_done_progress_params: Default::default(),
                 };
+                self.pending_paths.insert(request_id, norm);
                 self.send_request(
                     request_id,
                     "textDocument/formatting",
@@ -1759,12 +2403,656 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                         request_id,
                         Instant::now() + Duration::from_millis(timeout_ms),
                     );
+                } else {
+                    self.pending_paths.remove(&request_id);
                 }
+            }
+            CoordMsg::RequestRangeFormatting {
+                request_id,
+                path,
+                start_line,
+                start_col_chars,
+                end_line,
+                end_col_chars,
+                tab_size,
+                insert_spaces,
+                timeout_ms,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::FormatResult {
+                        request_id,
+                        edits: Vec::new(),
+                        timed_out: false,
+                        error: Some("failed to load document for range formatting".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let start_line_str = protocol::line_at(&doc.text, start_line).unwrap_or("");
+                let end_line_str = protocol::line_at(&doc.text, end_line).unwrap_or("");
+                let start_char =
+                    char_col_to_lsp_col(start_line_str, start_col_chars, self.encoding);
+                let end_char = char_col_to_lsp_col(end_line_str, end_col_chars, self.encoding);
+                let params = lsp_types::DocumentRangeFormattingParams {
+                    text_document: lsp_types::TextDocumentIdentifier {
+                        uri: doc.uri.clone(),
+                    },
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(start_line as u32, start_char),
+                        lsp_types::Position::new(end_line as u32, end_char),
+                    ),
+                    options: lsp_types::FormattingOptions {
+                        tab_size,
+                        insert_spaces,
+                        properties: Default::default(),
+                        trim_trailing_whitespace: Some(true),
+                        insert_final_newline: None,
+                        trim_final_newlines: None,
+                    },
+                    work_done_progress_params: Default::default(),
+                };
+                self.pending_paths.insert(request_id, norm);
+                self.send_request(
+                    request_id,
+                    "textDocument/rangeFormatting",
+                    params,
+                    PendingRequestKind::RangeFormatting,
+                );
+                if self.pending_requests.contains_key(&request_id) {
+                    self.pending_formatting.insert(
+                        request_id,
+                        Instant::now() + Duration::from_millis(timeout_ms),
+                    );
+                } else {
+                    self.pending_paths.remove(&request_id);
+                }
+            }
+            CoordMsg::RequestReferences {
+                request_id,
+                path,
+                line,
+                col_chars,
+                include_declaration,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::ReferencesResult {
+                        request_id,
+                        targets: Vec::new(),
+                        error: Some("failed to load document for references".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::ReferenceParams {
+                    text_document_position: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    context: lsp_types::ReferenceContext {
+                        include_declaration,
+                    },
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/references",
+                    params,
+                    PendingRequestKind::References,
+                );
+            }
+            CoordMsg::RequestImplementation {
+                request_id,
+                path,
+                line,
+                col_chars,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::ImplementationResult {
+                        request_id,
+                        targets: Vec::new(),
+                        error: Some("failed to load document for implementation".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::GotoDefinitionParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/implementation",
+                    params,
+                    PendingRequestKind::Implementation,
+                );
+            }
+            CoordMsg::RequestTypeDefinition {
+                request_id,
+                path,
+                line,
+                col_chars,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::TypeDefinitionResult {
+                        request_id,
+                        targets: Vec::new(),
+                        error: Some("failed to load document for typeDefinition".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::GotoDefinitionParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/typeDefinition",
+                    params,
+                    PendingRequestKind::TypeDefinition,
+                );
+            }
+            CoordMsg::RequestWorkspaceSymbols { request_id, query } => {
+                let params = lsp_types::WorkspaceSymbolParams {
+                    query,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "workspace/symbol",
+                    params,
+                    PendingRequestKind::WorkspaceSymbols,
+                );
+            }
+            CoordMsg::RequestSignatureHelp {
+                request_id,
+                path,
+                line,
+                col_chars,
+                trigger_char,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::SignatureHelpResult {
+                        request_id,
+                        info: None,
+                        error: Some("failed to load document for signatureHelp".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let context = trigger_char.map(|ch| lsp_types::SignatureHelpContext {
+                    trigger_kind: lsp_types::SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                    trigger_character: Some(ch),
+                    is_retrigger: false,
+                    active_signature_help: None,
+                });
+                let params = lsp_types::SignatureHelpParams {
+                    context,
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/signatureHelp",
+                    params,
+                    PendingRequestKind::SignatureHelp,
+                );
+            }
+            CoordMsg::RequestInlayHints {
+                request_id,
+                path,
+                start_line,
+                end_line,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::InlayHintsResult {
+                        request_id,
+                        path: norm,
+                        hints: Vec::new(),
+                        error: Some("failed to load document for inlayHint".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let end_char = protocol::line_at(&doc.text, end_line)
+                    .map(|l| char_col_to_lsp_col(l, usize::MAX, self.encoding))
+                    .unwrap_or(0);
+                let params = lsp_types::InlayHintParams {
+                    work_done_progress_params: Default::default(),
+                    text_document: lsp_types::TextDocumentIdentifier {
+                        uri: doc.uri.clone(),
+                    },
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(start_line as u32, 0),
+                        lsp_types::Position::new(end_line as u32, end_char),
+                    ),
+                };
+                self.pending_paths.insert(request_id, norm);
+                self.send_request(
+                    request_id,
+                    "textDocument/inlayHint",
+                    params,
+                    PendingRequestKind::InlayHints,
+                );
+            }
+            CoordMsg::RequestDocumentHighlight {
+                request_id,
+                path,
+                line,
+                col_chars,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::DocumentHighlightResult {
+                        request_id,
+                        path: norm,
+                        highlights: Vec::new(),
+                        error: Some("failed to load document for documentHighlight".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::DocumentHighlightParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.pending_paths.insert(request_id, norm);
+                self.send_request(
+                    request_id,
+                    "textDocument/documentHighlight",
+                    params,
+                    PendingRequestKind::DocumentHighlight,
+                );
+            }
+            CoordMsg::RequestSemanticTokensFull { request_id, path } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::SemanticTokensResult {
+                        request_id,
+                        path: norm,
+                        data: Vec::new(),
+                        result_id: None,
+                        error: Some("failed to load document for semanticTokens".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let params = lsp_types::SemanticTokensParams {
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                    text_document: lsp_types::TextDocumentIdentifier {
+                        uri: doc.uri.clone(),
+                    },
+                };
+                self.pending_paths.insert(request_id, norm);
+                self.send_request(
+                    request_id,
+                    "textDocument/semanticTokens/full",
+                    params,
+                    PendingRequestKind::SemanticTokensFull,
+                );
+            }
+            CoordMsg::RequestCallHierarchy {
+                request_id,
+                path,
+                line,
+                col_chars,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::CallHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("failed to load document for callHierarchy".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::CallHierarchyPrepareParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/prepareCallHierarchy",
+                    params,
+                    PendingRequestKind::CallHierarchyPrepare,
+                );
+            }
+            CoordMsg::RequestCallHierarchyIncoming {
+                request_id,
+                path,
+                selection_line,
+                selection_col_utf16,
+            } => {
+                let norm = normalize_path(&path);
+                let Some(item) = self
+                    .call_hierarchy_cache
+                    .get(&(norm, selection_line, selection_col_utf16))
+                    .cloned()
+                else {
+                    self.emit(LspEvent::CallHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("call hierarchy item not prepared".to_string()),
+                    });
+                    return;
+                };
+                let params = lsp_types::CallHierarchyIncomingCallsParams {
+                    item,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "callHierarchy/incomingCalls",
+                    params,
+                    PendingRequestKind::CallHierarchyIncoming,
+                );
+            }
+            CoordMsg::RequestCallHierarchyOutgoing {
+                request_id,
+                path,
+                selection_line,
+                selection_col_utf16,
+            } => {
+                let norm = normalize_path(&path);
+                let Some(item) = self
+                    .call_hierarchy_cache
+                    .get(&(norm, selection_line, selection_col_utf16))
+                    .cloned()
+                else {
+                    self.emit(LspEvent::CallHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("call hierarchy item not prepared".to_string()),
+                    });
+                    return;
+                };
+                let params = lsp_types::CallHierarchyOutgoingCallsParams {
+                    item,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "callHierarchy/outgoingCalls",
+                    params,
+                    PendingRequestKind::CallHierarchyOutgoing,
+                );
+            }
+            CoordMsg::RequestTypeHierarchy {
+                request_id,
+                path,
+                line,
+                col_chars,
+            } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::TypeHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("failed to load document for typeHierarchy".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let character = match protocol::line_at(&doc.text, line) {
+                    Some(line_str) => char_col_to_lsp_col(line_str, col_chars, self.encoding),
+                    None => col_chars as u32,
+                };
+                let params = lsp_types::TypeHierarchyPrepareParams {
+                    text_document_position_params: lsp_types::TextDocumentPositionParams {
+                        text_document: lsp_types::TextDocumentIdentifier {
+                            uri: doc.uri.clone(),
+                        },
+                        position: lsp_types::Position {
+                            line: line as u32,
+                            character,
+                        },
+                    },
+                    work_done_progress_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "textDocument/prepareTypeHierarchy",
+                    params,
+                    PendingRequestKind::TypeHierarchyPrepare,
+                );
+            }
+            CoordMsg::RequestTypeHierarchySupertypes {
+                request_id,
+                path,
+                selection_line,
+                selection_col_utf16,
+            } => {
+                let norm = normalize_path(&path);
+                let Some(item) = self
+                    .type_hierarchy_cache
+                    .get(&(norm, selection_line, selection_col_utf16))
+                    .cloned()
+                else {
+                    self.emit(LspEvent::TypeHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("type hierarchy item not prepared".to_string()),
+                    });
+                    return;
+                };
+                let params = lsp_types::TypeHierarchySupertypesParams {
+                    item,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "typeHierarchy/supertypes",
+                    params,
+                    PendingRequestKind::TypeHierarchySupertypes,
+                );
+            }
+            CoordMsg::RequestTypeHierarchySubtypes {
+                request_id,
+                path,
+                selection_line,
+                selection_col_utf16,
+            } => {
+                let norm = normalize_path(&path);
+                let Some(item) = self
+                    .type_hierarchy_cache
+                    .get(&(norm, selection_line, selection_col_utf16))
+                    .cloned()
+                else {
+                    self.emit(LspEvent::TypeHierarchyResult {
+                        request_id,
+                        items: Vec::new(),
+                        error: Some("type hierarchy item not prepared".to_string()),
+                    });
+                    return;
+                };
+                let params = lsp_types::TypeHierarchySubtypesParams {
+                    item,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.send_request(
+                    request_id,
+                    "typeHierarchy/subtypes",
+                    params,
+                    PendingRequestKind::TypeHierarchySubtypes,
+                );
+            }
+            CoordMsg::RequestOrganizeImports { request_id, path } => {
+                let norm = normalize_path(&path);
+                self.flush_pending_for_path(&norm);
+                if !self.ensure_doc_loaded(&norm) {
+                    self.emit(LspEvent::OrganizeImportsResult {
+                        request_id,
+                        edits: Vec::new(),
+                        error: Some("failed to load document for organizeImports".to_string()),
+                    });
+                    return;
+                }
+                let Some(doc) = self.docs.get(&norm) else {
+                    return;
+                };
+                let last_line = doc.text.split('\n').count().saturating_sub(1);
+                let last_char = protocol::line_at(&doc.text, last_line)
+                    .map(|l| char_col_to_lsp_col(l, usize::MAX, self.encoding))
+                    .unwrap_or(0);
+                let params = lsp_types::CodeActionParams {
+                    text_document: lsp_types::TextDocumentIdentifier {
+                        uri: doc.uri.clone(),
+                    },
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 0),
+                        lsp_types::Position::new(last_line as u32, last_char),
+                    ),
+                    context: lsp_types::CodeActionContext {
+                        diagnostics: Vec::new(),
+                        only: Some(vec![lsp_types::CodeActionKind::SOURCE_ORGANIZE_IMPORTS]),
+                        trigger_kind: Some(lsp_types::CodeActionTriggerKind::INVOKED),
+                    },
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                self.pending_paths.insert(request_id, norm);
+                self.send_request(
+                    request_id,
+                    "textDocument/codeAction",
+                    params,
+                    PendingRequestKind::OrganizeImports,
+                );
             }
             CoordMsg::CancelRequest { id } => {
                 let payload = crate::features::cancel_request_notification(id);
                 let _ = self.send_serialized(&payload);
                 self.pending_requests.remove(&id);
+                self.pending_paths.remove(&id);
+                self.pending_formatting.remove(&id);
+                let child_ids: Vec<u64> =
+                    self.pending_organize_resolve
+                        .iter()
+                        .filter_map(|(&req_id, (orig_id, _))| (*orig_id == id).then_some(req_id))
+                        .chain(self.pending_organize_execute.iter().filter_map(
+                            |(&req_id, (orig_id, _))| (*orig_id == id).then_some(req_id),
+                        ))
+                        .collect();
+                for cid in child_ids {
+                    self.pending_organize_resolve.remove(&cid);
+                    self.pending_organize_execute.remove(&cid);
+                    self.pending_requests.remove(&cid);
+                }
             }
             _ => {}
         }
@@ -1815,6 +3103,87 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                             self.emit(LspEvent::DefinitionResult {
                                 request_id: id,
                                 target: None,
+                            });
+                        }
+                        PendingRequestKind::References => {
+                            self.emit(LspEvent::ReferencesResult {
+                                request_id: id,
+                                targets: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::Implementation => {
+                            self.emit(LspEvent::ImplementationResult {
+                                request_id: id,
+                                targets: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::TypeDefinition => {
+                            self.emit(LspEvent::TypeDefinitionResult {
+                                request_id: id,
+                                targets: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::WorkspaceSymbols => {
+                            self.emit(LspEvent::WorkspaceSymbolsResult {
+                                request_id: id,
+                                symbols: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::SignatureHelp => {
+                            self.emit(LspEvent::SignatureHelpResult {
+                                request_id: id,
+                                info: None,
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::InlayHints => {
+                            let path = self.pending_paths.remove(&id).unwrap_or_default();
+                            self.emit(LspEvent::InlayHintsResult {
+                                request_id: id,
+                                path,
+                                hints: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::DocumentHighlight => {
+                            let path = self.pending_paths.remove(&id).unwrap_or_default();
+                            self.emit(LspEvent::DocumentHighlightResult {
+                                request_id: id,
+                                path,
+                                highlights: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::SemanticTokensFull => {
+                            let path = self.pending_paths.remove(&id).unwrap_or_default();
+                            self.emit(LspEvent::SemanticTokensResult {
+                                request_id: id,
+                                path,
+                                data: Vec::new(),
+                                result_id: None,
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::CallHierarchyPrepare
+                        | PendingRequestKind::CallHierarchyIncoming
+                        | PendingRequestKind::CallHierarchyOutgoing => {
+                            self.emit(LspEvent::CallHierarchyResult {
+                                request_id: id,
+                                items: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::TypeHierarchyPrepare
+                        | PendingRequestKind::TypeHierarchySupertypes
+                        | PendingRequestKind::TypeHierarchySubtypes => {
+                            self.emit(LspEvent::TypeHierarchyResult {
+                                request_id: id,
+                                items: Vec::new(),
+                                error: Some(msg),
                             });
                         }
                         PendingRequestKind::Completion => {
@@ -1874,14 +3243,41 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                                 error: Some(msg),
                             });
                         }
-                        PendingRequestKind::Formatting => {
+                        PendingRequestKind::Formatting | PendingRequestKind::RangeFormatting => {
                             self.pending_formatting.remove(&id);
+                            self.pending_paths.remove(&id);
                             self.emit(LspEvent::FormatResult {
                                 request_id: id,
                                 edits: Vec::new(),
                                 timed_out: false,
                                 error: Some(msg),
                             });
+                        }
+                        PendingRequestKind::OrganizeImports => {
+                            self.pending_paths.remove(&id);
+                            self.emit(LspEvent::OrganizeImportsResult {
+                                request_id: id,
+                                edits: Vec::new(),
+                                error: Some(msg),
+                            });
+                        }
+                        PendingRequestKind::OrganizeImportsResolve => {
+                            if let Some((orig_id, _)) = self.pending_organize_resolve.remove(&id) {
+                                self.emit(LspEvent::OrganizeImportsResult {
+                                    request_id: orig_id,
+                                    edits: Vec::new(),
+                                    error: Some(msg),
+                                });
+                            }
+                        }
+                        PendingRequestKind::OrganizeImportsExecuteCommand => {
+                            if let Some((orig_id, _)) = self.pending_organize_execute.remove(&id) {
+                                self.emit(LspEvent::OrganizeImportsResult {
+                                    request_id: orig_id,
+                                    edits: Vec::new(),
+                                    error: Some(msg),
+                                });
+                            }
                         }
                         PendingRequestKind::Shutdown => {
                             return Some(true);
@@ -1896,6 +3292,15 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                     .unwrap_or(serde_json::Value::Null);
                 match kind {
                     PendingRequestKind::Initialize => {
+                        let type_hierarchy_cap = result
+                            .get("capabilities")
+                            .and_then(|c| c.get("typeHierarchyProvider"))
+                            .is_some_and(|v| {
+                                !matches!(
+                                    v,
+                                    serde_json::Value::Null | serde_json::Value::Bool(false)
+                                )
+                            });
                         match serde_json::from_value::<lsp_types::InitializeResult>(result) {
                             Ok(init_res) => {
                                 let encoding = PositionEncoding::from_lsp_kind(
@@ -1904,6 +3309,13 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                                 self.encoding = encoding;
                                 self.encoding_code
                                     .store(encoding_to_u8(encoding), Ordering::Release);
+                                self.type_hierarchy_supported
+                                    .store(type_hierarchy_cap, Ordering::Release);
+                                if let Some(legend) =
+                                    extract_semantic_tokens_legend(&init_res.capabilities)
+                                {
+                                    let _ = self.semantic_tokens_legend.set(legend);
+                                }
                                 let _ = self.server_caps.set(init_res.capabilities);
                                 self.send_notification(
                                     "initialized",
@@ -1952,6 +3364,264 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                             request_id: id,
                             target,
                         });
+                    }
+                    PendingRequestKind::References
+                    | PendingRequestKind::Implementation
+                    | PendingRequestKind::TypeDefinition => {
+                        match crate::features::parse_locations_value(result) {
+                            Ok(raw_targets) => {
+                                let targets: Vec<LocationTarget> = raw_targets
+                                    .into_iter()
+                                    .map(|t| {
+                                        let norm = normalize_path(&t.path);
+                                        let cached_text =
+                                            self.docs.get(&norm).map(|d| d.text.as_str());
+                                        let mut converted = protocol::convert_location_target_col(
+                                            t,
+                                            cached_text,
+                                            self.encoding,
+                                        );
+                                        converted.path = norm;
+                                        converted
+                                    })
+                                    .collect();
+                                match kind {
+                                    PendingRequestKind::References => {
+                                        self.emit(LspEvent::ReferencesResult {
+                                            request_id: id,
+                                            targets,
+                                            error: None,
+                                        })
+                                    }
+                                    PendingRequestKind::Implementation => {
+                                        self.emit(LspEvent::ImplementationResult {
+                                            request_id: id,
+                                            targets,
+                                            error: None,
+                                        })
+                                    }
+                                    _ => self.emit(LspEvent::TypeDefinitionResult {
+                                        request_id: id,
+                                        targets,
+                                        error: None,
+                                    }),
+                                }
+                            }
+                            Err(err) => match kind {
+                                PendingRequestKind::References => {
+                                    self.emit(LspEvent::ReferencesResult {
+                                        request_id: id,
+                                        targets: Vec::new(),
+                                        error: Some(err),
+                                    })
+                                }
+                                PendingRequestKind::Implementation => {
+                                    self.emit(LspEvent::ImplementationResult {
+                                        request_id: id,
+                                        targets: Vec::new(),
+                                        error: Some(err),
+                                    })
+                                }
+                                _ => self.emit(LspEvent::TypeDefinitionResult {
+                                    request_id: id,
+                                    targets: Vec::new(),
+                                    error: Some(err),
+                                }),
+                            },
+                        }
+                    }
+                    PendingRequestKind::WorkspaceSymbols => {
+                        match crate::features::parse_workspace_symbols_response_value(result) {
+                            Ok(mut symbols) => {
+                                for sym in &mut symbols {
+                                    let norm = normalize_path(&sym.target.path);
+                                    let cached_text = self.docs.get(&norm).map(|d| d.text.as_str());
+                                    let mut converted = protocol::convert_location_target_col(
+                                        sym.target.clone(),
+                                        cached_text,
+                                        self.encoding,
+                                    );
+                                    converted.path = norm;
+                                    sym.target = converted;
+                                }
+                                self.emit(LspEvent::WorkspaceSymbolsResult {
+                                    request_id: id,
+                                    symbols,
+                                    error: None,
+                                });
+                            }
+                            Err(err) => self.emit(LspEvent::WorkspaceSymbolsResult {
+                                request_id: id,
+                                symbols: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::SignatureHelp => {
+                        match crate::features::parse_signature_help_response_value(result) {
+                            Ok(info) => self.emit(LspEvent::SignatureHelpResult {
+                                request_id: id,
+                                info,
+                                error: None,
+                            }),
+                            Err(err) => self.emit(LspEvent::SignatureHelpResult {
+                                request_id: id,
+                                info: None,
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::InlayHints => {
+                        let path = self.pending_paths.remove(&id).unwrap_or_default();
+                        let cached_text = self.docs.get(&path).map(|d| d.text.as_str());
+                        match crate::features::parse_inlay_hints_response_value(
+                            result,
+                            cached_text,
+                            self.encoding,
+                        ) {
+                            Ok(hints) => self.emit(LspEvent::InlayHintsResult {
+                                request_id: id,
+                                path,
+                                hints,
+                                error: None,
+                            }),
+                            Err(err) => self.emit(LspEvent::InlayHintsResult {
+                                request_id: id,
+                                path,
+                                hints: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::DocumentHighlight => {
+                        let path = self.pending_paths.remove(&id).unwrap_or_default();
+                        let cached_text = self.docs.get(&path).map(|d| d.text.as_str());
+                        match crate::features::parse_document_highlights_response_value(
+                            result,
+                            cached_text,
+                            self.encoding,
+                        ) {
+                            Ok(highlights) => self.emit(LspEvent::DocumentHighlightResult {
+                                request_id: id,
+                                path,
+                                highlights,
+                                error: None,
+                            }),
+                            Err(err) => self.emit(LspEvent::DocumentHighlightResult {
+                                request_id: id,
+                                path,
+                                highlights: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::SemanticTokensFull => {
+                        let path = self.pending_paths.remove(&id).unwrap_or_default();
+                        match crate::features::parse_semantic_tokens_response_value(result) {
+                            Ok((data, result_id)) => self.emit(LspEvent::SemanticTokensResult {
+                                request_id: id,
+                                path,
+                                data,
+                                result_id,
+                                error: None,
+                            }),
+                            Err(err) => self.emit(LspEvent::SemanticTokensResult {
+                                request_id: id,
+                                path,
+                                data: Vec::new(),
+                                result_id: None,
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::CallHierarchyPrepare
+                    | PendingRequestKind::CallHierarchyIncoming
+                    | PendingRequestKind::CallHierarchyOutgoing => {
+                        let docs = &self.docs;
+                        let lookup = |p: &Path| docs.get(p).map(|d| d.text.as_str());
+                        let res = match kind {
+                            PendingRequestKind::CallHierarchyPrepare => {
+                                crate::features::parse_call_hierarchy_prepare_borrowed(
+                                    result,
+                                    self.encoding,
+                                    lookup,
+                                )
+                            }
+                            PendingRequestKind::CallHierarchyIncoming => {
+                                crate::features::parse_call_hierarchy_incoming_borrowed(
+                                    result,
+                                    self.encoding,
+                                    lookup,
+                                )
+                            }
+                            _ => crate::features::parse_call_hierarchy_outgoing_borrowed(
+                                result,
+                                self.encoding,
+                                lookup,
+                            ),
+                        };
+                        match res {
+                            Ok(pairs) => {
+                                let mut items = Vec::with_capacity(pairs.len());
+                                for (info, raw) in pairs {
+                                    self.call_hierarchy_cache.insert(
+                                        (
+                                            info.target.path.clone(),
+                                            info.selection_line,
+                                            info.selection_col_utf16,
+                                        ),
+                                        raw,
+                                    );
+                                    items.push(info);
+                                }
+                                self.emit(LspEvent::CallHierarchyResult {
+                                    request_id: id,
+                                    items,
+                                    error: None,
+                                });
+                            }
+                            Err(err) => self.emit(LspEvent::CallHierarchyResult {
+                                request_id: id,
+                                items: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::TypeHierarchyPrepare
+                    | PendingRequestKind::TypeHierarchySupertypes
+                    | PendingRequestKind::TypeHierarchySubtypes => {
+                        let docs = &self.docs;
+                        let lookup = |p: &Path| docs.get(p).map(|d| d.text.as_str());
+                        match crate::features::parse_type_hierarchy_items_borrowed(
+                            result,
+                            self.encoding,
+                            lookup,
+                        ) {
+                            Ok(pairs) => {
+                                let mut items = Vec::with_capacity(pairs.len());
+                                for (info, raw) in pairs {
+                                    self.type_hierarchy_cache.insert(
+                                        (
+                                            info.target.path.clone(),
+                                            info.selection_line,
+                                            info.selection_col_utf16,
+                                        ),
+                                        raw,
+                                    );
+                                    items.push(info);
+                                }
+                                self.emit(LspEvent::TypeHierarchyResult {
+                                    request_id: id,
+                                    items,
+                                    error: None,
+                                });
+                            }
+                            Err(err) => self.emit(LspEvent::TypeHierarchyResult {
+                                request_id: id,
+                                items: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
                     }
                     PendingRequestKind::Completion => {
                         let parsed = crate::features::parse_completion_response_value(
@@ -2062,9 +3732,18 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                             error: None,
                         });
                     }
-                    PendingRequestKind::Formatting => {
+                    PendingRequestKind::Formatting | PendingRequestKind::RangeFormatting => {
                         self.pending_formatting.remove(&id);
-                        match crate::features::parse_formatting_response_value(result) {
+                        let path = self.pending_paths.remove(&id);
+                        let cached_text = path
+                            .as_ref()
+                            .and_then(|p| self.docs.get(p))
+                            .map(|d| d.text.as_str());
+                        match crate::features::parse_formatting_response_value_with_encoding(
+                            result,
+                            cached_text,
+                            self.encoding,
+                        ) {
                             Ok(edits) => self.emit(LspEvent::FormatResult {
                                 request_id: id,
                                 edits,
@@ -2077,6 +3756,188 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
                                 timed_out: false,
                                 error: Some(err),
                             }),
+                        }
+                    }
+                    PendingRequestKind::OrganizeImports => {
+                        let path = self.pending_paths.remove(&id).unwrap_or_default();
+                        let cached_text = self.docs.get(&path).map(|d| d.text.as_str());
+                        match crate::features::parse_organize_imports_response_value(
+                            result,
+                            &path,
+                            cached_text,
+                            self.encoding,
+                        ) {
+                            Ok(parsed) => {
+                                if !parsed.edits.is_empty() {
+                                    if let Some(cmd) = parsed.command {
+                                        let exec_id =
+                                            self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                        let params = lsp_types::ExecuteCommandParams {
+                                            command: cmd.command,
+                                            arguments: cmd.arguments.unwrap_or_default(),
+                                            work_done_progress_params: Default::default(),
+                                        };
+                                        self.send_request(
+                                            exec_id,
+                                            "workspace/executeCommand",
+                                            params,
+                                            PendingRequestKind::ExecuteCommand,
+                                        );
+                                    }
+                                    self.emit(LspEvent::OrganizeImportsResult {
+                                        request_id: id,
+                                        edits: parsed.edits,
+                                        error: None,
+                                    });
+                                } else if let Some(raw_resolve) = parsed.resolve_raw {
+                                    let resolve_id =
+                                        self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                    self.pending_organize_resolve.insert(resolve_id, (id, path));
+                                    self.send_request(
+                                        resolve_id,
+                                        "codeAction/resolve",
+                                        raw_resolve,
+                                        PendingRequestKind::OrganizeImportsResolve,
+                                    );
+                                    if !self.pending_requests.contains_key(&resolve_id) {
+                                        self.pending_organize_resolve.remove(&resolve_id);
+                                        self.emit(LspEvent::OrganizeImportsResult {
+                                            request_id: id,
+                                            edits: Vec::new(),
+                                            error: Some(
+                                                "failed to send codeAction/resolve".to_string(),
+                                            ),
+                                        });
+                                    }
+                                } else if let Some(cmd) = parsed.command {
+                                    let exec_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                    let params = lsp_types::ExecuteCommandParams {
+                                        command: cmd.command,
+                                        arguments: cmd.arguments.unwrap_or_default(),
+                                        work_done_progress_params: Default::default(),
+                                    };
+                                    self.pending_organize_execute.insert(exec_id, (id, path));
+                                    self.send_request(
+                                        exec_id,
+                                        "workspace/executeCommand",
+                                        params,
+                                        PendingRequestKind::OrganizeImportsExecuteCommand,
+                                    );
+                                    if !self.pending_requests.contains_key(&exec_id) {
+                                        self.pending_organize_execute.remove(&exec_id);
+                                        self.emit(LspEvent::OrganizeImportsResult {
+                                            request_id: id,
+                                            edits: Vec::new(),
+                                            error: Some(
+                                                "failed to send workspace/executeCommand"
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                } else {
+                                    self.emit(LspEvent::OrganizeImportsResult {
+                                        request_id: id,
+                                        edits: Vec::new(),
+                                        error: None,
+                                    });
+                                }
+                            }
+                            Err(err) => self.emit(LspEvent::OrganizeImportsResult {
+                                request_id: id,
+                                edits: Vec::new(),
+                                error: Some(err),
+                            }),
+                        }
+                    }
+                    PendingRequestKind::OrganizeImportsResolve => {
+                        if let Some((orig_id, path)) = self.pending_organize_resolve.remove(&id) {
+                            let cached_text = self.docs.get(&path).map(|d| d.text.as_str());
+                            let wrapped = serde_json::Value::Array(vec![result]);
+                            match crate::features::parse_organize_imports_response_value(
+                                wrapped,
+                                &path,
+                                cached_text,
+                                self.encoding,
+                            ) {
+                                Ok(parsed) => {
+                                    if !parsed.edits.is_empty() {
+                                        if let Some(cmd) = parsed.command {
+                                            let exec_id =
+                                                self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                            let params = lsp_types::ExecuteCommandParams {
+                                                command: cmd.command,
+                                                arguments: cmd.arguments.unwrap_or_default(),
+                                                work_done_progress_params: Default::default(),
+                                            };
+                                            self.send_request(
+                                                exec_id,
+                                                "workspace/executeCommand",
+                                                params,
+                                                PendingRequestKind::ExecuteCommand,
+                                            );
+                                        }
+                                        self.emit(LspEvent::OrganizeImportsResult {
+                                            request_id: orig_id,
+                                            edits: parsed.edits,
+                                            error: None,
+                                        });
+                                    } else if let Some(cmd) = parsed.command {
+                                        let exec_id =
+                                            self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                        let params = lsp_types::ExecuteCommandParams {
+                                            command: cmd.command,
+                                            arguments: cmd.arguments.unwrap_or_default(),
+                                            work_done_progress_params: Default::default(),
+                                        };
+                                        self.pending_organize_execute
+                                            .insert(exec_id, (orig_id, path));
+                                        self.send_request(
+                                            exec_id,
+                                            "workspace/executeCommand",
+                                            params,
+                                            PendingRequestKind::OrganizeImportsExecuteCommand,
+                                        );
+                                        if !self.pending_requests.contains_key(&exec_id) {
+                                            self.pending_organize_execute.remove(&exec_id);
+                                            self.emit(LspEvent::OrganizeImportsResult {
+                                                request_id: orig_id,
+                                                edits: Vec::new(),
+                                                error: Some(
+                                                    "failed to send workspace/executeCommand"
+                                                        .to_string(),
+                                                ),
+                                            });
+                                        }
+                                    } else {
+                                        self.emit(LspEvent::OrganizeImportsResult {
+                                            request_id: orig_id,
+                                            edits: Vec::new(),
+                                            error: None,
+                                        });
+                                    }
+                                }
+                                Err(err) => self.emit(LspEvent::OrganizeImportsResult {
+                                    request_id: orig_id,
+                                    edits: Vec::new(),
+                                    error: Some(err),
+                                }),
+                            }
+                        }
+                    }
+                    PendingRequestKind::OrganizeImportsExecuteCommand => {
+                        if let Some((orig_id, path)) = self.pending_organize_execute.remove(&id) {
+                            let cached_text = self.docs.get(&path).map(|d| d.text.as_str());
+                            let edits = crate::features::extract_organize_edits_from_command_result(
+                                &result,
+                                &path,
+                                cached_text,
+                                self.encoding,
+                            );
+                            self.emit(LspEvent::OrganizeImportsResult {
+                                request_id: orig_id,
+                                edits,
+                                error: None,
+                            });
                         }
                     }
                     PendingRequestKind::Shutdown => {
@@ -2118,6 +3979,11 @@ impl<W: Write, F: FnMut(LspEvent)> CoordContext<W, F> {
         self.pending_changes.clear();
         self.deferred_cmds.clear();
         self.pending_requests.clear();
+        self.pending_paths.clear();
+        self.pending_organize_resolve.clear();
+        self.pending_organize_execute.clear();
+        self.call_hierarchy_cache.clear();
+        self.type_hierarchy_cache.clear();
 
         let shutdown_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         self.send_request(
@@ -2176,6 +4042,8 @@ fn run_coordinator<W: Write, F: FnMut(LspEvent)>(
     state_code: Arc<AtomicU8>,
     encoding_code: Arc<AtomicU8>,
     server_caps: Arc<OnceLock<lsp_types::ServerCapabilities>>,
+    type_hierarchy_supported: Arc<AtomicBool>,
+    semantic_tokens_legend: Arc<OnceLock<lumen_core::SemanticTokenLegend>>,
     next_req_id: Arc<AtomicU64>,
     max_completion_items: usize,
     initialization_options: Option<serde_json::Value>,
@@ -2187,10 +4055,17 @@ fn run_coordinator<W: Write, F: FnMut(LspEvent)>(
         pending_changes: HashMap::new(),
         pending_requests: HashMap::new(),
         pending_formatting: HashMap::new(),
+        pending_paths: HashMap::new(),
+        pending_organize_resolve: HashMap::new(),
+        pending_organize_execute: HashMap::new(),
+        call_hierarchy_cache: BoundedHierarchyCache::new(HIERARCHY_CACHE_MAX_ENTRIES),
+        type_hierarchy_cache: BoundedHierarchyCache::new(HIERARCHY_CACHE_MAX_ENTRIES),
         deferred_cmds: Vec::new(),
         state_code,
         encoding_code,
         server_caps,
+        type_hierarchy_supported,
+        semantic_tokens_legend,
         next_req_id,
         max_completion_items,
         on_event,
@@ -2215,6 +4090,13 @@ fn run_coordinator<W: Write, F: FnMut(LspEvent)>(
                 ]),
                 ..Default::default()
             }),
+            workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                symbol: Some(lsp_types::WorkspaceSymbolClientCapabilities {
+                    dynamic_registration: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             text_document: Some(lsp_types::TextDocumentClientCapabilities {
                 synchronization: Some(lsp_types::TextDocumentSyncClientCapabilities {
                     did_save: Some(true),
@@ -2226,6 +4108,125 @@ fn run_coordinator<W: Write, F: FnMut(LspEvent)>(
                 definition: Some(lsp_types::GotoCapability {
                     link_support: Some(true),
                     ..Default::default()
+                }),
+                references: Some(lsp_types::ReferenceClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                implementation: Some(lsp_types::GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
+                type_definition: Some(lsp_types::GotoCapability {
+                    link_support: Some(true),
+                    ..Default::default()
+                }),
+                signature_help: Some(lsp_types::SignatureHelpClientCapabilities {
+                    dynamic_registration: Some(false),
+                    signature_information: Some(lsp_types::SignatureInformationSettings {
+                        documentation_format: Some(vec![
+                            lsp_types::MarkupKind::Markdown,
+                            lsp_types::MarkupKind::PlainText,
+                        ]),
+                        parameter_information: Some(lsp_types::ParameterInformationSettings {
+                            label_offset_support: Some(true),
+                        }),
+                        active_parameter_support: Some(true),
+                    }),
+                    context_support: Some(true),
+                }),
+                inlay_hint: Some(lsp_types::InlayHintClientCapabilities {
+                    dynamic_registration: Some(false),
+                    resolve_support: None,
+                }),
+                document_highlight: Some(lsp_types::DocumentHighlightClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                semantic_tokens: Some(lsp_types::SemanticTokensClientCapabilities {
+                    dynamic_registration: Some(false),
+                    requests: lsp_types::SemanticTokensClientCapabilitiesRequests {
+                        range: Some(false),
+                        full: Some(lsp_types::SemanticTokensFullOptions::Bool(true)),
+                    },
+                    token_types: vec![
+                        lsp_types::SemanticTokenType::NAMESPACE,
+                        lsp_types::SemanticTokenType::TYPE,
+                        lsp_types::SemanticTokenType::CLASS,
+                        lsp_types::SemanticTokenType::ENUM,
+                        lsp_types::SemanticTokenType::INTERFACE,
+                        lsp_types::SemanticTokenType::STRUCT,
+                        lsp_types::SemanticTokenType::TYPE_PARAMETER,
+                        lsp_types::SemanticTokenType::PARAMETER,
+                        lsp_types::SemanticTokenType::VARIABLE,
+                        lsp_types::SemanticTokenType::PROPERTY,
+                        lsp_types::SemanticTokenType::ENUM_MEMBER,
+                        lsp_types::SemanticTokenType::EVENT,
+                        lsp_types::SemanticTokenType::FUNCTION,
+                        lsp_types::SemanticTokenType::METHOD,
+                        lsp_types::SemanticTokenType::MACRO,
+                        lsp_types::SemanticTokenType::KEYWORD,
+                        lsp_types::SemanticTokenType::MODIFIER,
+                        lsp_types::SemanticTokenType::COMMENT,
+                        lsp_types::SemanticTokenType::STRING,
+                        lsp_types::SemanticTokenType::NUMBER,
+                        lsp_types::SemanticTokenType::REGEXP,
+                        lsp_types::SemanticTokenType::OPERATOR,
+                        lsp_types::SemanticTokenType::DECORATOR,
+                    ],
+                    token_modifiers: vec![
+                        lsp_types::SemanticTokenModifier::DECLARATION,
+                        lsp_types::SemanticTokenModifier::DEFINITION,
+                        lsp_types::SemanticTokenModifier::READONLY,
+                        lsp_types::SemanticTokenModifier::STATIC,
+                        lsp_types::SemanticTokenModifier::DEPRECATED,
+                        lsp_types::SemanticTokenModifier::ABSTRACT,
+                        lsp_types::SemanticTokenModifier::ASYNC,
+                        lsp_types::SemanticTokenModifier::MODIFICATION,
+                        lsp_types::SemanticTokenModifier::DOCUMENTATION,
+                        lsp_types::SemanticTokenModifier::DEFAULT_LIBRARY,
+                    ],
+                    formats: vec![lsp_types::TokenFormat::RELATIVE],
+                    overlapping_token_support: Some(false),
+                    multiline_token_support: Some(false),
+                    server_cancel_support: Some(false),
+                    augments_syntax_tokens: Some(true),
+                }),
+                call_hierarchy: Some(lsp_types::CallHierarchyClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                type_hierarchy: Some(lsp_types::TypeHierarchyClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                folding_range: Some(lsp_types::FoldingRangeClientCapabilities {
+                    dynamic_registration: Some(false),
+                    line_folding_only: Some(true),
+                    ..Default::default()
+                }),
+                range_formatting: Some(lsp_types::DocumentRangeFormattingClientCapabilities {
+                    dynamic_registration: Some(false),
+                }),
+                code_action: Some(lsp_types::CodeActionClientCapabilities {
+                    dynamic_registration: Some(false),
+                    code_action_literal_support: Some(lsp_types::CodeActionLiteralSupport {
+                        code_action_kind: lsp_types::CodeActionKindLiteralSupport {
+                            value_set: vec![
+                                "quickfix".to_string(),
+                                "refactor".to_string(),
+                                "refactor.extract".to_string(),
+                                "refactor.inline".to_string(),
+                                "refactor.rewrite".to_string(),
+                                "source".to_string(),
+                                "source.organizeImports".to_string(),
+                                "source.fixAll".to_string(),
+                            ],
+                        },
+                    }),
+                    is_preferred_support: Some(true),
+                    disabled_support: Some(true),
+                    data_support: Some(true),
+                    resolve_support: Some(lsp_types::CodeActionCapabilityResolveSupport {
+                        properties: vec!["edit".to_string()],
+                    }),
+                    honors_change_annotations: Some(false),
                 }),
                 ..Default::default()
             }),
@@ -2305,18 +4306,7 @@ fn run_coordinator<W: Write, F: FnMut(LspEvent)>(
 }
 
 fn infer_language_id(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("rs") => "rust",
-        Some("json") => "json",
-        Some("toml") => "toml",
-        Some("md") => "markdown",
-        _ => "plaintext",
-    }
+    manager::language_id_for_path(path)
 }
 
 #[cfg(test)]
@@ -3361,5 +5351,33 @@ mod tests {
         client.shutdown();
         server_thread.join().unwrap();
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn bounded_hierarchy_cache_evicts_oldest_and_removes_by_path() {
+        let mut cache = BoundedHierarchyCache::new(3);
+        let a = PathBuf::from("/tmp/a.rs");
+        let b = PathBuf::from("/tmp/b.rs");
+        cache.insert((a.clone(), 1, 0), 10);
+        cache.insert((a.clone(), 2, 0), 20);
+        cache.insert((b.clone(), 3, 0), 30);
+        // Updating existing key keeps count at 3 without evicting.
+        cache.insert((a.clone(), 1, 0), 11);
+        assert_eq!(cache.get(&(a.clone(), 1, 0)), Some(&11));
+        assert_eq!(cache.get(&(a.clone(), 2, 0)), Some(&20));
+        assert_eq!(cache.get(&(b.clone(), 3, 0)), Some(&30));
+
+        // Inserting 4th distinct key evicts oldest ((a, 1, 0)).
+        cache.insert((b.clone(), 4, 0), 40);
+        assert_eq!(cache.get(&(a.clone(), 1, 0)), None);
+        assert_eq!(cache.get(&(a.clone(), 2, 0)), Some(&20));
+        assert_eq!(cache.get(&(b.clone(), 3, 0)), Some(&30));
+        assert_eq!(cache.get(&(b.clone(), 4, 0)), Some(&40));
+
+        // remove_path removes only entries for that path.
+        cache.remove_path(&b);
+        assert_eq!(cache.get(&(a.clone(), 2, 0)), Some(&20));
+        assert_eq!(cache.get(&(b.clone(), 3, 0)), None);
+        assert_eq!(cache.get(&(b, 4, 0)), None);
     }
 }

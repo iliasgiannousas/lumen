@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BufferId, BufferManager, Document, Selection};
+use crate::{BufferId, BufferManager, Document, Selection, TabInfo, TabMeta};
 
 pub const MIN_SPLIT_RATIO: f32 = 0.2;
 pub const MAX_SPLIT_RATIO: f32 = 0.8;
@@ -48,6 +49,118 @@ pub struct ClosePaneTabOutcome {
     pub still_open_elsewhere: bool,
     pub replaced_with_untitled: bool,
     pub closed_doc: Option<Document>,
+}
+
+pub const DEFAULT_CLOSED_TAB_HISTORY_CAP: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PaneTabState {
+    pub pinned: Vec<BufferId>,
+    pub preview_tab: Option<BufferId>,
+}
+
+impl PaneTabState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_pinned(&self, id: BufferId) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    pub fn is_preview(&self, id: BufferId) -> bool {
+        self.preview_tab == Some(id) && !self.is_pinned(id)
+    }
+
+    pub fn promote_preview(&mut self) -> Option<BufferId> {
+        self.preview_tab.take()
+    }
+
+    pub fn promote_if_preview(&mut self, id: BufferId) -> bool {
+        if self.preview_tab == Some(id) {
+            self.preview_tab = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pinned_count_in(&self, tabs: &[BufferId]) -> usize {
+        tabs.iter().take_while(|id| self.is_pinned(**id)).count()
+    }
+
+    pub fn retain_existing(&mut self, tabs: &[BufferId]) {
+        self.pinned.retain(|id| tabs.contains(id));
+        if let Some(prev) = self.preview_tab
+            && (!tabs.contains(&prev) || self.is_pinned(prev))
+        {
+            self.preview_tab = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedTabEntry {
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub pane_id: usize,
+    pub tab_index: usize,
+    pub was_pinned: bool,
+    pub scroll_y: f32,
+    pub cursor: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedTabHistory {
+    entries: Vec<ClosedTabEntry>,
+    max_entries: usize,
+}
+
+impl Default for ClosedTabHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClosedTabHistory {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_CLOSED_TAB_HISTORY_CAP)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn push(&mut self, entry: ClosedTabEntry) {
+        if self.entries.len() >= self.max_entries {
+            let overflow = self.entries.len() + 1 - self.max_entries;
+            self.entries.drain(0..overflow);
+        }
+        self.entries.push(entry);
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    pub fn peek(&self) -> Option<&ClosedTabEntry> {
+        self.entries.last()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 fn sanitize_scroll_y(scroll_y: f32) -> f32 {
@@ -139,6 +252,287 @@ impl PaneState {
             self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         }
         Some(removed)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let active_id = self.tabs.get(self.active_tab).copied();
+        let moved = self.tabs.remove(from);
+        self.tabs.insert(to, moved);
+        if let Some(id) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|&t| t == id)
+        {
+            self.active_tab = new_active;
+        }
+        true
+    }
+
+    pub fn close_other_tabs(&mut self, keep_index: usize) -> Vec<BufferId> {
+        if keep_index >= self.tabs.len() || self.tabs.len() <= 1 {
+            return Vec::new();
+        }
+        let keep_id = self.tabs[keep_index];
+        let mut closed = Vec::with_capacity(self.tabs.len() - 1);
+        for (idx, &id) in self.tabs.iter().enumerate() {
+            if idx != keep_index {
+                closed.push(id);
+                self.view_states.remove(&id);
+            }
+        }
+        self.tabs = vec![keep_id];
+        self.active_tab = 0;
+        closed
+    }
+
+    pub fn close_tabs_to_right(&mut self, index: usize) -> Vec<BufferId> {
+        if index + 1 >= self.tabs.len() {
+            return Vec::new();
+        }
+        let active_id = self.tabs.get(self.active_tab).copied();
+        let closed: Vec<BufferId> = self.tabs.drain((index + 1)..).collect();
+        for &id in &closed {
+            self.view_states.remove(&id);
+        }
+        if let Some(id) = active_id
+            && let Some(pos) = self.tabs.iter().position(|&t| t == id)
+        {
+            self.active_tab = pos;
+        } else {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+        closed
+    }
+
+    /// Re-groups pinned tabs at the left of `self.tabs` while preserving relative order
+    /// within the pinned prefix and unpinned suffix, and keeps `active_tab` on the same buffer.
+    pub fn normalize_pinned_order(&mut self, tab_state: &mut PaneTabState) {
+        tab_state.retain_existing(&self.tabs);
+        let active_id = self.tabs.get(self.active_tab).copied();
+        let mut pinned_group = Vec::new();
+        let mut unpinned_group = Vec::new();
+        for &id in &self.tabs {
+            if tab_state.is_pinned(id) {
+                pinned_group.push(id);
+            } else {
+                unpinned_group.push(id);
+            }
+        }
+        pinned_group.extend(unpinned_group);
+        self.tabs = pinned_group;
+        if let Some(id) = active_id
+            && let Some(pos) = self.tabs.iter().position(|&t| t == id)
+        {
+            self.active_tab = pos;
+        } else {
+            self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        }
+    }
+
+    pub fn pin_tab(&mut self, index: usize, tab_state: &mut PaneTabState) -> bool {
+        let Some(&id) = self.tabs.get(index) else {
+            return false;
+        };
+        if tab_state.is_pinned(id) {
+            self.normalize_pinned_order(tab_state);
+            return true;
+        }
+        tab_state.promote_if_preview(id);
+        tab_state.pinned.push(id);
+        self.normalize_pinned_order(tab_state);
+        true
+    }
+
+    pub fn unpin_tab(&mut self, index: usize, tab_state: &mut PaneTabState) -> bool {
+        let Some(&id) = self.tabs.get(index) else {
+            return false;
+        };
+        if !tab_state.is_pinned(id) {
+            return false;
+        }
+        tab_state.pinned.retain(|&p| p != id);
+        self.normalize_pinned_order(tab_state);
+        true
+    }
+
+    pub fn toggle_pin_tab(&mut self, index: usize, tab_state: &mut PaneTabState) -> Option<bool> {
+        let &id = self.tabs.get(index)?;
+        if tab_state.is_pinned(id) {
+            self.unpin_tab(index, tab_state);
+            Some(false)
+        } else {
+            self.pin_tab(index, tab_state);
+            Some(true)
+        }
+    }
+
+    /// Reorders tabs while keeping pinned tabs grouped on the left:
+    /// pinned tabs may only move within the pinned prefix, and unpinned tabs
+    /// may only move within the unpinned suffix.
+    pub fn move_tab_with_state(
+        &mut self,
+        from: usize,
+        to: usize,
+        tab_state: &mut PaneTabState,
+    ) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        self.normalize_pinned_order(tab_state);
+        let pinned_count = tab_state.pinned_count_in(&self.tabs);
+        let from_pinned = from < pinned_count;
+        let clamped_to = if from_pinned {
+            if pinned_count == 0 {
+                return false;
+            }
+            to.min(pinned_count - 1)
+        } else {
+            to.max(pinned_count).min(self.tabs.len() - 1)
+        };
+        self.move_tab(from, clamped_to)
+    }
+
+    /// Opens `id` as a preview tab (italic), replacing any existing preview tab in-place,
+    /// or focuses `id` if it is already open in this pane.
+    pub fn open_preview_tab(
+        &mut self,
+        id: BufferId,
+        tab_state: &mut PaneTabState,
+    ) -> Option<BufferId> {
+        if let Some(pos) = self.tabs.iter().position(|&existing| existing == id) {
+            self.active_tab = pos;
+            return None;
+        }
+        if let Some(prev_id) = tab_state.preview_tab
+            && !tab_state.is_pinned(prev_id)
+            && let Some(prev_pos) = self.tabs.iter().position(|&existing| existing == prev_id)
+        {
+            self.tabs[prev_pos] = id;
+            self.view_states.remove(&prev_id);
+            self.active_tab = prev_pos;
+            tab_state.preview_tab = Some(id);
+            return Some(prev_id);
+        }
+        self.tabs.push(id);
+        self.active_tab = self.tabs.len() - 1;
+        tab_state.preview_tab = Some(id);
+        None
+    }
+
+    /// Opens or focuses `id` as a permanent (non-preview) tab.
+    pub fn open_permanent_tab(&mut self, id: BufferId, tab_state: &mut PaneTabState) {
+        self.open_or_focus_tab(id);
+        tab_state.promote_if_preview(id);
+    }
+
+    pub fn promote_preview_tab(&mut self, id: BufferId, tab_state: &mut PaneTabState) -> bool {
+        tab_state.promote_if_preview(id)
+    }
+
+    pub fn close_tab_with_state(
+        &mut self,
+        index: usize,
+        tab_state: &mut PaneTabState,
+    ) -> Option<BufferId> {
+        let removed = self.close_tab(index)?;
+        tab_state.retain_existing(&self.tabs);
+        Some(removed)
+    }
+
+    pub fn close_other_tabs_respecting_pins(
+        &mut self,
+        keep_index: usize,
+        tab_state: &mut PaneTabState,
+    ) -> Vec<BufferId> {
+        if keep_index >= self.tabs.len() || self.tabs.len() <= 1 {
+            return Vec::new();
+        }
+        let keep_id = self.tabs[keep_index];
+        self.normalize_pinned_order(tab_state);
+        let active_id = self.tabs.get(self.active_tab).copied();
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        let mut closed = Vec::new();
+        for &id in &self.tabs {
+            if id == keep_id || tab_state.is_pinned(id) {
+                kept.push(id);
+            } else {
+                closed.push(id);
+                self.view_states.remove(&id);
+            }
+        }
+        self.tabs = kept;
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|&t| t == aid)
+        {
+            self.active_tab = pos;
+        } else if let Some(pos) = self.tabs.iter().position(|&t| t == keep_id) {
+            self.active_tab = pos;
+        } else {
+            self.active_tab = 0;
+        }
+        tab_state.retain_existing(&self.tabs);
+        closed
+    }
+
+    pub fn close_tabs_to_right_respecting_pins(
+        &mut self,
+        index: usize,
+        tab_state: &mut PaneTabState,
+    ) -> Vec<BufferId> {
+        if index + 1 >= self.tabs.len() {
+            return Vec::new();
+        }
+        let anchor_id = self.tabs[index];
+        self.normalize_pinned_order(tab_state);
+        let anchor_pos = self
+            .tabs
+            .iter()
+            .position(|&t| t == anchor_id)
+            .unwrap_or(index);
+        let active_id = self.tabs.get(self.active_tab).copied();
+        let mut kept = Vec::with_capacity(self.tabs.len());
+        let mut closed = Vec::new();
+        for (idx, &id) in self.tabs.iter().enumerate() {
+            if idx <= anchor_pos || tab_state.is_pinned(id) {
+                kept.push(id);
+            } else {
+                closed.push(id);
+                self.view_states.remove(&id);
+            }
+        }
+        self.tabs = kept;
+        if let Some(aid) = active_id
+            && let Some(pos) = self.tabs.iter().position(|&t| t == aid)
+        {
+            self.active_tab = pos;
+        } else {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+        tab_state.retain_existing(&self.tabs);
+        closed
+    }
+
+    pub fn tab_metas_for(&self, buffers: &BufferManager, tab_state: &PaneTabState) -> Vec<TabMeta> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &id)| {
+                let doc = buffers.get(id)?;
+                Some(TabMeta {
+                    info: TabInfo {
+                        index,
+                        tab_id: id.raw(),
+                        file_name: doc.file_name().to_string(),
+                        is_dirty: doc.is_dirty(),
+                        is_active: index == self.active_tab,
+                    },
+                    path: doc.path().map(PathBuf::from),
+                    is_pinned: tab_state.is_pinned(id),
+                    is_preview: tab_state.is_preview(id),
+                })
+            })
+            .collect()
     }
 
     pub fn save_view_state(&mut self, id: BufferId, doc: &Document, scroll_y: f32) {

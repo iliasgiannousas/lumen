@@ -1,14 +1,17 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use lumen_core::recent_workspaces::RecentWorkspaceEntry;
 use lumen_core::{
     CommandId, CommandMatch, CommandMatcher, OutlineSymbol, SearchMatch, ThemePresetInfo,
     WorkspaceIndex, list_theme_presets, parse_line_col_target,
 };
+use lumen_lsp::WorkspaceSymbolItem;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::editor_view::LINE_HEIGHT_LOGICAL;
+use crate::recent_workspaces_ui::{RecentWorkspacesAction, RecentWorkspacesState};
 
 pub const MAX_PALETTE_RESULTS: usize = 10;
 const SEARCH_FETCH_LIMIT: usize = 50;
@@ -27,6 +30,8 @@ pub enum PaletteMode {
     Commands,
     GoToLine,
     Symbols,
+    WorkspaceSymbols,
+    RecentWorkspaces,
     Themes,
 }
 
@@ -36,8 +41,20 @@ pub enum PaletteAction {
     Redraw,
     OpenFile(PathBuf),
     ExecuteCommand(CommandId),
-    GoToLine { line: usize, col: Option<usize> },
-    OpenSymbol { line: usize, col_utf16: u32 },
+    GoToLine {
+        line: usize,
+        col: Option<usize>,
+    },
+    OpenSymbol {
+        line: usize,
+        col_utf16: u32,
+    },
+    OpenWorkspaceSymbol {
+        path: PathBuf,
+        line: usize,
+        col: usize,
+    },
+    OpenRecentWorkspace(PathBuf),
     PreviewTheme(&'static str),
     CommitTheme(&'static str),
     RevertTheme,
@@ -64,6 +81,7 @@ pub struct PaletteState {
     entered_commands_via_gt: bool,
     entered_goto_line_via_colon: bool,
     entered_symbols_via_at: bool,
+    entered_workspace_symbols_via_hash: bool,
     allow_gt_mode_switch: bool,
     file_matches: Vec<SearchMatch>,
     command_matches: Vec<CommandMatch>,
@@ -72,6 +90,12 @@ pub struct PaletteState {
     symbol_matches: Vec<usize>,
     symbols_loading: bool,
     symbols_hint: Option<String>,
+    workspace_symbols: Vec<WorkspaceSymbolItem>,
+    workspace_symbol_matches: Vec<usize>,
+    workspace_symbols_loading: bool,
+    workspace_symbols_hint: Option<String>,
+    recent_entries: Vec<RecentWorkspaceEntry>,
+    recent_workspaces: RecentWorkspacesState,
     command_matcher: CommandMatcher,
     selected: usize,
     scroll_offset: usize,
@@ -90,6 +114,10 @@ impl fmt::Debug for PaletteState {
                 &self.entered_goto_line_via_colon,
             )
             .field("entered_symbols_via_at", &self.entered_symbols_via_at)
+            .field(
+                "entered_workspace_symbols_via_hash",
+                &self.entered_workspace_symbols_via_hash,
+            )
             .field("allow_gt_mode_switch", &self.allow_gt_mode_switch)
             .field("file_matches", &self.file_matches)
             .field("command_matches", &self.command_matches)
@@ -98,6 +126,8 @@ impl fmt::Debug for PaletteState {
                 &self.theme_matches.iter().map(|t| t.id).collect::<Vec<_>>(),
             )
             .field("symbol_matches", &self.symbol_matches)
+            .field("workspace_symbol_matches", &self.workspace_symbol_matches)
+            .field("recent_entries_len", &self.recent_entries.len())
             .field("selected", &self.selected)
             .field("scroll_offset", &self.scroll_offset)
             .field("visible_rows_limit", &self.visible_rows_limit)
@@ -114,6 +144,7 @@ impl Clone for PaletteState {
             entered_commands_via_gt: self.entered_commands_via_gt,
             entered_goto_line_via_colon: self.entered_goto_line_via_colon,
             entered_symbols_via_at: self.entered_symbols_via_at,
+            entered_workspace_symbols_via_hash: self.entered_workspace_symbols_via_hash,
             allow_gt_mode_switch: self.allow_gt_mode_switch,
             file_matches: self.file_matches.clone(),
             command_matches: self.command_matches.clone(),
@@ -122,6 +153,12 @@ impl Clone for PaletteState {
             symbol_matches: self.symbol_matches.clone(),
             symbols_loading: self.symbols_loading,
             symbols_hint: self.symbols_hint.clone(),
+            workspace_symbols: self.workspace_symbols.clone(),
+            workspace_symbol_matches: self.workspace_symbol_matches.clone(),
+            workspace_symbols_loading: self.workspace_symbols_loading,
+            workspace_symbols_hint: self.workspace_symbols_hint.clone(),
+            recent_entries: self.recent_entries.clone(),
+            recent_workspaces: self.recent_workspaces.clone(),
             command_matcher: CommandMatcher::new(),
             selected: self.selected,
             scroll_offset: self.scroll_offset,
@@ -145,6 +182,7 @@ impl PaletteState {
             entered_commands_via_gt: false,
             entered_goto_line_via_colon: false,
             entered_symbols_via_at: false,
+            entered_workspace_symbols_via_hash: false,
             allow_gt_mode_switch: true,
             file_matches: Vec::new(),
             command_matches: Vec::new(),
@@ -153,6 +191,12 @@ impl PaletteState {
             symbol_matches: Vec::new(),
             symbols_loading: false,
             symbols_hint: None,
+            workspace_symbols: Vec::new(),
+            workspace_symbol_matches: Vec::new(),
+            workspace_symbols_loading: false,
+            workspace_symbols_hint: None,
+            recent_entries: Vec::new(),
+            recent_workspaces: RecentWorkspacesState::new(),
             command_matcher: CommandMatcher::new(),
             selected: 0,
             scroll_offset: 0,
@@ -245,12 +289,89 @@ impl PaletteState {
         self.symbols_loading = false;
     }
 
+    pub fn workspace_symbol_matches(&self) -> &[usize] {
+        &self.workspace_symbol_matches
+    }
+
+    pub fn selected_workspace_symbol(&self) -> Option<&WorkspaceSymbolItem> {
+        self.workspace_symbol_matches
+            .get(self.selected)
+            .and_then(|idx| self.workspace_symbols.get(*idx))
+    }
+
+    pub fn workspace_symbol_at(&self, idx: usize) -> Option<&WorkspaceSymbolItem> {
+        self.workspace_symbols.get(idx)
+    }
+
+    pub fn raw_workspace_symbols(&self) -> &[WorkspaceSymbolItem] {
+        &self.workspace_symbols
+    }
+
+    pub fn workspace_symbols_loading(&self) -> bool {
+        self.workspace_symbols_loading
+    }
+
+    pub fn workspace_symbols_hint(&self) -> Option<&str> {
+        self.workspace_symbols_hint.as_deref()
+    }
+
+    pub fn set_workspace_symbols(&mut self, symbols: Vec<WorkspaceSymbolItem>) {
+        self.workspace_symbols = symbols;
+        self.workspace_symbols_loading = false;
+        self.workspace_symbols_hint = None;
+        if self.mode == PaletteMode::WorkspaceSymbols {
+            self.refresh_matches_no_index();
+        }
+    }
+
+    pub fn set_workspace_symbols_loading(&mut self, loading: bool) {
+        self.workspace_symbols_loading = loading;
+        if loading {
+            self.workspace_symbols_hint = None;
+        }
+    }
+
+    pub fn set_workspace_symbols_hint(&mut self, hint: Option<String>) {
+        self.workspace_symbols_hint = hint;
+        self.workspace_symbols_loading = false;
+    }
+
+    pub fn set_recent_workspaces(&mut self, entries: Vec<RecentWorkspaceEntry>) {
+        self.recent_entries = entries.clone();
+        if self.open && self.mode == PaletteMode::RecentWorkspaces {
+            self.recent_workspaces.set_entries(entries);
+            self.selected = self.recent_workspaces.selected();
+            self.scroll_offset = self.recent_workspaces.scroll_offset();
+        }
+    }
+
+    pub fn recent_workspaces(&self) -> &RecentWorkspacesState {
+        &self.recent_workspaces
+    }
+
+    pub fn recent_workspaces_mut(&mut self) -> &mut RecentWorkspacesState {
+        &mut self.recent_workspaces
+    }
+
+    pub fn visible_recent_workspaces(
+        &self,
+        max_rows: usize,
+    ) -> (usize, Vec<&RecentWorkspaceEntry>) {
+        let filtered = self.recent_workspaces.filtered_entries();
+        if filtered.is_empty() {
+            return (0, Vec::new());
+        }
+        let (start, end) = self.window_range(filtered.len(), max_rows);
+        (start, filtered[start..end].to_vec())
+    }
+
     pub fn entered_via_prefix(&self) -> bool {
         match self.mode {
             PaletteMode::Commands => self.entered_commands_via_gt,
             PaletteMode::GoToLine => self.entered_goto_line_via_colon,
             PaletteMode::Symbols => self.entered_symbols_via_at,
-            PaletteMode::Files | PaletteMode::Themes => false,
+            PaletteMode::WorkspaceSymbols => self.entered_workspace_symbols_via_hash,
+            PaletteMode::Files | PaletteMode::RecentWorkspaces | PaletteMode::Themes => false,
         }
     }
 
@@ -272,7 +393,9 @@ impl PaletteState {
             PaletteMode::Commands => self.command_matches.len(),
             PaletteMode::GoToLine => 0,
             PaletteMode::Symbols => self.symbol_matches.len(),
+            PaletteMode::WorkspaceSymbols => self.workspace_symbol_matches.len(),
             PaletteMode::Themes => self.theme_matches.len(),
+            PaletteMode::RecentWorkspaces => self.recent_workspaces.match_count(),
         }
     }
 
@@ -295,9 +418,21 @@ impl PaletteState {
         self.entered_commands_via_gt = false;
         self.entered_goto_line_via_colon = false;
         self.entered_symbols_via_at = false;
+        self.entered_workspace_symbols_via_hash = false;
         if mode != PaletteMode::Symbols {
             self.symbols_loading = false;
             self.symbols_hint = None;
+        }
+        if mode != PaletteMode::WorkspaceSymbols {
+            self.workspace_symbols_loading = false;
+            self.workspace_symbols_hint = None;
+        }
+        if mode == PaletteMode::RecentWorkspaces {
+            self.recent_workspaces.open(self.recent_entries.clone());
+            self.recent_workspaces
+                .set_visible_rows_limit(self.visible_rows_limit);
+        } else {
+            self.recent_workspaces.close();
         }
         self.selected = 0;
         self.scroll_offset = 0;
@@ -309,11 +444,15 @@ impl PaletteState {
         self.entered_commands_via_gt = false;
         self.entered_goto_line_via_colon = false;
         self.entered_symbols_via_at = false;
+        self.entered_workspace_symbols_via_hash = false;
         self.symbols_loading = false;
+        self.workspace_symbols_loading = false;
+        self.recent_workspaces.close();
         self.file_matches = Vec::new();
         self.command_matches = Vec::new();
         self.theme_matches = Vec::new();
         self.symbol_matches = Vec::new();
+        self.workspace_symbol_matches = Vec::new();
     }
 
     pub fn toggle_mode(
@@ -345,6 +484,8 @@ impl PaletteState {
 
     pub fn set_visible_rows_limit(&mut self, max_rows: usize) {
         self.visible_rows_limit = max_rows.clamp(1, MAX_PALETTE_RESULTS);
+        self.recent_workspaces
+            .set_visible_rows_limit(self.visible_rows_limit);
         self.ensure_selected_in_view(self.visible_rows_limit);
     }
 
@@ -378,6 +519,14 @@ impl PaletteState {
         }
         let (start, end) = self.window_range(self.symbol_matches.len(), max_rows);
         (start, &self.symbol_matches[start..end])
+    }
+
+    pub fn visible_workspace_symbol_window(&self, max_rows: usize) -> (usize, &[usize]) {
+        if self.workspace_symbol_matches.is_empty() {
+            return (0, &[]);
+        }
+        let (start, end) = self.window_range(self.workspace_symbol_matches.len(), max_rows);
+        (start, &self.workspace_symbol_matches[start..end])
     }
 
     pub fn visible_theme_window(&self, max_rows: usize) -> (usize, &[&'static ThemePresetInfo]) {
@@ -435,6 +584,11 @@ impl PaletteState {
         }
         self.selected = idx;
         self.ensure_selected_in_view(self.visible_rows_limit);
+        if self.mode == PaletteMode::RecentWorkspaces {
+            let _ = self.recent_workspaces.select_index(idx);
+            self.selected = self.recent_workspaces.selected();
+            self.scroll_offset = self.recent_workspaces.scroll_offset();
+        }
         if self.mode == PaletteMode::Themes
             && let Some(preset) = self.selected_theme()
         {
@@ -460,6 +614,11 @@ impl PaletteState {
         }
         self.selected = next;
         self.ensure_selected_in_view(self.visible_rows_limit);
+        if self.mode == PaletteMode::RecentWorkspaces {
+            let _ = self.recent_workspaces.select_index(next);
+            self.selected = self.recent_workspaces.selected();
+            self.scroll_offset = self.recent_workspaces.scroll_offset();
+        }
         if self.mode == PaletteMode::Themes
             && let Some(preset) = self.selected_theme()
         {
@@ -469,6 +628,16 @@ impl PaletteState {
     }
 
     pub fn handle_move_up(&mut self) -> PaletteAction {
+        if self.mode == PaletteMode::RecentWorkspaces {
+            return match self.recent_workspaces.handle_move_up() {
+                RecentWorkspacesAction::Redraw => {
+                    self.selected = self.recent_workspaces.selected();
+                    self.scroll_offset = self.recent_workspaces.scroll_offset();
+                    PaletteAction::Redraw
+                }
+                _ => PaletteAction::None,
+            };
+        }
         if self.match_count() == 0 {
             return PaletteAction::None;
         }
@@ -485,6 +654,16 @@ impl PaletteState {
     }
 
     pub fn handle_move_down(&mut self) -> PaletteAction {
+        if self.mode == PaletteMode::RecentWorkspaces {
+            return match self.recent_workspaces.handle_move_down() {
+                RecentWorkspacesAction::Redraw => {
+                    self.selected = self.recent_workspaces.selected();
+                    self.scroll_offset = self.recent_workspaces.scroll_offset();
+                    PaletteAction::Redraw
+                }
+                _ => PaletteAction::None,
+            };
+        }
         let count = self.match_count();
         if count == 0 {
             return PaletteAction::None;
@@ -530,27 +709,59 @@ impl PaletteState {
                 }
                 None => return PaletteAction::None,
             },
+            PaletteMode::WorkspaceSymbols => match self.selected_workspace_symbol().cloned() {
+                Some(sym) => {
+                    self.close();
+                    return PaletteAction::OpenWorkspaceSymbol {
+                        path: sym.target.path,
+                        line: sym.target.line,
+                        col: sym.target.col,
+                    };
+                }
+                None => return PaletteAction::None,
+            },
             PaletteMode::Themes => self
                 .selected_theme()
                 .map(|preset| PaletteAction::CommitTheme(preset.id))
                 .unwrap_or(PaletteAction::RevertTheme),
+            PaletteMode::RecentWorkspaces => match self.recent_workspaces.handle_enter() {
+                RecentWorkspacesAction::OpenWorkspace(path) => {
+                    PaletteAction::OpenRecentWorkspace(path)
+                }
+                RecentWorkspacesAction::Closed => PaletteAction::Closed,
+                _ => return PaletteAction::None,
+            },
         };
         self.close();
         action
     }
 
     pub fn handle_backspace(&mut self, index: &mut WorkspaceIndex) -> PaletteAction {
+        if self.mode == PaletteMode::RecentWorkspaces {
+            let act = self.recent_workspaces.handle_backspace();
+            self.query = self.recent_workspaces.query().to_string();
+            self.selected = self.recent_workspaces.selected();
+            self.scroll_offset = self.recent_workspaces.scroll_offset();
+            return match act {
+                RecentWorkspacesAction::Redraw => PaletteAction::Redraw,
+                _ => PaletteAction::None,
+            };
+        }
         if self.query.is_empty()
             && self.entered_via_prefix()
             && matches!(
                 self.mode,
-                PaletteMode::Commands | PaletteMode::GoToLine | PaletteMode::Symbols
+                PaletteMode::Commands
+                    | PaletteMode::GoToLine
+                    | PaletteMode::Symbols
+                    | PaletteMode::WorkspaceSymbols
             )
         {
             self.mode = PaletteMode::Files;
             self.entered_commands_via_gt = false;
             self.entered_goto_line_via_colon = false;
             self.entered_symbols_via_at = false;
+            self.entered_workspace_symbols_via_hash = false;
             self.refresh_matches(index);
             return PaletteAction::Redraw;
         }
@@ -575,6 +786,16 @@ impl PaletteState {
         }
         if filtered.is_empty() {
             return PaletteAction::None;
+        }
+        if self.mode == PaletteMode::RecentWorkspaces {
+            let act = self.recent_workspaces.handle_text(&filtered);
+            self.query = self.recent_workspaces.query().to_string();
+            self.selected = self.recent_workspaces.selected();
+            self.scroll_offset = self.recent_workspaces.scroll_offset();
+            return match act {
+                RecentWorkspacesAction::Redraw => PaletteAction::Redraw,
+                _ => PaletteAction::None,
+            };
         }
 
         if self.allow_gt_mode_switch
@@ -608,6 +829,19 @@ impl PaletteState {
             self.entered_symbols_via_at = true;
             self.symbols_loading = false;
             self.symbols_hint = None;
+            self.query.push_str(rest);
+            self.refresh_matches(index);
+            return PaletteAction::Redraw;
+        }
+        if self.allow_gt_mode_switch
+            && self.mode == PaletteMode::Files
+            && self.query.is_empty()
+            && let Some(rest) = filtered.strip_prefix('#')
+        {
+            self.mode = PaletteMode::WorkspaceSymbols;
+            self.entered_workspace_symbols_via_hash = true;
+            self.workspace_symbols_loading = false;
+            self.workspace_symbols_hint = None;
             self.query.push_str(rest);
             self.refresh_matches(index);
             return PaletteAction::Redraw;
@@ -776,6 +1010,31 @@ impl PaletteState {
                     self.theme_matches = scored.into_iter().map(|(p, _)| p).collect();
                 }
             }
+            PaletteMode::WorkspaceSymbols => {
+                let query = self.query.trim();
+                if query.is_empty() {
+                    self.workspace_symbol_matches = (0..self.workspace_symbols.len()).collect();
+                } else {
+                    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+                    let mut matcher = Matcher::new(Config::DEFAULT);
+                    let mut haystack = Vec::new();
+                    let mut scored: Vec<(usize, u32)> = Vec::new();
+                    for (idx, sym) in self.workspace_symbols.iter().enumerate() {
+                        let label = match &sym.container_name {
+                            Some(c) if !c.is_empty() => format!("{c}::{}", sym.name),
+                            _ => sym.name.clone(),
+                        };
+                        let hay = Utf32Str::new(&label, &mut haystack);
+                        if let Some(score) = pattern.score(hay, &mut matcher) {
+                            scored.push((idx, score));
+                        }
+                    }
+                    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    self.workspace_symbol_matches =
+                        scored.into_iter().map(|(idx, _)| idx).collect();
+                }
+            }
+            PaletteMode::RecentWorkspaces => {}
         }
         self.selected = 0;
         self.scroll_offset = 0;

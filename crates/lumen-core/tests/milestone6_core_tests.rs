@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_core::{
     CommandId, CommandMatcher, EditorConfig, FileTree, GitConfig, LspConfig, LumenConfig,
-    SearchConfig, TerminalConfig, ThemeConfig, UiConfig, builtin_commands, default_config_toml,
-    ensure_default_config_file, load_config_from_path, parse_hex_color, parse_hex_color_or,
-    resolve_config_path_with_env, save_config_to_path,
+    SearchConfig, TerminalConfig, ThemeConfig, UiConfig, all_command_ids, builtin_commands,
+    default_config_toml, ensure_default_config_file, load_config_from_path, parse_hex_color,
+    parse_hex_color_or, resolve_config_path_with_env, save_config_to_path,
 };
 
 struct TempDirGuard {
@@ -163,6 +163,7 @@ fn config_atomic_save_roundtrip_and_relative_path_guard() {
             sidebar_visible: true,
             sidebar_width: 312.0,
             show_status_bar: false,
+            ..UiConfig::default()
         },
         theme: ThemeConfig {
             accent: Some("#AABBCC".to_string()),
@@ -519,7 +520,7 @@ fn file_tree_reveal_works_across_symlink_and_unexpanded_unreadable_dir() {
 #[test]
 fn commands_catalog_and_fuzzy_matcher() {
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 74);
+    assert_eq!(cmds.len(), all_command_ids().len());
 
     let mut ids = std::collections::HashSet::new();
     for entry in cmds {
@@ -530,10 +531,10 @@ fn commands_catalog_and_fuzzy_matcher() {
 
     let mut matcher = CommandMatcher::new();
     let all = matcher.search("   ");
-    assert_eq!(all.len(), 74);
+    assert_eq!(all.len(), cmds.len());
     assert!(all.iter().all(|m| m.score == 0));
     assert_eq!(all[0].entry.id, CommandId::FileSave);
-    assert_eq!(all[73].entry.id, CommandId::AppQuit);
+    assert_eq!(all.last().unwrap().entry.id, CommandId::AppQuit);
 
     let save_matches = matcher.search("save");
     assert!(!save_matches.is_empty());

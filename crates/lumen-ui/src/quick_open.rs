@@ -22,6 +22,8 @@ impl From<PaletteAction> for QuickOpenAction {
             PaletteAction::ExecuteCommand(_)
             | PaletteAction::GoToLine { .. }
             | PaletteAction::OpenSymbol { .. }
+            | PaletteAction::OpenWorkspaceSymbol { .. }
+            | PaletteAction::OpenRecentWorkspace(_)
             | PaletteAction::PreviewTheme(_)
             | PaletteAction::CommitTheme(_)
             | PaletteAction::RevertTheme

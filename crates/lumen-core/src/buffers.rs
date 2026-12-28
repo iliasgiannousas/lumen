@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{Document, normalize_path};
 
@@ -20,6 +20,14 @@ pub struct TabInfo {
     pub file_name: String,
     pub is_dirty: bool,
     pub is_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabMeta {
+    pub info: TabInfo,
+    pub path: Option<PathBuf>,
+    pub is_pinned: bool,
+    pub is_preview: bool,
 }
 
 #[derive(Debug)]

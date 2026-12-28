@@ -328,7 +328,10 @@ fn palette_state_modes_gt_switching_execution_and_quick_open_compat() {
         PaletteAction::Redraw
     );
     assert_eq!(palette.mode(), PaletteMode::Commands);
-    assert_eq!(palette.command_matches().len(), 74);
+    assert_eq!(
+        palette.command_matches().len(),
+        lumen_core::builtin_commands().len()
+    );
     assert_eq!(
         palette.toggle_mode(PaletteMode::Commands, &mut index),
         PaletteAction::Closed

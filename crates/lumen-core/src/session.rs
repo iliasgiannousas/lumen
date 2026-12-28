@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::bookmarks::BookmarkStore;
 use crate::config::write_atomic;
 use crate::{Document, SplitAxis};
 
@@ -70,6 +71,20 @@ pub enum SavedWorkspaceNode {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavedPanePins {
+    pub pane_id: usize,
+    #[serde(default)]
+    pub tabs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SavedFileBookmarks {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub lines: Vec<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
     pub schema_version: u32,
@@ -85,6 +100,10 @@ pub struct SessionState {
     pub workspace_tree: Option<SavedWorkspaceNode>,
     #[serde(default)]
     pub focused_pane_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tabs: Vec<SavedPanePins>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<SavedFileBookmarks>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +176,8 @@ impl SessionState {
             terminal: None,
             workspace_tree: None,
             focused_pane_id: None,
+            pinned_tabs: Vec::new(),
+            bookmarks: Vec::new(),
         }
     }
 
@@ -178,6 +199,39 @@ impl SessionState {
         self.workspace_tree = workspace_tree;
         self.focused_pane_id = focused_pane_id;
         self
+    }
+
+    pub fn with_pinned_tabs(mut self, pinned_tabs: Vec<SavedPanePins>) -> Self {
+        self.pinned_tabs = pinned_tabs;
+        self
+    }
+
+    pub fn with_bookmarks(mut self, store: &BookmarkStore) -> Self {
+        self.bookmarks = store
+            .files()
+            .filter(|(_, lines)| !lines.is_empty())
+            .map(|(path, lines)| SavedFileBookmarks {
+                path: path.clone(),
+                lines: lines.to_vec(),
+            })
+            .collect();
+        self
+    }
+
+    pub fn to_bookmark_store(&self) -> BookmarkStore {
+        let mut store = BookmarkStore::new();
+        for entry in &self.bookmarks {
+            store.set_for_file(&entry.path, entry.lines.clone());
+        }
+        store
+    }
+
+    pub fn pinned_tabs_for_pane(&self, pane_id: usize) -> &[PathBuf] {
+        self.pinned_tabs
+            .iter()
+            .find(|entry| entry.pane_id == pane_id)
+            .map(|entry| entry.tabs.as_slice())
+            .unwrap_or(&[])
     }
 }
 

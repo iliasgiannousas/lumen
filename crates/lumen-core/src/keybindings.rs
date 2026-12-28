@@ -75,6 +75,8 @@ impl KeyToken {
         let token = match lower.as_str() {
             "backquote" | "grave" | "backtick" | "`" => Self::Char('`'),
             "backslash" | "\\" => Self::Char('\\'),
+            "slash" | "/" => Self::Char('/'),
+            "comma" | "," => Self::Char(','),
             "period" | "dot" | "." => Self::Char('.'),
             "plus" | "equal" | "equals" | "=" | "+" => Self::Char('='),
             "minus" | "hyphen" | "-" => Self::Char('-'),
@@ -296,18 +298,75 @@ impl Keymap {
             | CommandId::EditRedo
             | CommandId::EditSelectAll
             | CommandId::EditFindInFile
+            | CommandId::EditReplaceInFile
+            | CommandId::EditFindNext
+            | CommandId::EditFindPrev
             | CommandId::EditSelectNextOccurrence
             | CommandId::EditSelectAllOccurrences
             | CommandId::EditAddCursorAbove
             | CommandId::EditAddCursorBelow
+            | CommandId::EditMoveWordLeft
+            | CommandId::EditMoveWordRight
+            | CommandId::EditSelectWordLeft
+            | CommandId::EditSelectWordRight
+            | CommandId::EditDeleteWordLeft
+            | CommandId::EditDeleteWordRight
+            | CommandId::EditToggleLineComment
+            | CommandId::EditToggleBlockComment
+            | CommandId::EditMoveLineUp
+            | CommandId::EditMoveLineDown
+            | CommandId::EditDuplicateLine
+            | CommandId::EditDeleteLine
+            | CommandId::EditJoinLines
+            | CommandId::EditSortLinesAsc
+            | CommandId::EditSortLinesDesc
+            | CommandId::EditTransformUppercase
+            | CommandId::EditTransformLowercase
+            | CommandId::EditTransformTitlecase
+            | CommandId::EditTransformSnakeCase
+            | CommandId::EditTransformCamelCase
+            | CommandId::EditIndentLine
+            | CommandId::EditOutdentLine
+            | CommandId::NavigateJumpToMatchingBracket
+            | CommandId::EditToggleFold
+            | CommandId::EditFoldAll
+            | CommandId::EditUnfoldAll
+            | CommandId::EditInsertSnippet
+            | CommandId::EditToggleBookmark
+            | CommandId::NavigateNextBookmark
+            | CommandId::NavigatePrevBookmark
             | CommandId::LspGoToDefinition
             | CommandId::LspRenameSymbol
             | CommandId::LspCodeActions
             | CommandId::LspFormatDocument
             | CommandId::LspTriggerCompletion
             | CommandId::LspShowHover
+            | CommandId::LspFindReferences
+            | CommandId::LspGoToImplementation
+            | CommandId::LspGoToTypeDefinition
+            | CommandId::LspSignatureHelp
+            | CommandId::LspPeekDefinition
+            | CommandId::LspCallHierarchy
+            | CommandId::LspTypeHierarchy
+            | CommandId::LspFormatSelection
+            | CommandId::LspOrganizeImports
             | CommandId::GitNextChange
-            | CommandId::GitPrevChange => KeyContext::Editor,
+            | CommandId::GitPrevChange
+            | CommandId::GitStageHunk
+            | CommandId::GitUnstageHunk
+            | CommandId::GitDiscardHunk
+            | CommandId::GitPreviewHunkDiff
+            | CommandId::GitAcceptConflictCurrent
+            | CommandId::GitAcceptConflictIncoming
+            | CommandId::GitAcceptConflictBoth
+            | CommandId::GitNextConflict
+            | CommandId::GitPrevConflict => KeyContext::Editor,
+            CommandId::FileNewFile
+            | CommandId::FileRenameInTree
+            | CommandId::FileDeleteInTree
+            | CommandId::FileDuplicateInTree
+            | CommandId::FileRevealInFileManager
+            | CommandId::ViewFilterFileTree => KeyContext::Sidebar,
             CommandId::TerminalClear
             | CommandId::TerminalRestart
             | CommandId::TerminalSplitRight
@@ -544,6 +603,209 @@ impl Keymap {
                 KeyChord::new(true, true, false, false, KeyToken::Char('[')),
                 KeyContext::Terminal,
                 CommandId::TerminalFocusPrevPane,
+            ),
+            // New Global bindings (Sections 1-5)
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('h')),
+                KeyContext::Global,
+                CommandId::SearchReplaceInProject,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char('t')),
+                KeyContext::Global,
+                CommandId::LspWorkspaceSymbols,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('m')),
+                KeyContext::Global,
+                CommandId::ViewToggleProblemsPanel,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('u')),
+                KeyContext::Global,
+                CommandId::ViewFocusOutline,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('t')),
+                KeyContext::Global,
+                CommandId::FileReopenClosedTab,
+            ),
+            (
+                KeyChord::new(true, false, true, false, KeyToken::Char('z')),
+                KeyContext::Global,
+                CommandId::ViewToggleZenMode,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('g')),
+                KeyContext::Global,
+                CommandId::ViewFocusSourceControl,
+            ),
+            (
+                KeyChord::new(true, false, true, false, KeyToken::Char('r')),
+                KeyContext::Global,
+                CommandId::WorkspaceOpenRecent,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('n')),
+                KeyContext::Global,
+                CommandId::WindowNewWindow,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char(',')),
+                KeyContext::Global,
+                CommandId::ConfigOpenSettingsUi,
+            ),
+            // New Editor-scoped bindings (Sections 1-5)
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char('h')),
+                KeyContext::Editor,
+                CommandId::EditReplaceInFile,
+            ),
+            (
+                KeyChord::new(false, false, false, false, KeyToken::F(3)),
+                KeyContext::Editor,
+                CommandId::EditFindNext,
+            ),
+            (
+                KeyChord::new(false, true, false, false, KeyToken::F(3)),
+                KeyContext::Editor,
+                CommandId::EditFindPrev,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Left),
+                KeyContext::Editor,
+                CommandId::EditMoveWordLeft,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Right),
+                KeyContext::Editor,
+                CommandId::EditMoveWordRight,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Left),
+                KeyContext::Editor,
+                CommandId::EditSelectWordLeft,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Right),
+                KeyContext::Editor,
+                CommandId::EditSelectWordRight,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Backspace),
+                KeyContext::Editor,
+                CommandId::EditDeleteWordLeft,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Delete),
+                KeyContext::Editor,
+                CommandId::EditDeleteWordRight,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char('/')),
+                KeyContext::Editor,
+                CommandId::EditToggleLineComment,
+            ),
+            (
+                KeyChord::new(false, true, true, false, KeyToken::Char('a')),
+                KeyContext::Editor,
+                CommandId::EditToggleBlockComment,
+            ),
+            (
+                KeyChord::new(false, false, true, false, KeyToken::Up),
+                KeyContext::Editor,
+                CommandId::EditMoveLineUp,
+            ),
+            (
+                KeyChord::new(false, false, true, false, KeyToken::Down),
+                KeyContext::Editor,
+                CommandId::EditMoveLineDown,
+            ),
+            (
+                KeyChord::new(false, true, true, false, KeyToken::Down),
+                KeyContext::Editor,
+                CommandId::EditDuplicateLine,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('k')),
+                KeyContext::Editor,
+                CommandId::EditDeleteLine,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char('j')),
+                KeyContext::Editor,
+                CommandId::EditJoinLines,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char(']')),
+                KeyContext::Editor,
+                CommandId::EditIndentLine,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::Char('[')),
+                KeyContext::Editor,
+                CommandId::EditOutdentLine,
+            ),
+            (
+                KeyChord::new(true, false, true, false, KeyToken::Char('m')),
+                KeyContext::Editor,
+                CommandId::NavigateJumpToMatchingBracket,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char('[')),
+                KeyContext::Editor,
+                CommandId::EditToggleFold,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Char(']')),
+                KeyContext::Editor,
+                CommandId::EditUnfoldAll,
+            ),
+            (
+                KeyChord::new(false, true, false, false, KeyToken::F(12)),
+                KeyContext::Editor,
+                CommandId::LspFindReferences,
+            ),
+            (
+                KeyChord::new(true, false, false, false, KeyToken::F(12)),
+                KeyContext::Editor,
+                CommandId::LspGoToImplementation,
+            ),
+            (
+                KeyChord::new(true, true, false, false, KeyToken::Space),
+                KeyContext::Editor,
+                CommandId::LspSignatureHelp,
+            ),
+            (
+                KeyChord::new(false, false, true, false, KeyToken::F(12)),
+                KeyContext::Editor,
+                CommandId::LspPeekDefinition,
+            ),
+            (
+                KeyChord::new(false, true, true, false, KeyToken::Char('o')),
+                KeyContext::Editor,
+                CommandId::LspOrganizeImports,
+            ),
+            (
+                KeyChord::new(true, false, true, false, KeyToken::Char('k')),
+                KeyContext::Editor,
+                CommandId::EditToggleBookmark,
+            ),
+            (
+                KeyChord::new(false, false, true, false, KeyToken::F(3)),
+                KeyContext::Editor,
+                CommandId::GitPreviewHunkDiff,
+            ),
+            // New Sidebar-scoped bindings
+            (
+                KeyChord::new(false, false, false, false, KeyToken::F(2)),
+                KeyContext::Sidebar,
+                CommandId::FileRenameInTree,
+            ),
+            (
+                KeyChord::new(false, false, false, false, KeyToken::Delete),
+                KeyContext::Sidebar,
+                CommandId::FileDeleteInTree,
             ),
         ];
 

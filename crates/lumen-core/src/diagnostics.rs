@@ -176,4 +176,121 @@ impl DiagnosticStore {
     pub fn clear(&mut self) {
         self.by_path.clear();
     }
+
+    pub fn total_info_count(&self) -> usize {
+        self.by_path
+            .values()
+            .flatten()
+            .filter(|d| d.severity == DiagnosticSeverity::Info)
+            .count()
+    }
+
+    pub fn total_hint_count(&self) -> usize {
+        self.by_path
+            .values()
+            .flatten()
+            .filter(|d| d.severity == DiagnosticSeverity::Hint)
+            .count()
+    }
+
+    pub fn severity_counts(&self) -> (usize, usize, usize, usize) {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        let mut infos = 0usize;
+        let mut hints = 0usize;
+        for d in self.by_path.values().flatten() {
+            match d.severity {
+                DiagnosticSeverity::Error => errors += 1,
+                DiagnosticSeverity::Warning => warnings += 1,
+                DiagnosticSeverity::Info => infos += 1,
+                DiagnosticSeverity::Hint => hints += 1,
+            }
+        }
+        (errors, warnings, infos, hints)
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.by_path.len()
+    }
+
+    /// Returns all workspace diagnostics sorted deterministically by
+    /// severity (Errors first), then path, line, and column.
+    pub fn all_entries(&self) -> Vec<DiagnosticEntry> {
+        let mut out = Vec::new();
+        for (path, items) in &self.by_path {
+            for item in items {
+                out.push(DiagnosticEntry {
+                    path: path.clone(),
+                    item: item.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.item
+                .severity
+                .cmp(&b.item.severity)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.item.line.cmp(&b.item.line))
+                .then_with(|| a.item.col_start.cmp(&b.item.col_start))
+                .then_with(|| a.item.col_end.cmp(&b.item.col_end))
+                .then_with(|| a.item.message.cmp(&b.item.message))
+        });
+        out
+    }
+
+    pub fn filter_entries(
+        entries: &[DiagnosticEntry],
+        severity: DiagnosticSeverityFilter,
+        query: &str,
+    ) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                let sev_ok = match severity {
+                    DiagnosticSeverityFilter::All => true,
+                    DiagnosticSeverityFilter::Errors => {
+                        entry.item.severity == DiagnosticSeverity::Error
+                    }
+                    DiagnosticSeverityFilter::Warnings => {
+                        entry.item.severity == DiagnosticSeverity::Warning
+                    }
+                    DiagnosticSeverityFilter::InfoAndHints => matches!(
+                        entry.item.severity,
+                        DiagnosticSeverity::Info | DiagnosticSeverity::Hint
+                    ),
+                };
+                if !sev_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let msg_match = entry.item.message.to_ascii_lowercase().contains(&q);
+                let path_match = entry
+                    .path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&q);
+                msg_match || path_match
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticEntry {
+    pub path: PathBuf,
+    pub item: DiagnosticItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiagnosticSeverityFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+    InfoAndHints,
 }

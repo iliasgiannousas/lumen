@@ -39,12 +39,30 @@ impl LumenConfig {
 
         self.editor.tab_size = self.editor.tab_size.clamp(1, 16);
         self.editor.format_timeout_ms = self.editor.format_timeout_ms.min(60_000);
+        self.editor.rulers.retain(|&col| col > 0 && col <= 500);
+        self.editor.default_line_ending = match self
+            .editor
+            .default_line_ending
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "lf" => "lf".to_string(),
+            "crlf" => "crlf".to_string(),
+            _ => "auto".to_string(),
+        };
 
         if !self.ui.sidebar_width.is_finite() {
             self.ui.sidebar_width = 240.0;
         } else {
             self.ui.sidebar_width = self.ui.sidebar_width.clamp(160.0, 480.0);
         }
+        self.ui.sticky_scroll_max_lines = self.ui.sticky_scroll_max_lines.clamp(1, 10);
+        self.ui.gitignore_mode = match self.ui.gitignore_mode.trim().to_ascii_lowercase().as_str() {
+            "hide" => "hide".to_string(),
+            "show" => "show".to_string(),
+            _ => "dim".to_string(),
+        };
 
         if self.lsp.rust_analyzer_path.trim().is_empty() {
             self.lsp.rust_analyzer_path = "rust-analyzer".to_string();
@@ -76,6 +94,15 @@ impl LumenConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhitespaceRenderMode {
+    None,
+    #[default]
+    Selection,
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorConfig {
@@ -87,6 +114,15 @@ pub struct EditorConfig {
     pub word_wrap: bool,
     pub format_on_save: bool,
     pub format_timeout_ms: u64,
+    pub auto_pairs: bool,
+    pub auto_indent: bool,
+    pub indent_guides: bool,
+    pub render_whitespace: WhitespaceRenderMode,
+    pub trim_trailing_whitespace_on_save: bool,
+    pub insert_final_newline: bool,
+    pub rulers: Vec<usize>,
+    pub default_line_ending: String,
+    pub watch_external_changes: bool,
 }
 
 impl Default for EditorConfig {
@@ -100,6 +136,15 @@ impl Default for EditorConfig {
             word_wrap: false,
             format_on_save: false,
             format_timeout_ms: 1500,
+            auto_pairs: true,
+            auto_indent: true,
+            indent_guides: true,
+            render_whitespace: WhitespaceRenderMode::Selection,
+            trim_trailing_whitespace_on_save: false,
+            insert_final_newline: false,
+            rulers: Vec::new(),
+            default_line_ending: "auto".to_string(),
+            watch_external_changes: true,
         }
     }
 }
@@ -110,6 +155,12 @@ pub struct UiConfig {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub show_status_bar: bool,
+    pub breadcrumbs: bool,
+    pub sticky_scroll: bool,
+    pub sticky_scroll_max_lines: usize,
+    pub file_icons: bool,
+    pub show_dotfiles: bool,
+    pub gitignore_mode: String,
 }
 
 impl Default for UiConfig {
@@ -118,6 +169,12 @@ impl Default for UiConfig {
             sidebar_visible: false,
             sidebar_width: 240.0,
             show_status_bar: true,
+            breadcrumbs: true,
+            sticky_scroll: true,
+            sticky_scroll_max_lines: 5,
+            file_icons: true,
+            show_dotfiles: true,
+            gitignore_mode: "dim".to_string(),
         }
     }
 }
@@ -214,6 +271,10 @@ pub struct LspConfig {
     pub hover_on_mouse: bool,
     pub hover_delay_ms: u64,
     pub max_completion_items: usize,
+    pub inlay_hints: bool,
+    pub semantic_tokens: bool,
+    pub document_highlight: bool,
+    pub signature_help: bool,
 }
 
 impl Default for LspConfig {
@@ -226,6 +287,10 @@ impl Default for LspConfig {
             hover_on_mouse: true,
             hover_delay_ms: 400,
             max_completion_items: 100,
+            inlay_hints: true,
+            semantic_tokens: true,
+            document_highlight: true,
+            signature_help: true,
         }
     }
 }
@@ -303,11 +368,15 @@ impl Default for TerminalConfig {
 #[serde(default)]
 pub struct GitConfig {
     pub diff_markers: bool,
+    pub blame_inline: bool,
 }
 
 impl Default for GitConfig {
     fn default() -> Self {
-        Self { diff_markers: true }
+        Self {
+            diff_markers: true,
+            blame_inline: false,
+        }
     }
 }
 
@@ -629,11 +698,26 @@ word_wrap = false
 # Format document via LSP on save (Shift+Alt+F formats manually)
 format_on_save = false
 format_timeout_ms = 1500
+auto_pairs = true
+auto_indent = true
+indent_guides = true
+render_whitespace = "selection"
+trim_trailing_whitespace_on_save = false
+insert_final_newline = false
+rulers = []
+default_line_ending = "auto"
+watch_external_changes = true
 
 [ui]
 sidebar_visible = false
 sidebar_width = 240.0
 show_status_bar = true
+breadcrumbs = true
+sticky_scroll = true
+sticky_scroll_max_lines = 5
+file_icons = true
+show_dotfiles = true
+gitignore_mode = "dim"
 
 [theme]
 # Built-in presets: "lumen-amber", "lumen-slate", "nord-minimal", "gruvbox-dark", "lumen-light",
@@ -671,6 +755,10 @@ auto_complete = true          # set false to only trigger completion manually (C
 hover_on_mouse = true         # idle mouse hover tooltips
 hover_delay_ms = 400          # dwell delay before mouse hover request (0..=10000)
 max_completion_items = 100    # cap forwarded completion items (1..=2000)
+inlay_hints = true
+semantic_tokens = true
+document_highlight = true
+signature_help = true
 
 # Optional per-language server overrides (missing entries use built-in presets):
 # [lsp.servers.php]
@@ -710,6 +798,7 @@ auto_start = false
 
 [git]
 diff_markers = true
+blame_inline = false
 "##
 }
 

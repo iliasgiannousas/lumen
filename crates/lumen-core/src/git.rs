@@ -1,5 +1,32 @@
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitFileStatusKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitStatusBadge {
+    pub code: char,
+    pub kind: GitFileStatusKind,
+}
+
+pub const fn git_badge_for_status(kind: GitFileStatusKind) -> GitStatusBadge {
+    match kind {
+        GitFileStatusKind::Modified => GitStatusBadge { code: 'M', kind },
+        GitFileStatusKind::Added => GitStatusBadge { code: 'A', kind },
+        GitFileStatusKind::Deleted => GitStatusBadge { code: 'D', kind },
+        GitFileStatusKind::Renamed => GitStatusBadge { code: 'R', kind },
+        GitFileStatusKind::Untracked => GitStatusBadge { code: '?', kind },
+        GitFileStatusKind::Conflicted => GitStatusBadge { code: '!', kind },
+    }
+}
+
 pub fn detect_git_branch(start_dir: &Path) -> Option<String> {
     let abs = if start_dir.is_relative() {
         let cwd = std::env::current_dir().ok()?;

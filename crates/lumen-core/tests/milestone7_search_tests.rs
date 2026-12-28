@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use lumen_core::{
     CommandId, CommandMatcher, DEFAULT_MAX_PER_FILE, DEFAULT_MAX_TOTAL_MATCHES, FileSearchGroup,
-    LumenConfig, MAX_PREVIEW_CHARS, SearchConfig, SearchOptions, SearchReport, builtin_commands,
-    default_config_toml, load_config_from_path, run_project_search,
+    LumenConfig, MAX_PREVIEW_CHARS, SearchConfig, SearchOptions, SearchReport, all_command_ids,
+    builtin_commands, default_config_toml, load_config_from_path, run_project_search,
     run_project_search_with_progress, save_config_to_path,
 };
 
@@ -500,7 +500,7 @@ case_sensitive = true
 
     // New 6 commands are present and searchable
     let cmds = builtin_commands();
-    assert_eq!(cmds.len(), 74);
+    assert_eq!(cmds.len(), all_command_ids().len());
     let ids: Vec<CommandId> = cmds.iter().map(|c| c.id).collect();
     for expected in [
         CommandId::SearchFindInProject,

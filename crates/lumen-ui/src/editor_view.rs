@@ -1,6 +1,10 @@
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
+use lumen_core::folding::VisualLineMap;
+use lumen_core::semantic_tokens::{
+    InlayHintItem, InlayHintKind, SemanticTokenSpan, merge_semantic_tokens_for_line,
+};
 use lumen_core::{
     DEFAULT_SPLIT_RATIO, Document, HighlightKind, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, SplitAxis,
     SyntaxHighlighter,
@@ -32,6 +36,8 @@ pub const EDITOR_SCROLLBAR_MIN_THUMB_LOGICAL: f32 = 28.0;
 pub const EDITOR_HSCROLLBAR_HEIGHT_LOGICAL: f32 = 8.0;
 pub const EDITOR_HSCROLLBAR_MARGIN_LOGICAL: f32 = 2.0;
 pub const EDITOR_HSCROLLBAR_MIN_THUMB_LOGICAL: f32 = 28.0;
+pub const ZEN_MAX_WIDTH_LOGICAL: f32 = 880.0;
+pub const ZEN_MIN_WIDTH_LOGICAL: f32 = 320.0;
 const MAX_LINE_SCAN_FOR_HSCROLL: usize = 20_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -402,12 +408,19 @@ pub enum FocusTarget {
     Editor,
     SidebarFiles,
     SidebarProjects,
+    SidebarOutline,
+    SidebarSourceControl,
     ProjectSearchInput,
     ProjectSearchResults,
     Search,
     Palette,
     Terminal,
     WorkspaceTerminal,
+    ProblemsPanel,
+    Settings,
+    DiffView,
+    PeekWidget,
+    HierarchyPopup,
     PaneChooser,
 }
 
@@ -697,6 +710,8 @@ pub struct EditorView {
     show_status_bar: bool,
     terminal_visible: bool,
     terminal_height_logical: f32,
+    zen_mode: bool,
+    zen_max_width_logical: f32,
 }
 
 impl Default for EditorView {
@@ -721,6 +736,8 @@ impl EditorView {
             show_status_bar: true,
             terminal_visible: false,
             terminal_height_logical: TERMINAL_DEFAULT_HEIGHT_LOGICAL,
+            zen_mode: false,
+            zen_max_width_logical: ZEN_MAX_WIDTH_LOGICAL,
         }
     }
 
@@ -810,6 +827,33 @@ impl EditorView {
         self.terminal_height_logical
     }
 
+    pub fn zen_mode(&self) -> bool {
+        self.zen_mode
+    }
+
+    pub fn set_zen_mode(&mut self, enabled: bool, total_lines: usize) {
+        self.zen_mode = enabled;
+        self.clamp_scroll(total_lines);
+    }
+
+    pub fn toggle_zen_mode(&mut self, total_lines: usize) -> bool {
+        self.zen_mode = !self.zen_mode;
+        self.clamp_scroll(total_lines);
+        self.zen_mode
+    }
+
+    pub fn zen_max_width_logical(&self) -> f32 {
+        self.zen_max_width_logical
+    }
+
+    pub fn set_zen_max_width_logical(&mut self, width_logical: f32) {
+        self.zen_max_width_logical = if width_logical.is_finite() && width_logical > 0.0 {
+            width_logical.clamp(ZEN_MIN_WIDTH_LOGICAL, 2400.0)
+        } else {
+            ZEN_MAX_WIDTH_LOGICAL
+        };
+    }
+
     pub fn set_terminal(&mut self, visible: bool, height_logical: f32) {
         self.terminal_visible = visible;
         self.terminal_height_logical = if !height_logical.is_finite() || height_logical <= 0.0 {
@@ -860,6 +904,52 @@ impl EditorView {
         let scale = self.scale_factor_f32();
         let screen_w_px = self.viewport_width_px as f32;
         let screen_h_px = self.viewport_height_px as f32;
+        if self.zen_mode {
+            let max_col_px = (self.zen_max_width_logical * scale).round().max(0.0);
+            let col_w_px = screen_w_px.min(max_col_px);
+            let col_x_px = ((screen_w_px - col_w_px) * 0.5).max(0.0).round();
+            let pane_rect_px = [col_x_px, 0.0, col_w_px, screen_h_px.max(0.0)];
+            let p0 = self.build_pane_rect(
+                pane_rect_px,
+                total_lines[0],
+                Some([col_x_px, 0.0, col_w_px, 0.0]),
+            );
+            return LayoutMetrics {
+                screen_w_px,
+                screen_h_px,
+                scale_factor: scale,
+                tab_bar_h_px: 0.0,
+                editor_top_y_px: 0.0,
+                gutter_w_px: p0.gutter_w_px,
+                text_origin_x_px: p0.text_origin_x_px,
+                editor_bottom_y_px: screen_h_px.max(0.0),
+                panes_bottom_y_px: screen_h_px.max(0.0),
+                status_h_px: 0.0,
+                sidebar_visible: false,
+                show_line_numbers: self.show_line_numbers,
+                show_status_bar: false,
+                terminal_visible: false,
+                sidebar_w_px: 0.0,
+                sidebar_rect_px: [0.0; 4],
+                sidebar_border_rect_px: [0.0; 4],
+                sidebar_resize_handle_rect_px: [0.0; 4],
+                tab_bar_rect_px: [col_x_px, 0.0, col_w_px, 0.0],
+                gutter_rect_px: p0.gutter,
+                gutter_border_rect_px: p0.gutter_border,
+                editor_canvas_rect_px: p0.editor,
+                status_bar_rect_px: [0.0; 4],
+                terminal_rect_px: [0.0; 4],
+                terminal_border_rect_px: [0.0; 4],
+                terminal_header_rect_px: [0.0; 4],
+                terminal_body_rect_px: [0.0; 4],
+                terminal_resize_handle_rect_px: [0.0; 4],
+                pane_count: 1,
+                panes: [p0, PaneRect::zero()],
+                split_divider: None,
+                active_pane_index: 0,
+                sidebar_top_filler_rect_px: [0.0; 4],
+            };
+        }
         let tab_bar_h_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
         let editor_top_y_px = tab_bar_h_px;
 
@@ -1291,16 +1381,40 @@ impl EditorView {
     }
 
     pub fn max_scroll_logical_for_height(&self, editor_h_logical: f32, total_lines: usize) -> f32 {
-        let total = total_lines.max(1);
+        self.max_scroll_logical_for_height_with_folds(editor_h_logical, total_lines, None)
+    }
+
+    pub fn max_scroll_logical_for_height_with_folds(
+        &self,
+        editor_h_logical: f32,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
+        let total = fold_map
+            .map_or(total_lines, VisualLineMap::visual_line_count)
+            .max(1);
         let content_height =
             TOP_PAD_LOGICAL + total as f32 * self.line_height_logical + BOTTOM_PAD_LOGICAL;
         (content_height - editor_h_logical.max(0.0)).max(0.0)
     }
 
     pub fn clamp_scroll_for_pane(&self, scroll_y: f32, pane: &PaneRect, total_lines: usize) -> f32 {
+        self.clamp_scroll_for_pane_with_folds(scroll_y, pane, total_lines, None)
+    }
+
+    pub fn clamp_scroll_for_pane_with_folds(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
         let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
-        let max_scroll = self
-            .max_scroll_logical_for_height(self.editor_height_logical_for_pane(pane), total_lines);
+        let max_scroll = self.max_scroll_logical_for_height_with_folds(
+            self.editor_height_logical_for_pane(pane),
+            total_lines,
+            fold_map,
+        );
         if !max_scroll.is_finite() {
             return 0.0;
         }
@@ -1314,12 +1428,29 @@ impl EditorView {
         pane: &PaneRect,
         total_lines: usize,
     ) -> f32 {
+        self.scroll_wheel_lines_for_pane_with_folds(
+            scroll_y,
+            lines_delta_y,
+            pane,
+            total_lines,
+            None,
+        )
+    }
+
+    pub fn scroll_wheel_lines_for_pane_with_folds(
+        &self,
+        scroll_y: f32,
+        lines_delta_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
         let base = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         if !lines_delta_y.is_finite() {
-            return self.clamp_scroll_for_pane(base, pane, total_lines);
+            return self.clamp_scroll_for_pane_with_folds(base, pane, total_lines, fold_map);
         }
         let next = base - lines_delta_y * 3.0 * self.line_height_logical;
-        self.clamp_scroll_for_pane(next, pane, total_lines)
+        self.clamp_scroll_for_pane_with_folds(next, pane, total_lines, fold_map)
     }
 
     pub fn scroll_wheel_pixels_for_pane(
@@ -1329,12 +1460,29 @@ impl EditorView {
         pane: &PaneRect,
         total_lines: usize,
     ) -> f32 {
+        self.scroll_wheel_pixels_for_pane_with_folds(
+            scroll_y,
+            pixel_delta_y,
+            pane,
+            total_lines,
+            None,
+        )
+    }
+
+    pub fn scroll_wheel_pixels_for_pane_with_folds(
+        &self,
+        scroll_y: f32,
+        pixel_delta_y: f64,
+        pane: &PaneRect,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
         let base = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         if !pixel_delta_y.is_finite() {
-            return self.clamp_scroll_for_pane(base, pane, total_lines);
+            return self.clamp_scroll_for_pane_with_folds(base, pane, total_lines, fold_map);
         }
         let delta_logical = -(pixel_delta_y as f32) / self.scale_factor_f32();
-        self.clamp_scroll_for_pane(base + delta_logical, pane, total_lines)
+        self.clamp_scroll_for_pane_with_folds(base + delta_logical, pane, total_lines, fold_map)
     }
 
     pub fn visible_line_range_for_pane(
@@ -1343,7 +1491,20 @@ impl EditorView {
         pane: &PaneRect,
         total_lines: usize,
     ) -> Range<usize> {
-        let total = total_lines.max(1);
+        self.visible_line_range_for_pane_with_folds(scroll_y, pane, total_lines, None)
+    }
+
+    /// Returns the visible visual-line range (which equals document lines when `fold_map` is `None`).
+    pub fn visible_line_range_for_pane_with_folds(
+        &self,
+        scroll_y: f32,
+        pane: &PaneRect,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> Range<usize> {
+        let total = fold_map
+            .map_or(total_lines, VisualLineMap::visual_line_count)
+            .max(1);
         let editor_h = self.editor_height_logical_for_pane(pane);
         if editor_h <= 0.0 {
             return 0..0;
@@ -1373,31 +1534,68 @@ impl EditorView {
         pane: &PaneRect,
         total_lines: usize,
     ) -> f32 {
+        self.ensure_cursor_visible_in_pane_with_folds(
+            scroll_y,
+            cursor_line,
+            pane,
+            total_lines,
+            None,
+        )
+    }
+
+    pub fn ensure_cursor_visible_in_pane_with_folds(
+        &self,
+        scroll_y: f32,
+        cursor_line: usize,
+        pane: &PaneRect,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
         let mut sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         let visible_h = self.editor_height_logical_for_pane(pane);
         if visible_h <= 0.0 {
-            return self.clamp_scroll_for_pane(sy, pane, total_lines);
+            return self.clamp_scroll_for_pane_with_folds(sy, pane, total_lines, fold_map);
         }
-        let clamped_line = cursor_line.min(total_lines.saturating_sub(1));
-        let line_top = TOP_PAD_LOGICAL + clamped_line as f32 * self.line_height_logical;
+        let clamped_doc_line = cursor_line.min(total_lines.saturating_sub(1));
+        let visual_line = fold_map.map_or(clamped_doc_line, |m| {
+            m.doc_to_nearest_visual(clamped_doc_line)
+                .unwrap_or(0)
+                .min(m.visual_line_count().saturating_sub(1))
+        });
+        let line_top = TOP_PAD_LOGICAL + visual_line as f32 * self.line_height_logical;
         let line_bottom = line_top + self.line_height_logical;
 
-        if line_top - TOP_PAD_LOGICAL < sy && clamped_line == 0 {
+        if line_top - TOP_PAD_LOGICAL < sy && visual_line == 0 {
             sy = 0.0;
         } else if line_top < sy {
             sy = line_top;
         } else if line_bottom > sy + visible_h {
             sy = line_bottom - visible_h;
         }
-        self.clamp_scroll_for_pane(sy, pane, total_lines)
+        self.clamp_scroll_for_pane_with_folds(sy, pane, total_lines, fold_map)
     }
 
     pub fn center_on_line_in_pane(&self, pane: &PaneRect, line: usize, total_lines: usize) -> f32 {
+        self.center_on_line_in_pane_with_folds(pane, line, total_lines, None)
+    }
+
+    pub fn center_on_line_in_pane_with_folds(
+        &self,
+        pane: &PaneRect,
+        line: usize,
+        total_lines: usize,
+        fold_map: Option<&VisualLineMap>,
+    ) -> f32 {
         let clamped_line = line.min(total_lines.saturating_sub(1));
+        let visual_line = fold_map.map_or(clamped_line, |m| {
+            m.doc_to_nearest_visual(clamped_line)
+                .unwrap_or(0)
+                .min(m.visual_line_count().saturating_sub(1))
+        });
         let visible_h = self.editor_height_logical_for_pane(pane);
-        let sy = TOP_PAD_LOGICAL + (clamped_line as f32 + 0.5) * self.line_height_logical
+        let sy = TOP_PAD_LOGICAL + (visual_line as f32 + 0.5) * self.line_height_logical
             - visible_h * 0.5;
-        self.clamp_scroll_for_pane(sy, pane, total_lines)
+        self.clamp_scroll_for_pane_with_folds(sy, pane, total_lines, fold_map)
     }
 
     pub fn text_area_top_px_for_pane(
@@ -1439,6 +1637,60 @@ impl EditorView {
         cursor_advance_logical: f32,
         caret_w_logical: f32,
     ) -> Option<[f32; 4]> {
+        self.caret_rect_px_in_pane_scrolled_ex(
+            scroll_y,
+            scroll_x,
+            pane,
+            cursor_line,
+            0,
+            cursor_advance_logical,
+            caret_w_logical,
+            None,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn caret_rect_px_in_pane_scrolled_ex(
+        &self,
+        scroll_y: f32,
+        scroll_x: f32,
+        pane: &PaneRect,
+        cursor_line: usize,
+        cursor_col: usize,
+        cursor_advance_logical: f32,
+        caret_w_logical: f32,
+        fold_map: Option<&VisualLineMap>,
+        inlay_hints: &[InlayHintItem],
+    ) -> Option<[f32; 4]> {
+        self.caret_rect_px_in_pane_scrolled_for_line(
+            scroll_y,
+            scroll_x,
+            pane,
+            cursor_line,
+            cursor_col,
+            cursor_advance_logical,
+            caret_w_logical,
+            fold_map,
+            inlay_hints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn caret_rect_px_in_pane_scrolled_for_line(
+        &self,
+        scroll_y: f32,
+        scroll_x: f32,
+        pane: &PaneRect,
+        cursor_line: usize,
+        cursor_col: usize,
+        cursor_advance_logical: f32,
+        caret_w_logical: f32,
+        fold_map: Option<&VisualLineMap>,
+        inlay_hints: &[InlayHintItem],
+        line_text: Option<&str>,
+    ) -> Option<[f32; 4]> {
         let pane_right_x = pane.editor[0] + pane.editor[2];
         if pane.editor_bottom_y_px <= pane.editor_top_y_px
             || pane_right_x <= pane.text_origin_x_px
@@ -1448,6 +1700,11 @@ impl EditorView {
             return None;
         }
 
+        let visual_line = match fold_map {
+            Some(map) => map.doc_to_visual(cursor_line)?,
+            None => cursor_line,
+        };
+
         let scale = self.scale_factor_f32();
         let sy = if scroll_y.is_finite() { scroll_y } else { 0.0 };
         let sx = if scroll_x.is_finite() {
@@ -1456,7 +1713,7 @@ impl EditorView {
             0.0
         };
         let y_unclipped = pane.editor_top_y_px
-            + (TOP_PAD_LOGICAL + cursor_line as f32 * self.line_height_logical - sy) * scale;
+            + (TOP_PAD_LOGICAL + visual_line as f32 * self.line_height_logical - sy) * scale;
         let h_unclipped = self.line_height_logical * scale;
 
         let y_start = y_unclipped.max(pane.editor_top_y_px);
@@ -1466,10 +1723,17 @@ impl EditorView {
         }
 
         let caret_w = (caret_w_logical * scale).round().max(1.0);
-        let adv = if cursor_advance_logical.is_finite() {
-            cursor_advance_logical.max(0.0)
-        } else {
+        let hint_extra_logical = if inlay_hints.is_empty() {
             0.0
+        } else {
+            inlay_hint_extra_cols_before_for_line(inlay_hints, cursor_line, line_text, cursor_col)
+                as f32
+                * self.mono_cell_width_logical()
+        };
+        let adv = if cursor_advance_logical.is_finite() {
+            cursor_advance_logical.max(0.0) + hint_extra_logical
+        } else {
+            hint_extra_logical
         };
         let clip_left = pane.editor[0].max(0.0);
         let x = pane.text_origin_x_px + (adv - sx) * scale;
@@ -1489,7 +1753,7 @@ impl EditorView {
     pub fn editor_bottom_logical(&self) -> f32 {
         let scale = self.scale_factor_f32();
         let screen_h_px = self.viewport_height_px as f32;
-        let status_h_px = if self.show_status_bar {
+        let status_h_px = if self.show_status_bar && !self.zen_mode {
             (STATUS_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px)
         } else {
             0.0
@@ -1500,6 +1764,9 @@ impl EditorView {
     pub fn editor_height_logical(&self) -> f32 {
         let scale = self.scale_factor_f32();
         let screen_h_px = self.viewport_height_px as f32;
+        if self.zen_mode {
+            return screen_h_px.max(0.0) / scale;
+        }
         let tab_bar_h_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
         let status_h_px = if self.show_status_bar {
             (STATUS_BAR_HEIGHT_LOGICAL * scale)
@@ -1619,7 +1886,11 @@ impl EditorView {
     pub fn text_area_top_px(&self, first_visible_line: usize) -> f32 {
         let scale = self.scale_factor_f32();
         let screen_h_px = self.viewport_height_px as f32;
-        let editor_top_y_px = (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px);
+        let editor_top_y_px = if self.zen_mode {
+            0.0
+        } else {
+            (TAB_BAR_HEIGHT_LOGICAL * scale).round().min(screen_h_px)
+        };
         editor_top_y_px
             + (TOP_PAD_LOGICAL + first_visible_line as f32 * self.line_height_logical
                 - self.scroll_y_logical)
@@ -1711,6 +1982,21 @@ impl EditorView {
         x_px: f64,
         y_px: f64,
     ) -> (usize, usize) {
+        self.pixel_to_line_col_in_pane_ex(pane, scroll_y, 0.0, doc, x_px, y_px, None, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pixel_to_line_col_in_pane_ex(
+        &self,
+        pane: &PaneRect,
+        scroll_y: f32,
+        scroll_x: f32,
+        doc: &Document,
+        x_px: f64,
+        y_px: f64,
+        fold_map: Option<&VisualLineMap>,
+        inlay_hints: &[InlayHintItem],
+    ) -> (usize, usize) {
         let total_lines = doc.len_lines().max(1);
         let scale = self.scale_factor_f32().max(0.1);
         let sy = if scroll_y.is_finite() {
@@ -1718,18 +2004,43 @@ impl EditorView {
         } else {
             0.0
         };
+        let sx = if scroll_x.is_finite() {
+            scroll_x.max(0.0)
+        } else {
+            0.0
+        };
         let rel_y_logical = (y_px as f32 - pane.editor_top_y_px) / scale + sy - TOP_PAD_LOGICAL;
-        let line = if rel_y_logical <= 0.0 {
+        let visual_line = if rel_y_logical <= 0.0 {
             0
         } else {
             (rel_y_logical / self.line_height_logical).floor() as usize
-        }
-        .min(total_lines - 1);
+        };
+        let line = match fold_map {
+            Some(map) => {
+                let max_vis = map.visual_line_count().saturating_sub(1);
+                map.visual_to_doc(visual_line.min(max_vis))
+                    .unwrap_or(total_lines - 1)
+                    .min(total_lines - 1)
+            }
+            None => visual_line.min(total_lines - 1),
+        };
 
-        let rel_x_logical = ((x_px as f32 - pane.text_origin_x_px) / scale).max(0.0);
+        let rel_x_logical = (((x_px as f32 - pane.text_origin_x_px) / scale) + sx).max(0.0);
         let line_len = doc.line_len_chars(line);
         let cell_w = self.mono_cell_width_logical();
-        let col = ((rel_x_logical / cell_w).round() as usize).min(line_len);
+        let visual_col = (rel_x_logical / cell_w).round() as usize;
+        let col = if inlay_hints.iter().any(|h| h.line == line) {
+            let line_text = doc.line_str(line);
+            visual_col_to_doc_col_with_inlays_for_line(
+                inlay_hints,
+                line,
+                line_text.as_deref(),
+                visual_col,
+            )
+            .min(line_len)
+        } else {
+            visual_col.min(line_len)
+        };
         (line, col)
     }
 
@@ -1744,6 +2055,155 @@ impl EditorView {
         let (line, col) = self.pixel_to_line_col_in_pane(pane, scroll_y, doc, x_px, y_px);
         doc.rope().line_to_char(line) + col
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pixel_to_char_index_in_pane_ex(
+        &self,
+        pane: &PaneRect,
+        scroll_y: f32,
+        scroll_x: f32,
+        doc: &Document,
+        x_px: f64,
+        y_px: f64,
+        fold_map: Option<&VisualLineMap>,
+        inlay_hints: &[InlayHintItem],
+    ) -> usize {
+        let (line, col) = self.pixel_to_line_col_in_pane_ex(
+            pane,
+            scroll_y,
+            scroll_x,
+            doc,
+            x_px,
+            y_px,
+            fold_map,
+            inlay_hints,
+        );
+        doc.rope().line_to_char(line) + col
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorTopInsets {
+    pub breadcrumbs_rect_px: Option<[f32; 4]>,
+    pub sticky_scroll_rect_px: Option<[f32; 4]>,
+    pub content_pane: PaneRect,
+}
+
+/// Computes non-overlapping top inset rectangles for breadcrumbs and sticky scroll
+/// inside `pane`, returning an adjusted `content_pane` whose gutter and editor canvas
+/// start below the active insets.
+pub fn pane_with_top_insets(
+    pane: PaneRect,
+    breadcrumbs_h_px: f32,
+    sticky_scroll_h_px: f32,
+) -> EditorTopInsets {
+    let px = pane.pane_rect_px[0];
+    let pw = pane.pane_rect_px[2].max(0.0);
+    let mut top_y = pane.editor_top_y_px;
+    let bottom_y = pane.editor_bottom_y_px.max(top_y);
+
+    let bc_h = if breadcrumbs_h_px.is_finite() && breadcrumbs_h_px > 0.0 && pw > 0.0 {
+        breadcrumbs_h_px.min((bottom_y - top_y).max(0.0))
+    } else {
+        0.0
+    };
+    let breadcrumbs_rect_px = if bc_h > 0.0 {
+        let r = [px, top_y, pw, bc_h];
+        top_y += bc_h;
+        Some(r)
+    } else {
+        None
+    };
+
+    let ss_h = if sticky_scroll_h_px.is_finite() && sticky_scroll_h_px > 0.0 && pw > 0.0 {
+        sticky_scroll_h_px.min((bottom_y - top_y).max(0.0))
+    } else {
+        0.0
+    };
+    let sticky_scroll_rect_px = if ss_h > 0.0 {
+        let r = [px, top_y, pw, ss_h];
+        top_y += ss_h;
+        Some(r)
+    } else {
+        None
+    };
+
+    let new_h = (bottom_y - top_y).max(0.0);
+    let mut content_pane = pane;
+    content_pane.editor_top_y_px = top_y;
+    content_pane.gutter[1] = top_y;
+    content_pane.gutter[3] = new_h;
+    content_pane.diff_strip[1] = top_y;
+    content_pane.diff_strip[3] = new_h;
+    content_pane.gutter_border[1] = top_y;
+    content_pane.gutter_border[3] = new_h;
+    content_pane.editor[1] = top_y;
+    content_pane.editor[3] = new_h;
+
+    EditorTopInsets {
+        breadcrumbs_rect_px,
+        sticky_scroll_rect_px,
+        content_pane,
+    }
+}
+
+/// Computes visible 1px vertical column ruler x-positions `(column, x_px)` for `pane`.
+pub fn compute_column_ruler_x_positions(
+    pane: &PaneRect,
+    rulers: &[usize],
+    scroll_x_logical: f32,
+    cell_w_logical: f32,
+    scale_factor: f32,
+) -> Vec<(usize, f32)> {
+    if rulers.is_empty()
+        || !cell_w_logical.is_finite()
+        || cell_w_logical <= 0.0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return Vec::new();
+    }
+    let scale = scale_factor.clamp(0.1, 16.0);
+    let sx = if scroll_x_logical.is_finite() {
+        scroll_x_logical.max(0.0)
+    } else {
+        0.0
+    };
+    let clip_left = pane.editor[0];
+    let clip_right = pane.editor[0] + pane.editor[2];
+    if clip_right <= clip_left || pane.editor_bottom_y_px <= pane.editor_top_y_px {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(rulers.len());
+    for &col in rulers {
+        if col == 0 {
+            continue;
+        }
+        let x_px = (pane.text_origin_x_px + (col as f32 * cell_w_logical - sx) * scale).round();
+        if x_px >= clip_left && x_px < clip_right {
+            out.push((col, x_px));
+        }
+    }
+    out
+}
+
+/// Computes visible 1px vertical column ruler quad rects `(column, [x, y, 1.0, h])` for `pane`.
+pub fn compute_column_ruler_rects(
+    pane: &PaneRect,
+    rulers: &[usize],
+    scroll_x_logical: f32,
+    cell_w_logical: f32,
+    scale_factor: f32,
+) -> Vec<(usize, [f32; 4])> {
+    let h = (pane.editor_bottom_y_px - pane.editor_top_y_px).max(0.0);
+    if h <= 0.0 {
+        return Vec::new();
+    }
+    compute_column_ruler_x_positions(pane, rulers, scroll_x_logical, cell_w_logical, scale_factor)
+        .into_iter()
+        .map(|(col, x_px)| (col, [x_px, pane.editor_top_y_px, 1.0, h]))
+        .collect()
 }
 
 pub fn buffered_line_range(
@@ -1783,6 +2243,345 @@ pub fn slice_visible_strings(doc: &Document, range: Range<usize>) -> (String, St
 
 /// Builds the visible/buffered body string (`\n`-joined) and UTF-8 byte spans
 /// `(Range<usize>, HighlightKind)` aligned with `body`, plus the line-number gutter string.
+pub fn inlay_hint_display_text(hint: &InlayHintItem) -> String {
+    let trimmed = hint.label.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match hint.kind {
+        InlayHintKind::Parameter => {
+            let base = trimmed.trim_end_matches(':').trim();
+            format!("{base}: ")
+        }
+        InlayHintKind::Type => {
+            let base = trimmed.trim_start_matches(':').trim();
+            format!(": {base} ")
+        }
+        InlayHintKind::Other => format!(" {trimmed} "),
+    }
+}
+
+pub fn sorted_line_inlay_hints(hints: &[InlayHintItem], line: usize) -> Vec<&InlayHintItem> {
+    let mut line_hints: Vec<&InlayHintItem> = hints.iter().filter(|h| h.line == line).collect();
+    line_hints.sort_by_key(|h| (h.col_utf16, matches!(h.kind, InlayHintKind::Parameter)));
+    line_hints
+}
+
+pub fn inlay_hint_char_col(line_text: Option<&str>, col_utf16: u32) -> usize {
+    match line_text {
+        Some(s) => utf16_offset_to_char_col(s, col_utf16),
+        None => col_utf16 as usize,
+    }
+}
+
+fn hint_char_col(hint: &InlayHintItem, line_str: Option<&str>) -> usize {
+    inlay_hint_char_col(line_str, hint.col_utf16)
+}
+
+fn utf16_offset_to_char_col(line: &str, utf16_col: u32) -> usize {
+    let target = utf16_col as usize;
+    let mut acc = 0usize;
+    let mut chars = 0usize;
+    for ch in line.chars() {
+        if acc >= target {
+            break;
+        }
+        acc += ch.len_utf16();
+        chars += 1;
+    }
+    chars
+}
+
+pub fn inlay_hint_extra_cols_before(hints: &[InlayHintItem], line: usize, doc_col: usize) -> usize {
+    inlay_hint_extra_cols_before_for_line(hints, line, None, doc_col)
+}
+
+pub fn inlay_hint_extra_cols_before_for_line(
+    hints: &[InlayHintItem],
+    line: usize,
+    line_text: Option<&str>,
+    doc_col: usize,
+) -> usize {
+    let mut extra = 0usize;
+    for hint in sorted_line_inlay_hints(hints, line) {
+        let text = inlay_hint_display_text(hint);
+        if text.is_empty() {
+            continue;
+        }
+        let hcol = inlay_hint_char_col(line_text, hint.col_utf16);
+        let shifts = match hint.kind {
+            InlayHintKind::Type => hcol < doc_col,
+            InlayHintKind::Parameter | InlayHintKind::Other => hcol <= doc_col,
+        };
+        if shifts {
+            extra += text.chars().count();
+        }
+    }
+    extra
+}
+
+pub fn doc_col_to_visual_col_with_inlays(
+    hints: &[InlayHintItem],
+    line: usize,
+    doc_col: usize,
+) -> usize {
+    doc_col_to_visual_col_with_inlays_for_line(hints, line, None, doc_col)
+}
+
+pub fn doc_col_to_visual_col_with_inlays_for_line(
+    hints: &[InlayHintItem],
+    line: usize,
+    line_text: Option<&str>,
+    doc_col: usize,
+) -> usize {
+    doc_col + inlay_hint_extra_cols_before_for_line(hints, line, line_text, doc_col)
+}
+
+pub fn visual_col_to_doc_col_with_inlays(
+    hints: &[InlayHintItem],
+    line: usize,
+    visual_col: usize,
+) -> usize {
+    visual_col_to_doc_col_with_inlays_for_line(hints, line, None, visual_col)
+}
+
+pub fn visual_col_to_doc_col_with_inlays_for_line(
+    hints: &[InlayHintItem],
+    line: usize,
+    line_text: Option<&str>,
+    visual_col: usize,
+) -> usize {
+    let mut offset = 0usize;
+    for hint in sorted_line_inlay_hints(hints, line) {
+        let text = inlay_hint_display_text(hint);
+        let hint_len = text.chars().count();
+        if hint_len == 0 {
+            continue;
+        }
+        let hcol = inlay_hint_char_col(line_text, hint.col_utf16);
+        let hint_visual_start = hcol + offset;
+        if visual_col < hint_visual_start {
+            break;
+        }
+        if visual_col < hint_visual_start + hint_len {
+            return hcol;
+        }
+        offset += hint_len;
+    }
+    visual_col.saturating_sub(offset)
+}
+
+pub fn visible_doc_lines_for_visual_range(
+    visual_range: Range<usize>,
+    total_lines: usize,
+    fold_map: Option<&VisualLineMap>,
+) -> Vec<usize> {
+    if visual_range.is_empty() || total_lines == 0 {
+        return Vec::new();
+    }
+    match fold_map {
+        Some(map) => visual_range
+            .filter_map(|v| map.visual_to_doc(v))
+            .filter(|&d| d < total_lines)
+            .collect(),
+        None => {
+            let s = visual_range.start.min(total_lines);
+            let e = visual_range.end.min(total_lines);
+            (s..e).collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedInlayHint {
+    pub doc_line: usize,
+    pub visual_row_in_buffer: usize,
+    pub visual_col_start: usize,
+    pub visual_col_end: usize,
+    pub byte_start_in_line: usize,
+    pub byte_end_in_line: usize,
+    pub text: String,
+    pub kind: InlayHintKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LineSpanKind {
+    Syntax(HighlightKind),
+    InlayHint(InlayHintKind),
+}
+
+pub type VisibleRichSpansEx = (
+    String,
+    String,
+    Vec<(Range<usize>, LineSpanKind)>,
+    Vec<RenderedInlayHint>,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_visible_rich_spans_ex(
+    doc: &Document,
+    doc_lines: &[usize],
+    highlighter: &mut SyntaxHighlighter,
+    semantic_tokens: &[SemanticTokenSpan],
+    inlay_hints: &[InlayHintItem],
+    max_cols: usize,
+) -> VisibleRichSpansEx {
+    let total_lines = doc.len_lines();
+    if doc_lines.is_empty() || total_lines == 0 {
+        return (String::new(), String::new(), Vec::new(), Vec::new());
+    }
+
+    let line_count = doc_lines.len();
+    let digits = EditorView::gutter_digits(total_lines);
+    let mut gutter = String::with_capacity(line_count * (digits + 1));
+    let mut body = String::with_capacity(line_count * 32);
+    let mut spans: Vec<(Range<usize>, LineSpanKind)> = Vec::with_capacity(line_count * 4);
+    let mut rendered_hints: Vec<RenderedInlayHint> = Vec::new();
+
+    for (row_idx, &line_idx) in doc_lines.iter().enumerate() {
+        if row_idx > 0 {
+            gutter.push('\n');
+            let nl_start = body.len();
+            body.push('\n');
+            spans.push((
+                nl_start..nl_start + 1,
+                LineSpanKind::Syntax(HighlightKind::Variable),
+            ));
+        }
+        use std::fmt::Write as _;
+        let _ = write!(gutter, "{:>width$}", line_idx + 1, width = digits);
+        if line_idx >= total_lines {
+            continue;
+        }
+        let mut raw_line = String::new();
+        doc.append_line_prefix(line_idx, max_cols, &mut raw_line);
+
+        let mut line_spans = highlighter
+            .highlight_line_spans_capped(doc, line_idx..line_idx + 1, max_cols)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if !semantic_tokens.is_empty() {
+            let line_start_byte = doc.rope().line_to_byte(line_idx);
+            line_spans = merge_semantic_tokens_for_line(
+                &line_spans,
+                line_start_byte,
+                raw_line.len(),
+                semantic_tokens,
+            );
+        }
+
+        let line_hints = sorted_line_inlay_hints(inlay_hints, line_idx);
+        let body_line_start = body.len();
+        if line_hints.is_empty() {
+            body.push_str(&raw_line);
+            if !raw_line.is_empty() {
+                if line_spans.is_empty() {
+                    spans.push((
+                        body_line_start..body_line_start + raw_line.len(),
+                        LineSpanKind::Syntax(HighlightKind::Variable),
+                    ));
+                } else {
+                    for (r, kind) in line_spans {
+                        let s = (body_line_start + r.start).min(body.len());
+                        let e = (body_line_start + r.end).min(body.len()).max(s);
+                        if e > s {
+                            spans.push((s..e, LineSpanKind::Syntax(kind)));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Build styled segments interleaving raw_line spans and inline inlay hints.
+        let mut normalized_spans: Vec<(Range<usize>, HighlightKind)> = if line_spans.is_empty() {
+            if raw_line.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0..raw_line.len(), HighlightKind::Variable)]
+            }
+        } else {
+            line_spans
+        };
+        normalized_spans.sort_by_key(|(r, _)| r.start);
+
+        let raw_chars: usize = raw_line.chars().count();
+        let mut hints_with_byte_pos: Vec<(usize, String, InlayHintKind)> = Vec::new();
+        for h in line_hints {
+            let text = inlay_hint_display_text(h);
+            if text.is_empty() {
+                continue;
+            }
+            let clamped_col = hint_char_col(h, Some(&raw_line)).min(raw_chars);
+            let byte_pos = line_local_byte_offset(&raw_line, clamped_col);
+            hints_with_byte_pos.push((byte_pos, text, h.kind));
+        }
+
+        let mut raw_cursor = 0usize;
+        let mut span_idx = 0usize;
+        let mut hint_idx = 0usize;
+        let mut visual_col = 0usize;
+
+        while raw_cursor < raw_line.len() || hint_idx < hints_with_byte_pos.len() {
+            while hint_idx < hints_with_byte_pos.len()
+                && hints_with_byte_pos[hint_idx].0 <= raw_cursor
+            {
+                let (_, ref htext, hkind) = hints_with_byte_pos[hint_idx];
+                let hs = body.len();
+                let byte_start_in_line = hs - body_line_start;
+                body.push_str(htext);
+                let he = body.len();
+                let byte_end_in_line = he - body_line_start;
+                let hchars = htext.chars().count();
+                spans.push((hs..he, LineSpanKind::InlayHint(hkind)));
+                rendered_hints.push(RenderedInlayHint {
+                    doc_line: line_idx,
+                    visual_row_in_buffer: row_idx,
+                    visual_col_start: visual_col,
+                    visual_col_end: visual_col + hchars,
+                    byte_start_in_line,
+                    byte_end_in_line,
+                    text: htext.clone(),
+                    kind: hkind,
+                });
+                visual_col += hchars;
+                hint_idx += 1;
+            }
+            if raw_cursor >= raw_line.len() {
+                break;
+            }
+            let next_hint_byte = hints_with_byte_pos
+                .get(hint_idx)
+                .map_or(raw_line.len(), |(pos, _, _)| (*pos).min(raw_line.len()));
+            while span_idx < normalized_spans.len()
+                && normalized_spans[span_idx].0.end <= raw_cursor
+            {
+                span_idx += 1;
+            }
+            let (seg_end, kind) = if let Some((sr, sk)) = normalized_spans.get(span_idx) {
+                if sr.start > raw_cursor {
+                    (sr.start.min(next_hint_byte), HighlightKind::Variable)
+                } else {
+                    (sr.end.min(next_hint_byte), *sk)
+                }
+            } else {
+                (next_hint_byte, HighlightKind::Variable)
+            };
+            let seg_end = seg_end.max(raw_cursor + 1).min(raw_line.len());
+            let seg = &raw_line[raw_cursor..seg_end];
+            let gs = body.len();
+            body.push_str(seg);
+            let ge = body.len();
+            spans.push((gs..ge, LineSpanKind::Syntax(kind)));
+            visual_col += seg.chars().count();
+            raw_cursor = seg_end;
+        }
+    }
+
+    (gutter, body, spans, rendered_hints)
+}
+
 pub fn build_visible_rich_spans(
     doc: &Document,
     range: Range<usize>,
@@ -2254,6 +3053,51 @@ pub fn format_status_bar_with_git_diff(
         col + 1,
         lsp_status.label()
     );
+    if let Some(msg) = fallback_diag {
+        let sanitized = sanitize_single_line_message(msg);
+        if !sanitized.is_empty() {
+            return format!("{base} | {sanitized}");
+        }
+    }
+    base
+}
+
+pub fn format_status_bar_with_git_diff_ex(
+    doc: &Document,
+    git_branch: Option<&str>,
+    diff_counts: Option<(usize, usize, usize)>,
+    lsp_status: &LspStatus,
+    fallback_diag: Option<&str>,
+) -> String {
+    let branch = git_branch
+        .map(sanitize_single_line_message)
+        .filter(|b| !b.is_empty());
+    let (line, col) = doc.line_col();
+    let eol = doc.line_ending().label();
+    let enc = doc.encoding().short_label();
+    let base = if let Some(branch) = branch {
+        let git_segment = match diff_counts.and_then(|(a, m, d)| format_diff_summary(a, m, d)) {
+            Some(summary) => format!("{branch} {summary}"),
+            None => branch,
+        };
+        format!(
+            "LUMEN | {git_segment} | {} | {} | Ln {}, Col {} | {eol} | {enc} | {}",
+            doc.file_name(),
+            doc.language().display_name(),
+            line + 1,
+            col + 1,
+            lsp_status.label()
+        )
+    } else {
+        format!(
+            "LUMEN | {} | {} | Ln {}, Col {} | {eol} | {enc} | {}",
+            doc.file_name(),
+            doc.language().display_name(),
+            line + 1,
+            col + 1,
+            lsp_status.label()
+        )
+    };
     if let Some(msg) = fallback_diag {
         let sanitized = sanitize_single_line_message(msg);
         if !sanitized.is_empty() {
@@ -3232,5 +4076,140 @@ mod tests {
         assert!(dx_right > 0.0);
         assert_eq!(dy_right, 0.0);
         assert!((dx_left + dx_right).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fold_map_and_inlay_hints_coordinate_mapping() {
+        let text = (0..20)
+            .map(|i| format!("let value_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = Document::from_text(&text);
+
+        let view = EditorView::new(1280, 300, 1.0);
+        let metrics = view.metrics(doc.len_lines());
+        let pane = &metrics.panes[0];
+
+        let mut fold_state = lumen_core::folding::FoldState::new();
+        fold_state.set_ranges(vec![lumen_core::folding::FoldRange {
+            start_line: 2,
+            end_line: 11,
+            kind: lumen_core::folding::FoldKind::Block,
+        }]);
+        assert!(fold_state.toggle_fold_at(2));
+        let fold_map = fold_state.visual_line_map(doc.len_lines());
+        assert_eq!(fold_map.visual_line_count(), 11);
+
+        let full_max = view.max_scroll_logical_for_height_with_folds(200.0, doc.len_lines(), None);
+        let folded_max =
+            view.max_scroll_logical_for_height_with_folds(200.0, doc.len_lines(), Some(&fold_map));
+        assert!(folded_max < full_max);
+
+        let vis_range = view.visible_line_range_for_pane_with_folds(
+            0.0,
+            pane,
+            doc.len_lines(),
+            Some(&fold_map),
+        );
+        let visible_docs =
+            visible_doc_lines_for_visual_range(vis_range, doc.len_lines(), Some(&fold_map));
+        assert!(!visible_docs.contains(&5));
+        assert!(visible_docs.contains(&2));
+        assert!(visible_docs.contains(&12));
+
+        let scrolled = view.ensure_cursor_visible_in_pane_with_folds(
+            0.0,
+            19,
+            pane,
+            doc.len_lines(),
+            Some(&fold_map),
+        );
+        assert!(scrolled <= folded_max + 1e-4);
+
+        let hints = vec![InlayHintItem {
+            line: 0,
+            col_utf16: 9,
+            label: ": i32".to_string(),
+            kind: InlayHintKind::Type,
+            padding_left: false,
+            padding_right: true,
+        }];
+        let caret_no_hint = view
+            .caret_rect_px_in_pane_scrolled_ex(
+                0.0,
+                0.0,
+                pane,
+                0,
+                12,
+                12.0 * view.mono_cell_width_logical(),
+                2.0,
+                Some(&fold_map),
+                &[],
+            )
+            .unwrap();
+        let caret_with_hint = view
+            .caret_rect_px_in_pane_scrolled_ex(
+                0.0,
+                0.0,
+                pane,
+                0,
+                12,
+                12.0 * view.mono_cell_width_logical(),
+                2.0,
+                Some(&fold_map),
+                &hints,
+            )
+            .unwrap();
+        let hint_chars = inlay_hint_display_text(&hints[0]).chars().count() as f32;
+        assert!(
+            ((caret_with_hint[0] - caret_no_hint[0]) - hint_chars * view.mono_cell_width_logical())
+                .abs()
+                < 1e-2
+        );
+
+        let hidden_caret = view.caret_rect_px_in_pane_scrolled_ex(
+            0.0,
+            0.0,
+            pane,
+            5,
+            0,
+            0.0,
+            2.0,
+            Some(&fold_map),
+            &[],
+        );
+        assert!(hidden_caret.is_none());
+
+        // Click on visual row 3 (which maps to doc line 12 when lines 3..=11 are folded)
+        // and past the inlay hint on line 0.
+        let line0_y = (pane.editor_top_y_px + TOP_PAD_LOGICAL + 5.0) as f64;
+        let line0_x = caret_with_hint[0] as f64;
+        let (hit_line0, hit_col0) = view.pixel_to_line_col_in_pane_ex(
+            pane,
+            0.0,
+            0.0,
+            &doc,
+            line0_x,
+            line0_y,
+            Some(&fold_map),
+            &hints,
+        );
+        assert_eq!(hit_line0, 0);
+        assert_eq!(hit_col0, 12);
+
+        let line3_vis_y =
+            (pane.editor_top_y_px + TOP_PAD_LOGICAL + 3.0 * view.line_height_logical() + 5.0)
+                as f64;
+        let (hit_line3, _) = view.pixel_to_line_col_in_pane_ex(
+            pane,
+            0.0,
+            0.0,
+            &doc,
+            (pane.text_origin_x_px + 10.0) as f64,
+            line3_vis_y,
+            Some(&fold_map),
+            &[],
+        );
+        assert_eq!(hit_line3, 12);
     }
 }

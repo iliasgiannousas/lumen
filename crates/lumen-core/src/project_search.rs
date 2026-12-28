@@ -7,6 +7,11 @@ use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
+use similar::{ChangeTag, TextDiff};
+
+use crate::encoding::{FileEncoding, decode_bytes, encode_raw_str};
+use crate::search::expand_regex_replacement;
+use crate::write_bytes_atomic;
 
 pub const DEFAULT_MAX_TOTAL_MATCHES: usize = 500;
 pub const DEFAULT_MAX_PER_FILE: usize = 20;
@@ -66,6 +71,51 @@ pub struct SearchReport {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectSearchOptions {
+    pub base: SearchOptions,
+    pub whole_word: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceDiffLineKind {
+    Context,
+    Delete,
+    Insert,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectReplacePreviewLine {
+    pub kind: ReplaceDiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectReplaceFilePlan {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub match_count: usize,
+    pub encoding: FileEncoding,
+    pub original_text: String,
+    pub replaced_text: String,
+    pub preview_lines: Vec<ProjectReplacePreviewLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectReplacePlan {
+    pub files: Vec<ProjectReplaceFilePlan>,
+    pub total_replacements: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectReplaceApplyResult {
+    pub files_modified: usize,
+    pub replacements_applied: usize,
+    pub modified_paths: Vec<PathBuf>,
+}
+
 pub fn run_project_search<F>(
     root: &Path,
     options: &SearchOptions,
@@ -87,6 +137,39 @@ where
 pub fn run_project_search_with_progress<F, P>(
     root: &Path,
     options: &SearchOptions,
+    cancel_check: F,
+    on_batch: P,
+) -> Result<SearchReport, String>
+where
+    F: FnMut() -> bool,
+    P: FnMut(&[FileSearchGroup], bool),
+{
+    run_project_search_impl(root, options, false, cancel_check, on_batch)
+}
+
+pub fn run_project_search_with_progress_ex<F, P>(
+    root: &Path,
+    options: &ProjectSearchOptions,
+    cancel_check: F,
+    on_batch: P,
+) -> Result<SearchReport, String>
+where
+    F: FnMut() -> bool,
+    P: FnMut(&[FileSearchGroup], bool),
+{
+    run_project_search_impl(
+        root,
+        &options.base,
+        options.whole_word,
+        cancel_check,
+        on_batch,
+    )
+}
+
+fn run_project_search_impl<F, P>(
+    root: &Path,
+    options: &SearchOptions,
+    whole_word: bool,
     mut cancel_check: F,
     mut on_batch: P,
 ) -> Result<SearchReport, String>
@@ -101,6 +184,7 @@ where
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.use_regex)
+        .word(whole_word)
         .multi_line(false)
         .build(&options.query)
         .map_err(|err| err.to_string())?;
@@ -570,4 +654,173 @@ fn normalize_relative_path(rel: &Path, fallback: &Path) -> String {
     } else {
         parts.join("/")
     }
+}
+
+pub fn build_replace_preview(
+    root: &Path,
+    options: &ProjectSearchOptions,
+    replacement: &str,
+) -> Result<ProjectReplacePlan, String> {
+    if options.base.query.is_empty() || !root.exists() {
+        return Ok(ProjectReplacePlan::default());
+    }
+
+    let matcher = RegexMatcherBuilder::new()
+        .case_insensitive(!options.base.case_sensitive)
+        .fixed_strings(!options.base.use_regex)
+        .word(options.whole_word)
+        .multi_line(false)
+        .build(&options.base.query)
+        .map_err(|err| err.to_string())?;
+
+    let report = run_project_search_with_progress_ex(root, options, || false, |_, _| {})?;
+    let mut plan = ProjectReplacePlan::default();
+
+    for group in report.groups {
+        let Ok(bytes) = std::fs::read(&group.path) else {
+            continue;
+        };
+        if bytes.contains(&0)
+            && !bytes.starts_with(&[0xFF, 0xFE])
+            && !bytes.starts_with(&[0xFE, 0xFF])
+        {
+            continue;
+        }
+        let decoded = decode_bytes(&bytes);
+        if decoded.lossy {
+            continue;
+        }
+        let (replaced_text, match_count) =
+            replace_text_with_matcher(&decoded.text, &matcher, options.base.use_regex, replacement);
+        if match_count == 0 || replaced_text == decoded.text {
+            continue;
+        }
+        let preview_lines = build_diff_preview_lines(&decoded.text, &replaced_text, 1);
+        plan.total_replacements += match_count;
+        plan.files.push(ProjectReplaceFilePlan {
+            path: group.path,
+            relative_path: group.relative_path,
+            match_count,
+            encoding: decoded.encoding,
+            original_text: decoded.text,
+            replaced_text,
+            preview_lines,
+        });
+    }
+
+    Ok(plan)
+}
+
+pub fn apply_project_replace(
+    plan: &ProjectReplacePlan,
+    target_file: Option<&Path>,
+) -> io::Result<ProjectReplaceApplyResult> {
+    let mut result = ProjectReplaceApplyResult::default();
+    for file in &plan.files {
+        if let Some(target) = target_file
+            && file.path != target
+        {
+            continue;
+        }
+        let bytes = encode_raw_str(&file.replaced_text, file.encoding);
+        write_bytes_atomic(&file.path, &bytes)?;
+        result.files_modified += 1;
+        result.replacements_applied += file.match_count;
+        result.modified_paths.push(file.path.clone());
+    }
+    Ok(result)
+}
+
+fn replace_text_with_matcher(
+    text: &str,
+    matcher: &RegexMatcher,
+    use_regex: bool,
+    replacement: &str,
+) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut total_matches = 0usize;
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let line_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let content = &text[line_start..pos];
+        let eol_start = pos;
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        let eol = &text[eol_start..pos];
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let _ = matcher.find_iter(content.as_bytes(), |m| {
+            let s = floor_char_boundary(content, m.start().min(content.len()));
+            let e = ceil_char_boundary(content, m.end().min(content.len())).max(s);
+            ranges.push((s, e));
+            true
+        });
+
+        if ranges.is_empty() {
+            out.push_str(content);
+            out.push_str(eol);
+            continue;
+        }
+
+        let mut cursor = 0usize;
+        for (s, e) in ranges {
+            if s < cursor {
+                continue;
+            }
+            out.push_str(&content[cursor..s]);
+            let matched = &content[s..e];
+            if use_regex {
+                out.push_str(&expand_regex_replacement(matcher, matched, replacement));
+            } else {
+                out.push_str(replacement);
+            }
+            total_matches += 1;
+            cursor = e;
+        }
+        out.push_str(&content[cursor..]);
+        out.push_str(eol);
+    }
+
+    (out, total_matches)
+}
+
+fn build_diff_preview_lines(
+    original: &str,
+    replaced: &str,
+    context_radius: usize,
+) -> Vec<ProjectReplacePreviewLine> {
+    let diff = TextDiff::from_lines(original, replaced);
+    let mut all_lines = Vec::new();
+    for group in diff.grouped_ops(context_radius) {
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => ReplaceDiffLineKind::Context,
+                    ChangeTag::Delete => ReplaceDiffLineKind::Delete,
+                    ChangeTag::Insert => ReplaceDiffLineKind::Insert,
+                };
+                let line_text = change
+                    .value()
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .to_string();
+                all_lines.push(ProjectReplacePreviewLine {
+                    kind,
+                    old_line: change.old_index(),
+                    new_line: change.new_index(),
+                    text: line_text,
+                });
+            }
+        }
+    }
+    all_lines
 }

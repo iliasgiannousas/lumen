@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use lumen_core::FileSearchGroup;
+use lumen_core::project_search::{ProjectReplacePlan, ReplaceDiffLineKind};
 
 use crate::editor_view::{
     FocusTarget, LINE_HEIGHT_LOGICAL, LayoutMetrics, MONO_CELL_WIDTH_LOGICAL,
@@ -13,17 +14,20 @@ use crate::sidebar::{SIDEBAR_HEADER_HEIGHT_LOGICAL, SIDEBAR_ROW_HEIGHT_LOGICAL};
 const SEARCH_PAD_X_LOGICAL: f32 = 8.0;
 const SEARCH_PAD_Y_LOGICAL: f32 = 8.0;
 const SEARCH_INPUT_HEIGHT_LOGICAL: f32 = 26.0;
-const SEARCH_TOGGLE_W_LOGICAL: f32 = 26.0;
-const SEARCH_TOGGLE_GAP_LOGICAL: f32 = 4.0;
+const SEARCH_TOGGLE_W_LOGICAL: f32 = 22.0;
+const SEARCH_TOGGLE_GAP_LOGICAL: f32 = 3.0;
 const SEARCH_ROW_GAP_LOGICAL: f32 = 6.0;
 const SEARCH_STATUS_HEIGHT_LOGICAL: f32 = 18.0;
 const SEARCH_RESULTS_TOP_GAP_LOGICAL: f32 = 4.0;
+const SEARCH_REPLACE_ALL_BTN_W_LOGICAL: f32 = 76.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarMode {
     #[default]
     Files,
     Search,
+    Outline,
+    SourceControl,
     Projects,
 }
 
@@ -98,6 +102,7 @@ impl SidebarModeSwitcherLayout {
             SidebarMode::Files => files_tab_rect_px,
             SidebarMode::Search => search_tab_rect_px,
             SidebarMode::Projects => projects_tab_rect_px,
+            SidebarMode::Outline | SidebarMode::SourceControl => files_tab_rect_px,
         };
         let active_underline_rect_px = [
             active_tab_rect[0],
@@ -167,11 +172,156 @@ impl SidebarModeSwitcherLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarModeSwitcherLayoutV2 {
+    pub bar_rect_px: [f32; 4],
+    pub bottom_border_rect_px: [f32; 4],
+    pub tab_rects_px: [[f32; 4]; 5],
+    pub tab_modes: [SidebarMode; 5],
+    pub tab_labels: [&'static str; 5],
+    pub tab_text_origins_px: [[f32; 2]; 5],
+    pub tab_bounds_px: [[i32; 4]; 5],
+    pub active_underline_rect_px: [f32; 4],
+    pub bounds_px: [i32; 4],
+}
+
+impl SidebarModeSwitcherLayoutV2 {
+    pub const TAB_MODES: [SidebarMode; 5] = [
+        SidebarMode::Files,
+        SidebarMode::Search,
+        SidebarMode::SourceControl,
+        SidebarMode::Outline,
+        SidebarMode::Projects,
+    ];
+    pub const TAB_LABELS: [&'static str; 5] = ["Files", "Find", "Git", "Sym", "Proj"];
+
+    pub fn compute(metrics: &LayoutMetrics, mode: SidebarMode) -> Option<Self> {
+        if !metrics.sidebar_visible
+            || metrics.sidebar_w_px <= 0.0
+            || metrics.sidebar_rect_px[3] <= 0.0
+        {
+            return None;
+        }
+        let scale = sanitize_scale(metrics.scale_factor);
+        let bar_x = metrics.sidebar_rect_px[0];
+        let bar_y = metrics.sidebar_rect_px[1];
+        let bar_w = metrics.sidebar_w_px;
+        let header_h_px = (SIDEBAR_HEADER_HEIGHT_LOGICAL * scale)
+            .round()
+            .max(1.0)
+            .min(metrics.sidebar_rect_px[3]);
+
+        let bar_rect_px = [bar_x, bar_y, bar_w, header_h_px];
+        let border_h = if header_h_px >= 1.0 { 1.0 } else { header_h_px };
+        let bottom_border_rect_px = [
+            bar_x,
+            bar_y + (header_h_px - border_h).max(0.0),
+            bar_w,
+            border_h,
+        ];
+
+        let cell_w = MONO_CELL_WIDTH_LOGICAL * scale;
+        let label_ws: [f32; 5] = [
+            Self::TAB_LABELS[0].len() as f32 * cell_w,
+            Self::TAB_LABELS[1].len() as f32 * cell_w,
+            Self::TAB_LABELS[2].len() as f32 * cell_w,
+            Self::TAB_LABELS[3].len() as f32 * cell_w,
+            Self::TAB_LABELS[4].len() as f32 * cell_w,
+        ];
+        let total_label_w: f32 = label_ws.iter().sum();
+        let mut tab_ws = [0.0f32; 5];
+        if bar_w >= total_label_w {
+            let extra_per_tab = (bar_w - total_label_w) / 5.0;
+            let mut used = 0.0f32;
+            for idx in 0..4 {
+                let w = (label_ws[idx] + extra_per_tab).round();
+                tab_ws[idx] = w;
+                used += w;
+            }
+            tab_ws[4] = (bar_w - used).max(0.0);
+        } else if total_label_w > 0.0 {
+            let mut used = 0.0f32;
+            for idx in 0..4 {
+                let w = (bar_w * (label_ws[idx] / total_label_w)).round();
+                tab_ws[idx] = w;
+                used += w;
+            }
+            tab_ws[4] = (bar_w - used).max(0.0);
+        }
+
+        let mut tab_rects_px = [[0.0f32; 4]; 5];
+        let mut cursor_x = bar_x;
+        for idx in 0..5 {
+            tab_rects_px[idx] = [cursor_x, bar_y, tab_ws[idx], header_h_px];
+            cursor_x += tab_ws[idx];
+        }
+
+        let active_idx = Self::TAB_MODES.iter().position(|&m| m == mode).unwrap_or(0);
+        let active_rect = tab_rects_px[active_idx];
+        let underline_h = (2.0 * scale).round().max(2.0).min(header_h_px);
+        let active_underline_rect_px = [
+            active_rect[0],
+            bar_y + (header_h_px - underline_h).max(0.0),
+            active_rect[2],
+            underline_h,
+        ];
+
+        let text_y = bar_y + ((header_h_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
+        let mut tab_text_origins_px = [[0.0f32; 2]; 5];
+        let mut tab_bounds_px = [[0i32; 4]; 5];
+        for idx in 0..5 {
+            let rect = tab_rects_px[idx];
+            let label_w = label_ws[idx];
+            let pad = ((rect[2] - label_w) * 0.5).max(1.0 * scale).round();
+            let origin_x = (rect[0] + pad).min(rect[0] + rect[2]);
+            tab_text_origins_px[idx] = [origin_x, text_y];
+            let left = rect[0].round() as i32;
+            let top = rect[1].round() as i32;
+            let right = ((rect[0] + rect[2]).round() as i32).max(left);
+            let bottom = ((rect[1] + rect[3]).round() as i32).max(top);
+            tab_bounds_px[idx] = [left, top, right, bottom];
+        }
+
+        let left = bar_x.round() as i32;
+        let top = bar_y.round() as i32;
+        let right = ((bar_x + bar_w).round() as i32).max(left);
+        let bottom = ((bar_y + header_h_px).round() as i32).max(top);
+
+        Some(Self {
+            bar_rect_px,
+            bottom_border_rect_px,
+            tab_rects_px,
+            tab_modes: Self::TAB_MODES,
+            tab_labels: Self::TAB_LABELS,
+            tab_text_origins_px,
+            tab_bounds_px,
+            active_underline_rect_px,
+            bounds_px: [left, top, right, bottom],
+        })
+    }
+
+    pub fn content_top_y_px(&self) -> f32 {
+        self.bar_rect_px[1] + self.bar_rect_px[3]
+    }
+
+    pub fn hit_test(&self, x_px: f32, y_px: f32) -> Option<SidebarMode> {
+        for (idx, rect) in self.tab_rects_px.iter().enumerate() {
+            if rect_contains(*rect, x_px, y_px) {
+                return Some(self.tab_modes[idx]);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectSearchAction {
     None,
     Redraw,
     TriggerSearch,
+    TriggerReplacePreview,
+    ApplyReplaceAll,
+    ApplyReplaceFile(PathBuf),
     OpenHit {
         path: PathBuf,
         line: usize,
@@ -202,12 +352,45 @@ pub enum SearchResultRow {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectSearchInputField {
+    #[default]
+    Query,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectReplacePreviewRow {
+    FileHeader {
+        file_idx: usize,
+        path: PathBuf,
+        relative_path: String,
+        match_count: usize,
+        collapsed: bool,
+    },
+    DiffLine {
+        file_idx: usize,
+        kind: ReplaceDiffLineKind,
+        old_line: Option<usize>,
+        new_line: Option<usize>,
+        text: String,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectSearchPanelState {
     query: String,
     cursor_char: usize,
     case_sensitive: bool,
     use_regex: bool,
+    whole_word: bool,
+    replace_mode: bool,
+    replace_query: String,
+    replace_cursor_char: usize,
+    focused_input: ProjectSearchInputField,
+    replace_plan: Option<ProjectReplacePlan>,
+    collapsed_preview_files: HashSet<PathBuf>,
+    preview_rows: Vec<ProjectReplacePreviewRow>,
     searching: bool,
     generation: u64,
     groups: Vec<FileSearchGroup>,
@@ -227,6 +410,14 @@ impl ProjectSearchPanelState {
             cursor_char: 0,
             case_sensitive,
             use_regex,
+            whole_word: false,
+            replace_mode: false,
+            replace_query: String::new(),
+            replace_cursor_char: 0,
+            focused_input: ProjectSearchInputField::Query,
+            replace_plan: None,
+            collapsed_preview_files: HashSet::new(),
+            preview_rows: Vec::new(),
             searching: false,
             generation: 0,
             groups: Vec::new(),
@@ -294,6 +485,229 @@ impl ProjectSearchPanelState {
 
     pub fn use_regex(&self) -> bool {
         self.use_regex
+    }
+
+    pub fn whole_word(&self) -> bool {
+        self.whole_word
+    }
+
+    pub fn is_replace_mode(&self) -> bool {
+        self.replace_mode
+    }
+
+    pub fn set_replace_mode(&mut self, enabled: bool) {
+        self.replace_mode = enabled;
+        if !enabled {
+            self.focused_input = ProjectSearchInputField::Query;
+            if self.scroll_offset >= self.rows.len() {
+                self.scroll_offset = self.rows.len().saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn toggle_replace_mode(&mut self) -> ProjectSearchAction {
+        self.replace_mode = !self.replace_mode;
+        if !self.replace_mode {
+            self.focused_input = ProjectSearchInputField::Query;
+            if self.scroll_offset >= self.rows.len() {
+                self.scroll_offset = self.rows.len().saturating_sub(1);
+            }
+            ProjectSearchAction::Redraw
+        } else if !self.query.is_empty() {
+            ProjectSearchAction::TriggerReplacePreview
+        } else {
+            ProjectSearchAction::Redraw
+        }
+    }
+
+    pub fn focused_input(&self) -> ProjectSearchInputField {
+        self.focused_input
+    }
+
+    pub fn focus_query(&mut self) {
+        self.focused_input = ProjectSearchInputField::Query;
+    }
+
+    pub fn focus_replace(&mut self) {
+        if self.replace_mode {
+            self.focused_input = ProjectSearchInputField::Replace;
+        }
+    }
+
+    pub fn toggle_focused_input(&mut self) -> bool {
+        if !self.replace_mode {
+            return false;
+        }
+        self.focused_input = match self.focused_input {
+            ProjectSearchInputField::Query => ProjectSearchInputField::Replace,
+            ProjectSearchInputField::Replace => ProjectSearchInputField::Query,
+        };
+        true
+    }
+
+    pub fn replace_query(&self) -> &str {
+        &self.replace_query
+    }
+
+    pub fn replace_cursor_char(&self) -> usize {
+        self.replace_cursor_char
+            .min(self.replace_query.chars().count())
+    }
+
+    pub fn replace_cursor_byte_offset(&self) -> usize {
+        char_to_byte_idx(&self.replace_query, self.replace_cursor_char())
+    }
+
+    pub fn set_replace_query(&mut self, text: &str) -> ProjectSearchAction {
+        let sanitized: String = text
+            .chars()
+            .filter(|&ch| {
+                ch >= ' '
+                    && ch != '\x7f'
+                    && !ch.is_control()
+                    && ch != '\u{2028}'
+                    && ch != '\u{2029}'
+            })
+            .collect();
+        if sanitized == self.replace_query {
+            return ProjectSearchAction::None;
+        }
+        self.replace_cursor_char = sanitized.chars().count();
+        self.replace_query = sanitized;
+        if self.replace_mode && !self.query.is_empty() {
+            ProjectSearchAction::TriggerReplacePreview
+        } else {
+            ProjectSearchAction::Redraw
+        }
+    }
+
+    pub fn replace_plan(&self) -> Option<&ProjectReplacePlan> {
+        self.replace_plan.as_ref()
+    }
+
+    pub fn preview_rows(&self) -> &[ProjectReplacePreviewRow] {
+        &self.preview_rows
+    }
+
+    pub fn set_replace_plan(&mut self, plan: ProjectReplacePlan) {
+        self.replace_plan = Some(plan);
+        self.rebuild_preview_rows();
+    }
+
+    pub fn clear_replace_plan(&mut self) {
+        self.replace_plan = None;
+        self.preview_rows.clear();
+        if self.scroll_offset >= self.rows.len() {
+            self.scroll_offset = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    pub fn is_preview_file_collapsed(&self, file_idx: usize) -> bool {
+        self.replace_plan
+            .as_ref()
+            .and_then(|p| p.files.get(file_idx))
+            .is_some_and(|f| self.collapsed_preview_files.contains(&f.path))
+    }
+
+    pub fn toggle_preview_file_collapsed(&mut self, file_idx: usize) -> bool {
+        let Some(path) = self
+            .replace_plan
+            .as_ref()
+            .and_then(|p| p.files.get(file_idx))
+            .map(|f| f.path.clone())
+        else {
+            return false;
+        };
+        if !self.collapsed_preview_files.remove(&path) {
+            self.collapsed_preview_files.insert(path);
+        }
+        self.rebuild_preview_rows();
+        true
+    }
+
+    pub fn set_preview_file_collapsed(&mut self, file_idx: usize, collapsed: bool) -> bool {
+        let Some(path) = self
+            .replace_plan
+            .as_ref()
+            .and_then(|p| p.files.get(file_idx))
+            .map(|f| f.path.clone())
+        else {
+            return false;
+        };
+        let changed = if collapsed {
+            self.collapsed_preview_files.insert(path)
+        } else {
+            self.collapsed_preview_files.remove(&path)
+        };
+        if changed {
+            self.rebuild_preview_rows();
+        }
+        changed
+    }
+
+    fn rebuild_preview_rows(&mut self) {
+        self.preview_rows.clear();
+        let Some(plan) = &self.replace_plan else {
+            return;
+        };
+        for (file_idx, file) in plan.files.iter().enumerate() {
+            let collapsed = self.collapsed_preview_files.contains(&file.path);
+            self.preview_rows
+                .push(ProjectReplacePreviewRow::FileHeader {
+                    file_idx,
+                    path: file.path.clone(),
+                    relative_path: file.relative_path.clone(),
+                    match_count: file.match_count,
+                    collapsed,
+                });
+            if !collapsed {
+                for line in &file.preview_lines {
+                    self.preview_rows.push(ProjectReplacePreviewRow::DiffLine {
+                        file_idx,
+                        kind: line.kind,
+                        old_line: line.old_line,
+                        new_line: line.new_line,
+                        text: line.text.clone(),
+                    });
+                }
+            }
+        }
+        if self.replace_mode && self.scroll_offset >= self.preview_rows.len() {
+            self.scroll_offset = self.preview_rows.len().saturating_sub(1);
+        }
+    }
+
+    pub fn trigger_replace_all(&self) -> ProjectSearchAction {
+        if self
+            .replace_plan
+            .as_ref()
+            .is_some_and(|p| p.total_replacements > 0)
+        {
+            ProjectSearchAction::ApplyReplaceAll
+        } else {
+            ProjectSearchAction::None
+        }
+    }
+
+    pub fn trigger_replace_file(&self, path: PathBuf) -> ProjectSearchAction {
+        if self
+            .replace_plan
+            .as_ref()
+            .is_some_and(|p| p.files.iter().any(|f| f.path == path && f.match_count > 0))
+        {
+            ProjectSearchAction::ApplyReplaceFile(path)
+        } else {
+            ProjectSearchAction::None
+        }
+    }
+
+    pub fn toggle_whole_word(&mut self) -> ProjectSearchAction {
+        self.whole_word = !self.whole_word;
+        if self.query.is_empty() {
+            ProjectSearchAction::Redraw
+        } else {
+            ProjectSearchAction::TriggerSearch
+        }
     }
 
     pub fn is_searching(&self) -> bool {
@@ -476,6 +890,17 @@ impl ProjectSearchPanelState {
         if clean.is_empty() {
             return ProjectSearchAction::None;
         }
+        if self.replace_mode && self.focused_input == ProjectSearchInputField::Replace {
+            let cur = self.replace_cursor_char();
+            let insert_at = char_to_byte_idx(&self.replace_query, cur);
+            self.replace_query.insert_str(insert_at, &clean);
+            self.replace_cursor_char = cur + clean.chars().count();
+            return if self.query.is_empty() {
+                ProjectSearchAction::Redraw
+            } else {
+                ProjectSearchAction::TriggerReplacePreview
+            };
+        }
         let cur = self.cursor_char();
         let insert_at = char_to_byte_idx(&self.query, cur);
         self.query.insert_str(insert_at, &clean);
@@ -484,6 +909,21 @@ impl ProjectSearchPanelState {
     }
 
     pub fn handle_backspace(&mut self) -> ProjectSearchAction {
+        if self.replace_mode && self.focused_input == ProjectSearchInputField::Replace {
+            let cur = self.replace_cursor_char();
+            if cur == 0 {
+                return ProjectSearchAction::None;
+            }
+            let start = char_to_byte_idx(&self.replace_query, cur - 1);
+            let end = char_to_byte_idx(&self.replace_query, cur);
+            self.replace_query.replace_range(start..end, "");
+            self.replace_cursor_char = cur - 1;
+            return if self.query.is_empty() {
+                ProjectSearchAction::Redraw
+            } else {
+                ProjectSearchAction::TriggerReplacePreview
+            };
+        }
         let cur = self.cursor_char();
         if cur == 0 {
             return ProjectSearchAction::None;
@@ -496,6 +936,22 @@ impl ProjectSearchPanelState {
     }
 
     pub fn handle_delete(&mut self) -> ProjectSearchAction {
+        if self.replace_mode && self.focused_input == ProjectSearchInputField::Replace {
+            let len = self.replace_query.chars().count();
+            let cur = self.replace_cursor_char.min(len);
+            if cur >= len {
+                return ProjectSearchAction::None;
+            }
+            let start = char_to_byte_idx(&self.replace_query, cur);
+            let end = char_to_byte_idx(&self.replace_query, cur + 1);
+            self.replace_query.replace_range(start..end, "");
+            self.replace_cursor_char = cur;
+            return if self.query.is_empty() {
+                ProjectSearchAction::Redraw
+            } else {
+                ProjectSearchAction::TriggerReplacePreview
+            };
+        }
         let len = self.query.chars().count();
         let cur = self.cursor_char.min(len);
         if cur >= len {
@@ -697,8 +1153,17 @@ impl ProjectSearchPanelState {
         }
     }
 
+    fn active_row_count(&self) -> usize {
+        if self.replace_mode && !self.preview_rows.is_empty() {
+            self.preview_rows.len()
+        } else {
+            self.rows.len()
+        }
+    }
+
     pub fn scroll_by(&mut self, delta_rows: isize, max_visible_rows: usize) -> bool {
-        if max_visible_rows == 0 || self.rows.is_empty() {
+        let row_count = self.active_row_count();
+        if max_visible_rows == 0 || row_count == 0 {
             let changed = self.scroll_offset != 0;
             self.scroll_offset = 0;
             return changed;
@@ -715,10 +1180,11 @@ impl ProjectSearchPanelState {
     }
 
     pub fn clamp_scroll(&mut self, max_visible_rows: usize) {
-        if max_visible_rows == 0 || self.rows.is_empty() {
+        let row_count = self.active_row_count();
+        if max_visible_rows == 0 || row_count == 0 {
             self.scroll_offset = 0;
         } else {
-            let max_scroll = self.rows.len().saturating_sub(max_visible_rows);
+            let max_scroll = row_count.saturating_sub(max_visible_rows);
             self.scroll_offset = self.scroll_offset.min(max_scroll);
         }
     }
@@ -748,6 +1214,31 @@ pub enum ProjectSearchHitTarget {
     ResultRow(usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectSearchHitTargetV2 {
+    Input,
+    ReplaceInput,
+    CaseSensitiveToggle,
+    RegexToggle,
+    WholeWordToggle,
+    ReplaceModeToggle,
+    ReplaceAllButton,
+    ReplaceFileButton(PathBuf),
+    PreviewRow(usize),
+    ResultRow(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSearchPreviewRowView {
+    pub index: usize,
+    pub rect_px: [f32; 4],
+    pub text_origin_px: [f32; 2],
+    pub bounds_px: [i32; 4],
+    pub is_header: bool,
+    pub replace_btn_rect_px: Option<[f32; 4]>,
+    pub replace_file_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSearchRowView {
     pub index: usize,
@@ -774,6 +1265,20 @@ pub struct ProjectSearchLayout {
     pub regex_toggle_rect_px: [f32; 4],
     pub regex_toggle_text_origin_px: [f32; 2],
     pub regex_toggle_bounds_px: [i32; 4],
+    pub whole_word_toggle_border_rect_px: [f32; 4],
+    pub whole_word_toggle_rect_px: [f32; 4],
+    pub whole_word_toggle_text_origin_px: [f32; 2],
+    pub whole_word_toggle_bounds_px: [i32; 4],
+    pub replace_mode_toggle_rect_px: [f32; 4],
+    pub replace_mode_toggle_bounds_px: [i32; 4],
+    pub replace_mode: bool,
+    pub replace_input_border_rect_px: Option<[f32; 4]>,
+    pub replace_input_rect_px: Option<[f32; 4]>,
+    pub replace_input_text_origin_px: Option<[f32; 2]>,
+    pub replace_input_bounds_px: Option<[i32; 4]>,
+    pub replace_all_btn_rect_px: Option<[f32; 4]>,
+    pub replace_all_btn_text_origin_px: Option<[f32; 2]>,
+    pub replace_all_btn_bounds_px: Option<[i32; 4]>,
     pub status_rect_px: [f32; 4],
     pub status_text_origin_px: [f32; 2],
     pub status_bounds_px: [i32; 4],
@@ -783,10 +1288,13 @@ pub struct ProjectSearchLayout {
     pub max_visible_rows: usize,
     pub scroll_offset: usize,
     pub rows: Vec<ProjectSearchRowView>,
+    pub preview_rows: Vec<ProjectSearchPreviewRowView>,
     pub input_focused: bool,
+    pub replace_input_focused: bool,
     pub results_focused: bool,
     pub case_sensitive_active: bool,
     pub regex_active: bool,
+    pub whole_word_active: bool,
 }
 
 impl ProjectSearchLayout {
@@ -804,7 +1312,30 @@ impl ProjectSearchLayout {
     }
 
     pub fn max_visible_rows_below_y(metrics: &LayoutMetrics, content_top_y_px: f32) -> usize {
-        if !metrics.sidebar_visible || metrics.sidebar_w_px <= 0.0 || !content_top_y_px.is_finite()
+        Self::max_visible_rows_below_y_with_replace(metrics, content_top_y_px, false)
+    }
+
+    pub fn max_visible_rows_for_state(
+        state: &ProjectSearchPanelState,
+        metrics: &LayoutMetrics,
+        content_top_y_px: f32,
+    ) -> usize {
+        Self::max_visible_rows_below_y_with_replace(
+            metrics,
+            content_top_y_px,
+            state.is_replace_mode(),
+        )
+    }
+
+    pub fn max_visible_rows_below_y_with_replace(
+        metrics: &LayoutMetrics,
+        content_top_y_px: f32,
+        replace_mode: bool,
+    ) -> usize {
+        if !metrics.sidebar_visible
+            || metrics.sidebar_w_px <= 0.0
+            || metrics.sidebar_rect_px[3] <= 0.0
+            || !content_top_y_px.is_finite()
         {
             return 0;
         }
@@ -812,14 +1343,28 @@ impl ProjectSearchLayout {
         let top_y = content_top_y_px
             .max(metrics.editor_top_y_px)
             .min(metrics.editor_bottom_y_px);
+        let bottom_y = metrics.editor_bottom_y_px.max(top_y);
         let pad_y = (SEARCH_PAD_Y_LOGICAL * scale).round();
-        let input_h = (SEARCH_INPUT_HEIGHT_LOGICAL * scale).round();
+        let input_y = (top_y + pad_y).min(bottom_y);
+        let input_h = (SEARCH_INPUT_HEIGHT_LOGICAL * scale)
+            .round()
+            .min((bottom_y - input_y).max(0.0));
         let gap = (SEARCH_ROW_GAP_LOGICAL * scale).round();
-        let status_h = (SEARCH_STATUS_HEIGHT_LOGICAL * scale).round();
+        let mut next_y = input_y + input_h + gap;
+        if replace_mode {
+            let rep_y = next_y.min(bottom_y);
+            let rep_h = (SEARCH_INPUT_HEIGHT_LOGICAL * scale)
+                .round()
+                .min((bottom_y - rep_y).max(0.0));
+            next_y = rep_y + rep_h + gap;
+        }
+        let status_y = next_y.min(bottom_y);
+        let status_h = (SEARCH_STATUS_HEIGHT_LOGICAL * scale)
+            .round()
+            .min((bottom_y - status_y).max(0.0));
         let results_top_gap = (SEARCH_RESULTS_TOP_GAP_LOGICAL * scale).round();
-        let results_top = (top_y + pad_y + input_h + gap + status_h + results_top_gap)
-            .min(metrics.editor_bottom_y_px);
-        let avail_px = (metrics.editor_bottom_y_px - results_top).max(0.0);
+        let results_top = (status_y + status_h + results_top_gap).min(bottom_y);
+        let avail_px = (bottom_y - results_top).max(0.0);
         let avail_logical = avail_px / scale;
         (avail_logical / SIDEBAR_ROW_HEIGHT_LOGICAL)
             .floor()
@@ -875,9 +1420,11 @@ impl ProjectSearchLayout {
         let inner_w = (sidebar_w - 2.0 * pad_x).max(0.0);
         let toggle_w = (SEARCH_TOGGLE_W_LOGICAL * scale)
             .round()
-            .min((inner_w * 0.25).max(0.0));
+            .min((inner_w * 0.14).max(0.0));
 
-        let regex_toggle_x = (sidebar_w - pad_x - toggle_w).max(pad_x);
+        let replace_mode_toggle_x = (sidebar_w - pad_x - toggle_w).max(pad_x);
+        let whole_word_toggle_x = (replace_mode_toggle_x - toggle_gap - toggle_w).max(pad_x);
+        let regex_toggle_x = (whole_word_toggle_x - toggle_gap - toggle_w).max(pad_x);
         let case_toggle_x = (regex_toggle_x - toggle_gap - toggle_w).max(pad_x);
         let input_x = pad_x;
         let input_w = (case_toggle_x - toggle_gap - input_x).max(0.0);
@@ -896,34 +1443,85 @@ impl ProjectSearchLayout {
             input_y + input_h,
         );
 
-        let case_toggle_border_rect_px = [case_toggle_x, input_y, toggle_w, input_h];
-        let case_toggle_rect_px = inset_1px(case_toggle_border_rect_px);
-        let toggle_pad = (4.0 * scale).round();
-        let case_toggle_text_origin_px = [
-            (case_toggle_x + toggle_pad).min(case_toggle_x + toggle_w),
-            input_text_origin_px[1],
-        ];
-        let case_toggle_bounds_px = make_bounds(
-            case_toggle_x,
-            input_y,
-            case_toggle_x + toggle_w,
-            input_y + input_h,
-        );
+        let toggle_pad = (3.0 * scale).round();
+        let make_toggle = |tx: f32| {
+            let border = [tx, input_y, toggle_w, input_h];
+            let inner = inset_1px(border);
+            let origin = [
+                (tx + toggle_pad).min(tx + toggle_w),
+                input_text_origin_px[1],
+            ];
+            let bounds = make_bounds(tx, input_y, tx + toggle_w, input_y + input_h);
+            (border, inner, origin, bounds)
+        };
+        let (
+            case_toggle_border_rect_px,
+            case_toggle_rect_px,
+            case_toggle_text_origin_px,
+            case_toggle_bounds_px,
+        ) = make_toggle(case_toggle_x);
+        let (
+            regex_toggle_border_rect_px,
+            regex_toggle_rect_px,
+            regex_toggle_text_origin_px,
+            regex_toggle_bounds_px,
+        ) = make_toggle(regex_toggle_x);
+        let (
+            whole_word_toggle_border_rect_px,
+            whole_word_toggle_rect_px,
+            whole_word_toggle_text_origin_px,
+            whole_word_toggle_bounds_px,
+        ) = make_toggle(whole_word_toggle_x);
+        let (replace_mode_toggle_rect_px, _, _, replace_mode_toggle_bounds_px) =
+            make_toggle(replace_mode_toggle_x);
 
-        let regex_toggle_border_rect_px = [regex_toggle_x, input_y, toggle_w, input_h];
-        let regex_toggle_rect_px = inset_1px(regex_toggle_border_rect_px);
-        let regex_toggle_text_origin_px = [
-            (regex_toggle_x + toggle_pad).min(regex_toggle_x + toggle_w),
-            input_text_origin_px[1],
-        ];
-        let regex_toggle_bounds_px = make_bounds(
-            regex_toggle_x,
-            input_y,
-            regex_toggle_x + toggle_w,
-            input_y + input_h,
-        );
+        let mut next_y = input_y + input_h + gap;
+        let (
+            replace_input_border_rect_px,
+            replace_input_rect_px,
+            replace_input_text_origin_px,
+            replace_input_bounds_px,
+            replace_all_btn_rect_px,
+            replace_all_btn_text_origin_px,
+            replace_all_btn_bounds_px,
+        ) = if state.is_replace_mode() {
+            let rep_y = next_y.min(bottom_y);
+            let rep_h = (SEARCH_INPUT_HEIGHT_LOGICAL * scale)
+                .round()
+                .min((bottom_y - rep_y).max(0.0));
+            let btn_w = (SEARCH_REPLACE_ALL_BTN_W_LOGICAL * scale)
+                .round()
+                .min((inner_w * 0.4).max(0.0));
+            let btn_x = (sidebar_w - pad_x - btn_w).max(pad_x);
+            let r_in_w = (btn_x - toggle_gap - pad_x).max(0.0);
+            let r_border = [pad_x, rep_y, r_in_w, rep_h];
+            let r_rect = inset_1px(r_border);
+            let r_text_y = rep_y + ((rep_h - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
+            let r_origin = [(pad_x + input_text_pad).min(pad_x + r_in_w), r_text_y];
+            let r_bounds = make_bounds(
+                r_origin[0],
+                rep_y,
+                (pad_x + r_in_w - input_text_pad).max(r_origin[0]),
+                rep_y + rep_h,
+            );
+            let btn_rect = [btn_x, rep_y, btn_w, rep_h];
+            let btn_origin = [(btn_x + toggle_pad).min(btn_x + btn_w), r_text_y];
+            let btn_bounds = make_bounds(btn_x, rep_y, btn_x + btn_w, rep_y + rep_h);
+            next_y = rep_y + rep_h + gap;
+            (
+                Some(r_border),
+                Some(r_rect),
+                Some(r_origin),
+                Some(r_bounds),
+                Some(btn_rect),
+                Some(btn_origin),
+                Some(btn_bounds),
+            )
+        } else {
+            (None, None, None, None, None, None, None)
+        };
 
-        let status_y = (input_y + input_h + gap).min(bottom_y);
+        let status_y = next_y.min(bottom_y);
         let status_h = (SEARCH_STATUS_HEIGHT_LOGICAL * scale)
             .round()
             .min((bottom_y - status_y).max(0.0));
@@ -942,8 +1540,68 @@ impl ProjectSearchLayout {
             .max(0.0) as usize;
         let text_v_pad_px = ((row_height_px - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
 
+        let mut preview_rows = Vec::new();
+        let all_preview = state.preview_rows();
+        let showing_preview = state.is_replace_mode() && !all_preview.is_empty();
+        let (preview_scroll_offset, preview_end_idx) = if !showing_preview || max_visible_rows == 0
+        {
+            (0, 0)
+        } else {
+            let max_scroll = all_preview.len().saturating_sub(max_visible_rows);
+            let start = state.scroll_offset().min(max_scroll);
+            let end = (start + max_visible_rows).min(all_preview.len());
+            (start, end)
+        };
+
+        if showing_preview && max_visible_rows > 0 {
+            let file_btn_w = (48.0 * scale).round().min((inner_w * 0.35).max(0.0));
+            for (vis_idx, prow) in all_preview[preview_scroll_offset..preview_end_idx]
+                .iter()
+                .enumerate()
+            {
+                let index = preview_scroll_offset + vis_idx;
+                let row_y = results_top_y + vis_idx as f32 * row_height_px;
+                let (is_header, indent, replace_btn_rect_px, replace_file_path) = match prow {
+                    ProjectReplacePreviewRow::FileHeader { path, .. } => {
+                        let btn_x = (sidebar_w - pad_x - file_btn_w).max(pad_x);
+                        let btn_rect = [
+                            btn_x,
+                            row_y + 1.0,
+                            file_btn_w,
+                            (row_height_px - 2.0).max(1.0),
+                        ];
+                        (true, pad_x, Some(btn_rect), Some(path.clone()))
+                    }
+                    ProjectReplacePreviewRow::DiffLine { .. } => {
+                        (false, pad_x + (10.0 * scale).round(), None, None)
+                    }
+                };
+                let text_x = indent.min(sidebar_w);
+                let text_y = row_y + text_v_pad_px;
+                let text_right = if let Some(btn) = replace_btn_rect_px {
+                    (btn[0] - toggle_gap).max(text_x)
+                } else {
+                    (sidebar_w - pad_x).max(text_x)
+                };
+                preview_rows.push(ProjectSearchPreviewRowView {
+                    index,
+                    rect_px: [0.0, row_y, sidebar_w, row_height_px],
+                    text_origin_px: [text_x, text_y],
+                    bounds_px: make_bounds(
+                        text_x,
+                        row_y,
+                        text_right,
+                        (row_y + row_height_px).min(bottom_y),
+                    ),
+                    is_header,
+                    replace_btn_rect_px,
+                    replace_file_path,
+                });
+            }
+        }
+
         let all_rows = state.rows();
-        let (scroll_offset, end_idx) = if max_visible_rows == 0 || all_rows.is_empty() {
+        let (rows_scroll_offset, end_idx) = if max_visible_rows == 0 || all_rows.is_empty() {
             (0, 0)
         } else {
             let max_scroll = all_rows.len().saturating_sub(max_visible_rows);
@@ -952,9 +1610,9 @@ impl ProjectSearchLayout {
             (start, end)
         };
 
-        let mut rows = Vec::with_capacity(end_idx.saturating_sub(scroll_offset));
-        for (vis_idx, row) in all_rows[scroll_offset..end_idx].iter().enumerate() {
-            let index = scroll_offset + vis_idx;
+        let mut rows = Vec::with_capacity(end_idx.saturating_sub(rows_scroll_offset));
+        for (vis_idx, row) in all_rows[rows_scroll_offset..end_idx].iter().enumerate() {
+            let index = rows_scroll_offset + vis_idx;
             let row_y = results_top_y + vis_idx as f32 * row_height_px;
             let is_header = matches!(row, SearchResultRow::FileHeader { .. });
             let indent = if is_header {
@@ -980,6 +1638,11 @@ impl ProjectSearchLayout {
                 is_header,
             });
         }
+        let scroll_offset = if showing_preview {
+            preview_scroll_offset
+        } else {
+            rows_scroll_offset
+        };
 
         Some(Self {
             panel_rect_px,
@@ -996,6 +1659,20 @@ impl ProjectSearchLayout {
             regex_toggle_rect_px,
             regex_toggle_text_origin_px,
             regex_toggle_bounds_px,
+            whole_word_toggle_border_rect_px,
+            whole_word_toggle_rect_px,
+            whole_word_toggle_text_origin_px,
+            whole_word_toggle_bounds_px,
+            replace_mode_toggle_rect_px,
+            replace_mode_toggle_bounds_px,
+            replace_mode: state.is_replace_mode(),
+            replace_input_border_rect_px,
+            replace_input_rect_px,
+            replace_input_text_origin_px,
+            replace_input_bounds_px,
+            replace_all_btn_rect_px,
+            replace_all_btn_text_origin_px,
+            replace_all_btn_bounds_px,
             status_rect_px,
             status_text_origin_px,
             status_bounds_px,
@@ -1005,10 +1682,16 @@ impl ProjectSearchLayout {
             max_visible_rows,
             scroll_offset,
             rows,
-            input_focused: focus == FocusTarget::ProjectSearchInput,
+            preview_rows,
+            input_focused: focus == FocusTarget::ProjectSearchInput
+                && state.focused_input() == ProjectSearchInputField::Query,
+            replace_input_focused: focus == FocusTarget::ProjectSearchInput
+                && state.is_replace_mode()
+                && state.focused_input() == ProjectSearchInputField::Replace,
             results_focused: focus == FocusTarget::ProjectSearchResults,
             case_sensitive_active: state.case_sensitive(),
             regex_active: state.use_regex(),
+            whole_word_active: state.whole_word(),
         })
     }
 
@@ -1025,6 +1708,53 @@ impl ProjectSearchLayout {
         for row in &self.rows {
             if rect_contains(row.rect_px, x_px, y_px) {
                 return Some(ProjectSearchHitTarget::ResultRow(row.index));
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_v2(&self, x_px: f32, y_px: f32) -> Option<ProjectSearchHitTargetV2> {
+        if rect_contains(self.input_border_rect_px, x_px, y_px) {
+            return Some(ProjectSearchHitTargetV2::Input);
+        }
+        if rect_contains(self.case_toggle_border_rect_px, x_px, y_px) {
+            return Some(ProjectSearchHitTargetV2::CaseSensitiveToggle);
+        }
+        if rect_contains(self.regex_toggle_border_rect_px, x_px, y_px) {
+            return Some(ProjectSearchHitTargetV2::RegexToggle);
+        }
+        if rect_contains(self.whole_word_toggle_border_rect_px, x_px, y_px) {
+            return Some(ProjectSearchHitTargetV2::WholeWordToggle);
+        }
+        if rect_contains(self.replace_mode_toggle_rect_px, x_px, y_px) {
+            return Some(ProjectSearchHitTargetV2::ReplaceModeToggle);
+        }
+        if let Some(r) = self.replace_input_border_rect_px
+            && rect_contains(r, x_px, y_px)
+        {
+            return Some(ProjectSearchHitTargetV2::ReplaceInput);
+        }
+        if let Some(r) = self.replace_all_btn_rect_px
+            && rect_contains(r, x_px, y_px)
+        {
+            return Some(ProjectSearchHitTargetV2::ReplaceAllButton);
+        }
+        if self.replace_mode && !self.preview_rows.is_empty() {
+            for prow in &self.preview_rows {
+                if let (Some(btn_rect), Some(path)) =
+                    (prow.replace_btn_rect_px, &prow.replace_file_path)
+                    && rect_contains(btn_rect, x_px, y_px)
+                {
+                    return Some(ProjectSearchHitTargetV2::ReplaceFileButton(path.clone()));
+                }
+                if rect_contains(prow.rect_px, x_px, y_px) {
+                    return Some(ProjectSearchHitTargetV2::PreviewRow(prow.index));
+                }
+            }
+        }
+        for row in &self.rows {
+            if rect_contains(row.rect_px, x_px, y_px) {
+                return Some(ProjectSearchHitTargetV2::ResultRow(row.index));
             }
         }
         None

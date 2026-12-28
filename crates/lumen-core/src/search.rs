@@ -1,4 +1,15 @@
+use grep_matcher::{Captures, Matcher};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use ropey::{Rope, RopeSlice};
+
+use crate::Document;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InFileSearchOptions {
+    pub case_sensitive: bool,
+    pub use_regex: bool,
+    pub whole_word: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchSpan {
@@ -24,6 +35,8 @@ impl MatchSpan {
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
     query: String,
+    options: InFileSearchOptions,
+    regex_error: Option<String>,
     matches: Vec<MatchSpan>,
     active_index: Option<usize>,
 }
@@ -33,16 +46,78 @@ impl SearchState {
         Self::default()
     }
 
+    pub fn options(&self) -> InFileSearchOptions {
+        self.options
+    }
+
+    pub fn regex_error(&self) -> Option<&str> {
+        self.regex_error.as_deref()
+    }
+
+    pub fn set_options(&mut self, options: InFileSearchOptions, rope: &Rope) {
+        if self.options == options {
+            return;
+        }
+        self.options = options;
+        self.update_matches(rope);
+    }
+
+    pub fn set_case_sensitive(&mut self, case_sensitive: bool, rope: &Rope) {
+        self.set_options(
+            InFileSearchOptions {
+                case_sensitive,
+                ..self.options
+            },
+            rope,
+        );
+    }
+
+    pub fn set_use_regex(&mut self, use_regex: bool, rope: &Rope) {
+        self.set_options(
+            InFileSearchOptions {
+                use_regex,
+                ..self.options
+            },
+            rope,
+        );
+    }
+
+    pub fn set_whole_word(&mut self, whole_word: bool, rope: &Rope) {
+        self.set_options(
+            InFileSearchOptions {
+                whole_word,
+                ..self.options
+            },
+            rope,
+        );
+    }
+
     pub fn set_query(&mut self, query: &str, rope: &Rope) {
         self.query.clear();
         self.query.push_str(query);
         self.update_matches(rope);
     }
 
+    fn build_matcher(&self, multiline: bool) -> Result<RegexMatcher, String> {
+        RegexMatcherBuilder::new()
+            .case_insensitive(!self.options.case_sensitive)
+            .fixed_strings(!self.options.use_regex)
+            .word(self.options.whole_word)
+            .multi_line(multiline)
+            .build(&self.query)
+            .map_err(|err| err.to_string())
+    }
+
     pub fn update_matches(&mut self, rope: &Rope) {
         self.matches.clear();
+        self.regex_error = None;
         if self.query.is_empty() {
             self.active_index = None;
+            return;
+        }
+
+        if self.options.case_sensitive || self.options.use_regex || self.options.whole_word {
+            self.update_matches_with_grep_regex(rope);
             return;
         }
 
@@ -181,6 +256,79 @@ impl SearchState {
             }
         }
 
+        self.finalize_active_index();
+    }
+
+    fn update_matches_with_grep_regex(&mut self, rope: &Rope) {
+        let is_multiline = self.query.chars().any(is_line_break_char)
+            || (self.options.use_regex && self.query.contains("\\n"));
+        let matcher = match self.build_matcher(is_multiline) {
+            Ok(m) => m,
+            Err(err) => {
+                self.regex_error = Some(err);
+                self.active_index = None;
+                return;
+            }
+        };
+
+        if is_multiline {
+            let text = rope.to_string();
+            let _ = matcher.find_iter(text.as_bytes(), |m| {
+                let s = floor_char_boundary(&text, m.start().min(text.len()));
+                let e = ceil_char_boundary(&text, m.end().min(text.len())).max(s);
+                let char_start = rope.byte_to_char(s);
+                let char_end = rope.byte_to_char(e);
+                let line = rope.char_to_line(char_start);
+                let line_start_char = rope.line_to_char(line);
+                let col_start = char_start - line_start_char;
+                let col_end = if rope.char_to_line(char_end) == line {
+                    char_end - line_start_char
+                } else {
+                    rope.line_to_char(line + 1) - line_start_char
+                };
+                self.matches.push(MatchSpan {
+                    char_start,
+                    char_end,
+                    line,
+                    col_start,
+                    col_end,
+                });
+                true
+            });
+        } else {
+            let mut line_buf = String::new();
+            for line_idx in 0..rope.len_lines() {
+                let slice = rope.line(line_idx);
+                let usable_len = usable_line_len_chars(slice);
+                if usable_len == 0 && !self.options.use_regex {
+                    continue;
+                }
+                line_buf.clear();
+                for chunk in slice.slice(..usable_len).chunks() {
+                    line_buf.push_str(chunk);
+                }
+                let line_start_char = rope.line_to_char(line_idx);
+                let _ = matcher.find_iter(line_buf.as_bytes(), |m| {
+                    let s = floor_char_boundary(&line_buf, m.start().min(line_buf.len()));
+                    let e = ceil_char_boundary(&line_buf, m.end().min(line_buf.len())).max(s);
+                    let col_start = line_buf[..s].chars().count();
+                    let col_end = col_start + line_buf[s..e].chars().count();
+                    self.matches.push(MatchSpan {
+                        char_start: line_start_char + col_start,
+                        char_end: line_start_char + col_end,
+                        line: line_idx,
+                        col_start,
+                        col_end,
+                    });
+                    true
+                });
+            }
+        }
+
+        self.finalize_active_index();
+    }
+
+    fn finalize_active_index(&mut self) {
         if self.matches.is_empty() {
             self.active_index = None;
         } else if self
@@ -189,6 +337,60 @@ impl SearchState {
         {
             self.active_index = Some(0);
         }
+    }
+
+    pub fn expand_replacement(&self, matched_text: &str, replacement: &str) -> String {
+        if !self.options.use_regex {
+            return replacement.to_string();
+        }
+        let Ok(matcher) = self.build_matcher(true) else {
+            return replacement.to_string();
+        };
+        expand_regex_replacement(&matcher, matched_text, replacement)
+    }
+
+    pub fn replace_match(&mut self, doc: &mut Document, replacement: &str) -> Option<MatchSpan> {
+        let active = self.active_match()?;
+        let start = active.char_start.min(doc.len_chars());
+        let end = active.char_end.min(doc.len_chars()).max(start);
+        let matched_text = doc.rope().slice(start..end).to_string();
+        let expanded = self.expand_replacement(&matched_text, replacement);
+        let new_cursor = start + expanded.chars().count();
+
+        doc.replace_spans_atomic(vec![(start, end, expanded)], Some(new_cursor));
+        self.update_matches(doc.rope());
+        self.select_at_or_after(new_cursor)
+    }
+
+    pub fn replace_all(&mut self, doc: &mut Document, replacement: &str) -> usize {
+        self.update_matches(doc.rope());
+        if self.matches.is_empty() {
+            return 0;
+        }
+
+        let matcher = if self.options.use_regex {
+            self.build_matcher(true).ok()
+        } else {
+            None
+        };
+
+        let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(self.matches.len());
+        let len = doc.len_chars();
+        for m in &self.matches {
+            let s = m.char_start.min(len);
+            let e = m.char_end.min(len).max(s);
+            let expanded = if let Some(ref matcher) = matcher {
+                let matched_text = doc.rope().slice(s..e).to_string();
+                expand_regex_replacement(matcher, &matched_text, replacement)
+            } else {
+                replacement.to_string()
+            };
+            edits.push((s, e, expanded));
+        }
+
+        let count = doc.replace_spans_atomic(edits, None);
+        self.update_matches(doc.rope());
+        count
     }
 
     pub fn select_at_or_after(&mut self, char_pos: usize) -> Option<MatchSpan> {
@@ -261,9 +463,117 @@ impl SearchState {
 
     pub fn clear(&mut self) {
         self.query.clear();
+        self.regex_error = None;
         self.matches.clear();
         self.active_index = None;
     }
+}
+
+pub(crate) fn expand_regex_replacement(
+    matcher: &RegexMatcher,
+    matched_text: &str,
+    replacement: &str,
+) -> String {
+    if !replacement.contains('$') {
+        return replacement.to_string();
+    }
+    let mut caps = match matcher.new_captures() {
+        Ok(c) => c,
+        Err(_) => return replacement.to_string(),
+    };
+    let haystack = matched_text.as_bytes();
+    let ok = matcher.captures(haystack, &mut caps).unwrap_or(false);
+    if !ok {
+        return replacement.to_string();
+    }
+    expand_captures_template(matched_text, &caps, replacement)
+}
+
+pub(crate) fn expand_captures_template<C: Captures>(
+    haystack: &str,
+    caps: &C,
+    replacement: &str,
+) -> String {
+    let bytes = replacement.as_bytes();
+    let mut out = String::with_capacity(replacement.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(idx) = std::str::from_utf8(&bytes[start..i])
+                    .unwrap_or("0")
+                    .parse::<usize>()
+                    && let Some(m) = caps.get(idx)
+                {
+                    let s = m.start().min(haystack.len());
+                    let e = m.end().min(haystack.len()).max(s);
+                    if haystack.is_char_boundary(s) && haystack.is_char_boundary(e) {
+                        out.push_str(&haystack[s..e]);
+                    }
+                }
+                continue;
+            }
+            if next == b'{' {
+                let save = i;
+                i += 2;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > start && i < bytes.len() && bytes[i] == b'}' {
+                    let idx = std::str::from_utf8(&bytes[start..i])
+                        .unwrap_or("0")
+                        .parse::<usize>()
+                        .unwrap_or(0);
+                    i += 1;
+                    if let Some(m) = caps.get(idx) {
+                        let s = m.start().min(haystack.len());
+                        let e = m.end().min(haystack.len()).max(s);
+                        if haystack.is_char_boundary(s) && haystack.is_char_boundary(e) {
+                            out.push_str(&haystack[s..e]);
+                        }
+                    }
+                    continue;
+                }
+                i = save;
+            }
+        }
+        let rest = std::str::from_utf8(&bytes[i..]).unwrap_or("");
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 fn build_folded_mapping(
