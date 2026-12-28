@@ -370,7 +370,7 @@ fn s2_lsp_ui_inlay_hints_semantic_tokens_problems_peek_hierarchy_and_workspace_s
     assert_eq!(
         problems.activate_visible_row(0),
         ProblemsAction::JumpToDiagnostic {
-            path: file.clone(),
+            path: lumen_core::normalize_path(&file),
             line: 1,
             col: 8,
         }
@@ -575,15 +575,16 @@ fn s3_breadcrumbs_sticky_scroll_outline_tabs_bookmarks_rulers_zen_and_no_minimap
 
     // Bookmarks, Column Rulers, Zen Mode.
     let mut bookmarks = BookmarkStore::new();
+    let norm_file_a = lumen_core::normalize_path(&file_a);
     assert!(bookmarks.toggle(&file_a, 6));
     assert!(bookmarks.toggle(&file_a, 2));
     assert_eq!(
         bookmarks.next_bookmark(Some(&file_a), 0),
-        Some((file_a.clone(), 2))
+        Some((norm_file_a.clone(), 2))
     );
     assert_eq!(
         bookmarks.prev_bookmark(Some(&file_a), 3),
-        Some((file_a.clone(), 2))
+        Some((norm_file_a, 2))
     );
 
     let rulers = compute_column_ruler_rects(

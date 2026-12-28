@@ -25,7 +25,7 @@ use lumen_core::symbols_fallback::{
 use lumen_core::{
     BufferManager, Document, Language, PaneState, SavedLayout, SavedPane, Selection, SessionState,
     builtin_commands, default_config_toml, default_keybindings_toml, load_session_from_path,
-    save_session_to_path,
+    normalize_path, save_session_to_path,
 };
 use ropey::Rope;
 
@@ -865,15 +865,17 @@ fn bookmark_line_shifts_clamping_renames_and_edge_cycling() {
 
     // Cycling from non-bookmarked file and None path.
     store.add(&c, 4);
-    assert_eq!(store.next_bookmark(None, 0), Some((b.clone(), 1)));
-    assert_eq!(store.prev_bookmark(None, 0), Some((c.clone(), 4)));
+    let b_norm = normalize_path(&b);
+    let c_norm = normalize_path(&c);
+    assert_eq!(store.next_bookmark(None, 0), Some((b_norm.clone(), 1)));
+    assert_eq!(store.prev_bookmark(None, 0), Some((c_norm.clone(), 4)));
     assert_eq!(
         store.next_bookmark(Some(Path::new("/tmp/ws/ba.rs")), 0),
-        Some((c.clone(), 4))
+        Some((c_norm, 4))
     );
     assert_eq!(
         store.prev_bookmark(Some(Path::new("/tmp/ws/ba.rs")), 0),
-        Some((b.clone(), 10))
+        Some((b_norm, 10))
     );
 
     // clamp_to_line_count(_, 0) clears bookmarks for file.

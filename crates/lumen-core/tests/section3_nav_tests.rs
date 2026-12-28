@@ -72,29 +72,25 @@ fn bookmark_store_toggle_shift_and_workspace_cycling() {
     assert_eq!(store.bookmarks_for(&file_a), &[3, 17]);
 
     // Multi-file cycling.
+    let norm_a = lumen_core::normalize_path(&file_a);
+    let norm_b = lumen_core::normalize_path(&file_b);
     store.add(&file_b, 10);
     store.add(&file_b, 20);
     assert_eq!(store.total_count(), 4);
     assert_eq!(
         store.next_bookmark(Some(&file_a), 3),
-        Some((file_a.clone(), 17))
+        Some((norm_a.clone(), 17))
     );
     assert_eq!(
         store.next_bookmark(Some(&file_a), 17),
-        Some((file_b.clone(), 10))
+        Some((norm_b.clone(), 10))
     );
     assert_eq!(
         store.next_bookmark(Some(&file_b), 20),
-        Some((file_a.clone(), 3))
+        Some((norm_a.clone(), 3))
     );
-    assert_eq!(
-        store.prev_bookmark(Some(&file_b), 10),
-        Some((file_a.clone(), 17))
-    );
-    assert_eq!(
-        store.prev_bookmark(Some(&file_a), 3),
-        Some((file_b.clone(), 20))
-    );
+    assert_eq!(store.prev_bookmark(Some(&file_b), 10), Some((norm_a, 17)));
+    assert_eq!(store.prev_bookmark(Some(&file_a), 3), Some((norm_b, 20)));
 
     // Clamp & clear.
     store.clamp_to_line_count(&file_b, 15);
@@ -333,7 +329,7 @@ fn session_persists_pinned_tabs_and_bookmarks_with_legacy_v1_compat() {
     assert_eq!(
         loaded.bookmarks[0],
         SavedFileBookmarks {
-            path: file_a.clone(),
+            path: lumen_core::normalize_path(&file_a),
             lines: vec![4, 12],
         }
     );

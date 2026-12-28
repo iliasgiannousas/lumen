@@ -128,7 +128,7 @@ fn s5_file_ops_overwrite_symlink_and_move_guards() {
     // Duplicate & remap_open_buffers preserve component boundaries.
     let pkg2 = root.join("pkg_extra_other");
     fs::create_dir_all(&pkg2).unwrap();
-    let in_moved = moved_pkg.join("sub/mod.txt");
+    let in_moved = moved_pkg.join("sub").join("mod.txt");
     let in_other = pkg2.join("stay.txt");
     fs::write(&in_moved, "fn m() {}\n").unwrap();
     fs::write(&in_other, "stay\n").unwrap();
@@ -143,7 +143,7 @@ fn s5_file_ops_overwrite_symlink_and_move_guards() {
     assert_eq!(remapped.len(), 1);
     assert_eq!(
         buffers.get(id_moved).unwrap().path(),
-        Some(renamed_dir.join("sub/mod.txt").as_path())
+        Some(renamed_dir.join("sub").join("mod.txt").as_path())
     );
     assert!(buffers.get(id_moved).unwrap().is_dirty());
     assert_eq!(
@@ -421,17 +421,16 @@ fn s5_recent_workspaces_corrupt_json_recovery_and_dedup() {
     // Partial/dirty valid JSON: empty path skipped, empty name inferred, duplicates merged.
     let ws1 = dir.path.join("alpha");
     fs::create_dir_all(&ws1).unwrap();
+    let ws1_json = ws1.display().to_string().replace('\\', "\\\\");
     let dirty_json = format!(
         r#"{{
             "version": 99,
             "entries": [
                 {{"path": "", "name": "skip", "pinned": false, "last_opened_unix_ms": 10}},
-                {{"path": "{}", "name": "", "pinned": false, "last_opened_unix_ms": 100}},
-                {{"path": "{}/.", "name": "alpha", "pinned": true, "last_opened_unix_ms": 250}}
+                {{"path": "{ws1_json}", "name": "", "pinned": false, "last_opened_unix_ms": 100}},
+                {{"path": "{ws1_json}/.", "name": "alpha", "pinned": true, "last_opened_unix_ms": 250}}
             ]
-        }}"#,
-        ws1.display(),
-        ws1.display()
+        }}"#
     );
     fs::write(&store_path, dirty_json).unwrap();
     let (recovered, warn) = RecentWorkspacesStore::load_from_path(&store_path);
