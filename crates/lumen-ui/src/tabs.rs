@@ -14,6 +14,14 @@ pub const SPLIT_BADGE_PAD_X_LOGICAL: f32 = 8.0;
 pub const TAB_CLOSE_BTN_W_LOGICAL: f32 = 16.0;
 pub const TAB_PIN_BADGE_W_LOGICAL: f32 = 14.0;
 pub const TAB_ICON_BADGE_W_LOGICAL: f32 = 22.0;
+pub const TAB_ICON_GAP_LOGICAL: f32 = 6.0;
+
+fn tab_icon_badge_width_logical(tag: &str) -> f32 {
+    let chars = tag.chars().count().max(1) as f32;
+    (chars * MONO_CELL_WIDTH_LOGICAL)
+        .ceil()
+        .max(TAB_ICON_BADGE_W_LOGICAL)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitBadgeLayout {
@@ -354,20 +362,33 @@ impl TabBarLayout {
         }
 
         let bar_w_logical = bw / scale;
-        let preferred_widths: Vec<f32> = tabs
+        let icons: Vec<Option<FileIconSpec>> = tabs
             .iter()
             .map(|tab| {
+                if show_icons {
+                    let icon_path = tab
+                        .path
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new(&tab.info.file_name));
+                    Some(file_icon_for_path(icon_path, false))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let preferred_widths: Vec<f32> = tabs
+            .iter()
+            .zip(icons.iter())
+            .map(|(tab, icon)| {
                 let dirty_cells = if tab.info.is_dirty { 2.0 } else { 0.0 };
                 let chars = tab.info.file_name.chars().count() as f32;
                 let extra_badges = if tab.is_pinned {
                     TAB_PIN_BADGE_W_LOGICAL
                 } else {
                     TAB_CLOSE_BTN_W_LOGICAL
-                } + if show_icons {
-                    TAB_ICON_BADGE_W_LOGICAL
-                } else {
-                    0.0
-                };
+                } + icon.map_or(0.0, |spec| {
+                    tab_icon_badge_width_logical(spec.tag) + TAB_ICON_GAP_LOGICAL
+                });
                 let w = (chars + dirty_cells) * MONO_CELL_WIDTH_LOGICAL
                     + 2.0 * TAB_PAD_X_LOGICAL
                     + extra_badges;
@@ -428,7 +449,7 @@ impl TabBarLayout {
         let text_top_px = by + ((bh - LINE_HEIGHT_LOGICAL * scale) * 0.5).max(0.0);
         let cell_w_px = MONO_CELL_WIDTH_LOGICAL * scale;
         let pin_w_px = (TAB_PIN_BADGE_W_LOGICAL * scale).round();
-        let icon_w_px = (TAB_ICON_BADGE_W_LOGICAL * scale).round();
+        let icon_gap_px = (TAB_ICON_GAP_LOGICAL * scale).round();
         let close_w_px = (TAB_CLOSE_BTN_W_LOGICAL * scale).round();
 
         let mut items = Vec::with_capacity(widths_logical.len());
@@ -464,20 +485,16 @@ impl TabBarLayout {
                 None
             };
 
-            let icon = if show_icons {
-                let icon_path = tab
-                    .path
-                    .as_deref()
-                    .unwrap_or_else(|| Path::new(&tab.info.file_name));
-                Some(file_icon_for_path(icon_path, false))
-            } else {
-                None
-            };
-            let icon_rect_px = if icon.is_some() && (content_right_px - content_left_px) > icon_w_px
-            {
-                let r = [content_left_px, by, icon_w_px, bh];
-                content_left_px += icon_w_px;
-                Some(r)
+            let icon = icons[start_idx + offset];
+            let icon_rect_px = if let Some(spec) = icon {
+                let icon_w_px = (tab_icon_badge_width_logical(spec.tag) * scale).round();
+                if (content_right_px - content_left_px) > icon_w_px + icon_gap_px {
+                    let r = [content_left_px, by, icon_w_px, bh];
+                    content_left_px += icon_w_px + icon_gap_px;
+                    Some(r)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -792,5 +809,58 @@ mod tests {
             split_badge_partition([0.0, 0.0, 12.0, 28.0], Some(1), 1.0);
         assert!(narrow_badge.is_none());
         assert_eq!(narrow_rect, [0.0, 0.0, 12.0, 28.0]);
+    }
+
+    #[test]
+    fn tab_icon_badge_fits_tag_and_leaves_gap_before_text() {
+        let tabs = vec![
+            TabMeta {
+                info: make_tab(0, "config.ini", false, true),
+                path: Some(std::path::PathBuf::from("/tmp/config.ini")),
+                is_pinned: false,
+                is_preview: true,
+            },
+            TabMeta {
+                info: make_tab(1, "App.tsx", false, false),
+                path: Some(std::path::PathBuf::from("/tmp/App.tsx")),
+                is_pinned: false,
+                is_preview: false,
+            },
+            TabMeta {
+                info: make_tab(2, "main.rs", false, false),
+                path: Some(std::path::PathBuf::from("/tmp/main.rs")),
+                is_pinned: false,
+                is_preview: false,
+            },
+        ];
+
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let layout = TabBarLayout::compute_meta(&tabs, 1280.0 * scale, scale, true);
+            assert_eq!(layout.items.len(), 3);
+            for item in &layout.items {
+                let icon = item.icon.expect("icon spec present");
+                let ir = item.icon_rect_px.expect("icon rect present");
+                let min_tag_w_px =
+                    icon.tag.chars().count() as f32 * MONO_CELL_WIDTH_LOGICAL * scale;
+                assert!(
+                    ir[2] + 0.5 >= min_tag_w_px,
+                    "icon badge width {} too narrow for '{}' ({}px) at scale {}",
+                    ir[2],
+                    icon.tag,
+                    min_tag_w_px,
+                    scale
+                );
+                let icon_right_px = ir[0] + ir[2];
+                let expected_gap_px = (TAB_ICON_GAP_LOGICAL * scale).round();
+                assert!(
+                    item.text_origin_px[0] >= icon_right_px + expected_gap_px - 0.5,
+                    "tab '{}' text {} overlaps icon right {} at scale {}",
+                    item.truncated_name,
+                    item.text_origin_px[0],
+                    icon_right_px,
+                    scale
+                );
+            }
+        }
     }
 }

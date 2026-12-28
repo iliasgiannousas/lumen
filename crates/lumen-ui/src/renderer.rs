@@ -4952,7 +4952,10 @@ impl GpuRenderer {
                 if let Some(icon) = item.icon {
                     let icon_color = icon_role_color(icon.color_role, resolved_theme);
                     let ibuf = &mut pb.tab_icon_buffers[idx];
-                    ibuf.set_size(Some(24.0), Some(LINE_HEIGHT_LOGICAL));
+                    let icon_logical_w = item
+                        .icon_rect_px
+                        .map_or(24.0, |ir| (ir[2] / scale).max(1.0));
+                    ibuf.set_size(Some(icon_logical_w), Some(LINE_HEIGHT_LOGICAL));
                     ibuf.set_text(
                         icon.tag,
                         &Attrs::new()

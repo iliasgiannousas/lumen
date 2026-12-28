@@ -81,16 +81,20 @@ impl WatcherInner {
             .retain(|_, entry| now.duration_since(entry.recorded_at) <= SELF_WRITE_TTL);
     }
 
-    fn poll_once(&mut self) -> Vec<FileWatchEvent> {
+    fn poll_once(&mut self, stop_flag: Option<&AtomicBool>) -> Vec<FileWatchEvent> {
         if !self.enabled {
             return Vec::new();
         }
+        let stopped = || stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire));
         let now = Instant::now();
         self.prune_expired_self_writes(now);
 
         let mut events = Vec::new();
 
         for (norm_path, entry) in &mut self.watched_files {
+            if stopped() {
+                return events;
+            }
             match FileStatSnapshot::read(&entry.path) {
                 Ok(curr_stat) => {
                     let changed = match entry.last_stat {
@@ -141,7 +145,12 @@ impl WatcherInner {
         }
 
         for (root, prev_sig) in &mut self.workspace_roots {
-            let curr_sig = scan_workspace_tree_signature(root);
+            if stopped() {
+                return events;
+            }
+            let Some(curr_sig) = scan_workspace_tree_signature(root, stop_flag) else {
+                return events;
+            };
             if curr_sig != *prev_sig {
                 *prev_sig = curr_sig;
                 events.push(FileWatchEvent::WorkspaceTreeChanged(root.clone()));
@@ -207,7 +216,7 @@ impl FileWatcher {
                             Ok(g) => g,
                             Err(poisoned) => poisoned.into_inner(),
                         };
-                        guard.poll_once()
+                        guard.poll_once(Some(&stop_bg))
                     };
                     for ev in events {
                         callback(ev);
@@ -314,7 +323,10 @@ impl FileWatcher {
     }
 
     pub fn watch_workspace_root(&self, root: &Path) {
-        let sig = scan_workspace_tree_signature(root);
+        let sig = scan_workspace_tree_signature(root, None).unwrap_or(WorkspaceTreeSignature {
+            entry_count: 0,
+            tree_hash: 0,
+        });
         if let Ok(mut guard) = self.inner.lock() {
             guard.workspace_roots.insert(root.to_path_buf(), sig);
         }
@@ -329,10 +341,12 @@ impl FileWatcher {
             .unwrap_or_default();
 
         for root in roots {
-            let sig = existing_sigs
-                .get(root)
-                .copied()
-                .unwrap_or_else(|| scan_workspace_tree_signature(root));
+            let sig = existing_sigs.get(root).copied().unwrap_or_else(|| {
+                scan_workspace_tree_signature(root, None).unwrap_or(WorkspaceTreeSignature {
+                    entry_count: 0,
+                    tree_hash: 0,
+                })
+            });
             next.insert(root.clone(), sig);
         }
 
@@ -404,8 +418,8 @@ impl FileWatcher {
 
     pub fn poll_once(&self) -> Vec<FileWatchEvent> {
         match self.inner.lock() {
-            Ok(mut guard) => guard.poll_once(),
-            Err(poisoned) => poisoned.into_inner().poll_once(),
+            Ok(mut guard) => guard.poll_once(Some(&self.stop_flag)),
+            Err(poisoned) => poisoned.into_inner().poll_once(Some(&self.stop_flag)),
         }
     }
 
@@ -432,23 +446,33 @@ impl Drop for FileWatcher {
     }
 }
 
-fn scan_workspace_tree_signature(root: &Path) -> WorkspaceTreeSignature {
+fn scan_workspace_tree_signature(
+    root: &Path,
+    stop_flag: Option<&AtomicBool>,
+) -> Option<WorkspaceTreeSignature> {
     if !root.is_dir() {
-        return WorkspaceTreeSignature {
+        return Some(WorkspaceTreeSignature {
             entry_count: 0,
             tree_hash: 0,
-        };
+        });
     }
 
+    let stopped = || stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire));
     let mut stack = vec![root.to_path_buf()];
     let mut entry_count = 0usize;
     let mut xor_hash = 0u64;
 
     while let Some(dir) = stack.pop() {
+        if stopped() {
+            return None;
+        }
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
         for entry_res in read_dir {
+            if stopped() {
+                return None;
+            }
             if entry_count >= MAX_TREE_SCAN_ENTRIES {
                 break;
             }
@@ -481,8 +505,20 @@ fn scan_workspace_tree_signature(root: &Path) -> WorkspaceTreeSignature {
         }
     }
 
-    WorkspaceTreeSignature {
+    Some(WorkspaceTreeSignature {
         entry_count,
         tree_hash: xor_hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_scan_aborts_when_stop_flag_is_set() {
+        let stop = AtomicBool::new(true);
+        let sig = scan_workspace_tree_signature(Path::new("."), Some(&stop));
+        assert!(sig.is_none());
     }
 }

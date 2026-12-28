@@ -17980,6 +17980,9 @@ impl AppWindow {
 
     fn shutdown_all_resources(&mut self) {
         self.save_session_if_enabled();
+        // Drop the GPU renderer and OS window first so the window closes immediately
+        // instead of appearing unresponsive while background workers shut down.
+        self.renderer.take();
         self.shutdown_terminal();
         for kind in self.workspace_panes.values_mut() {
             if let WorkspacePaneKind::Terminal(pane) = kind {

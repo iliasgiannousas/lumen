@@ -1127,6 +1127,7 @@ struct WorkerRequest {
 
 pub struct GitWorker {
     tx: Option<Sender<WorkerRequest>>,
+    done_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
     join_handle: Option<JoinHandle<()>>,
     next_id: AtomicU64,
 }
@@ -1140,6 +1141,7 @@ impl Default for GitWorker {
 impl GitWorker {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<WorkerRequest>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let join_handle = std::thread::Builder::new()
             .name("lumen-git-scm".to_string())
             .spawn(move || {
@@ -1147,10 +1149,12 @@ impl GitWorker {
                     let result = execute_git_task(req.task);
                     (req.on_done)(req.id, result);
                 }
+                let _ = done_tx.send(());
             })
             .ok();
         Self {
             tx: Some(tx),
+            done_rx: std::sync::Mutex::new(Some(done_rx)),
             join_handle,
             next_id: AtomicU64::new(1),
         }
@@ -1175,7 +1179,18 @@ impl GitWorker {
 impl Drop for GitWorker {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.join_handle.take() {
+        let done_rx = self.done_rx.lock().ok().and_then(|mut g| g.take());
+        if let Some(done_rx) = done_rx {
+            if done_rx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_ok()
+                && let Some(handle) = self.join_handle.take()
+            {
+                let _ = handle.join();
+            } else {
+                self.join_handle.take();
+            }
+        } else if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
     }
