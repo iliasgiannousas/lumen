@@ -2160,7 +2160,7 @@ impl GpuRenderer {
                 .map(|sb| sb.track_rect_px)
                 .or_else(|| EditorScrollbarLayout::track_rect(v_editor_rect, scale))
             {
-                let [ex, ey, _ew, eh] = v_editor_rect;
+                let [ex, ey, ew, eh] = v_editor_rect;
                 let border_w = (1.0 * scale).round().max(1.0);
                 let sep_x = (track_rect[0] - (2.0 * scale).round()).max(ex);
                 let track_color = ThemeColor::rgba(
@@ -2177,6 +2177,10 @@ impl GpuRenderer {
                     200,
                 )
                 .to_gpu_rgba(self.surface_is_srgb);
+                quads.push(QuadInstance::new(
+                    [sep_x, ey, (ex + ew - sep_x).max(0.0), eh],
+                    canvas_bg_color,
+                ));
                 quads.push(QuadInstance::new([sep_x, ey, border_w, eh], sep_color));
                 quads.push(QuadInstance::new(track_rect, track_color));
 
@@ -2219,7 +2223,7 @@ impl GpuRenderer {
 
             // Horizontal code editor scrollbar when content overflows horizontally.
             if let Some(hsb) = editor_hsb_layout {
-                let [ex, ey, ew, _eh] = pane_rect.editor;
+                let [ex, ey, ew, eh] = pane_rect.editor;
                 let border_h = (1.0 * scale).round().max(1.0);
                 let sep_y = (hsb.track_rect_px[1] - (2.0 * scale).round()).max(ey);
                 let track_color = ThemeColor::rgba(
@@ -2236,6 +2240,10 @@ impl GpuRenderer {
                     200,
                 )
                 .to_gpu_rgba(self.surface_is_srgb);
+                quads.push(QuadInstance::new(
+                    [ex, sep_y, ew, (ey + eh - sep_y).max(0.0)],
+                    canvas_bg_color,
+                ));
                 quads.push(QuadInstance::new([ex, sep_y, ew, border_h], sep_color));
                 quads.push(QuadInstance::new(hsb.track_rect_px, track_color));
 
@@ -3162,12 +3170,19 @@ impl GpuRenderer {
             let is_focused_pane =
                 panes[pane_idx].is_active_pane && focus_target == FocusTarget::Editor;
 
-            let pane_bounds_top = pane_rect.editor_top_y_px.round() as i32;
-            let pane_bounds_bottom =
-                (pane_rect.editor_bottom_y_px.round() as i32).max(pane_bounds_top);
-            let canvas_left_b = pane_rect.editor[0].round() as i32;
-            let canvas_right_b =
-                ((pane_rect.editor[0] + pane_rect.editor[2]).round() as i32).max(canvas_left_b);
+            let has_hscrollbar = EditorHScrollbarLayout::compute(
+                pane_rect.editor,
+                panes[pane_idx].scroll_x,
+                panes[pane_idx].max_scroll_x_logical,
+                scale,
+            )
+            .is_some();
+            let [
+                canvas_left_b,
+                pane_bounds_top,
+                canvas_right_b,
+                pane_bounds_bottom,
+            ] = editor_view::editor_text_clip_bounds_px(pane_rect.editor, has_hscrollbar, scale);
 
             if metrics.show_line_numbers && pane_rect.gutter_w_px > 0.0 {
                 let gutter_left_px = pane_rect.gutter[0] + GUTTER_PAD_X_LOGICAL * scale;

@@ -189,6 +189,37 @@ pub fn max_scroll_x_logical_for_pane(
     (content_w_logical - viewport_w_logical).max(0.0)
 }
 
+pub fn editor_text_clip_bounds_px(
+    editor_rect_px: [f32; 4],
+    has_hscrollbar: bool,
+    scale_factor: f32,
+) -> [i32; 4] {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.1, 16.0)
+    } else {
+        1.0
+    };
+    let [ex, ey, ew, eh] = editor_rect_px;
+    let left = ex.round() as i32;
+    let top = ey.round() as i32;
+    let right_raw =
+        if let Some(track_rect) = EditorScrollbarLayout::track_rect(editor_rect_px, scale) {
+            (track_rect[0] - (2.0 * scale).round()).max(ex)
+        } else {
+            ex + ew
+        };
+    let bottom_raw = if has_hscrollbar
+        && let Some(h_track) = EditorHScrollbarLayout::track_rect(editor_rect_px, scale)
+    {
+        (h_track[1] - (2.0 * scale).round()).max(ey)
+    } else {
+        ey + eh
+    };
+    let right = (right_raw.round() as i32).max(left);
+    let bottom = (bottom_raw.round() as i32).max(top);
+    [left, top, right, bottom]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditorScrollbarLayout {
     pub track_rect_px: [f32; 4],
@@ -3090,5 +3121,14 @@ mod tests {
                 .abs()
                 < 1e-3
         );
+
+        let no_hsb_bounds = editor_text_clip_bounds_px(editor, false, 1.0);
+        let with_hsb_bounds = editor_text_clip_bounds_px(editor, true, 1.0);
+        let v_track = EditorScrollbarLayout::track_rect(editor, 1.0).unwrap();
+        let h_track = EditorHScrollbarLayout::track_rect(editor, 1.0).unwrap();
+        assert_eq!(no_hsb_bounds[2], (v_track[0] - 2.0).round() as i32);
+        assert_eq!(no_hsb_bounds[3], (editor[1] + editor[3]).round() as i32);
+        assert_eq!(with_hsb_bounds[2], (v_track[0] - 2.0).round() as i32);
+        assert_eq!(with_hsb_bounds[3], (h_track[1] - 2.0).round() as i32);
     }
 }
