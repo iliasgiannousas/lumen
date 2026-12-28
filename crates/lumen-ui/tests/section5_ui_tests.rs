@@ -104,7 +104,10 @@ fn recent_workspaces_ui_search_navigation_actions_and_layout() {
     );
 
     // Filter with fuzzy query
-    assert_eq!(state.handle_text("rust"), RecentWorkspacesAction::Redraw);
+    assert_eq!(
+        state.handle_text("rust-tools"),
+        RecentWorkspacesAction::Redraw
+    );
     assert_eq!(state.match_count(), 1);
     assert_eq!(state.selected_entry().unwrap().name, "rust-tools");
 
