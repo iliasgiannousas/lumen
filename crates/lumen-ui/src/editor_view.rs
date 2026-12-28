@@ -220,6 +220,66 @@ pub fn editor_text_clip_bounds_px(
     [left, top, right, bottom]
 }
 
+pub const DRAG_AUTOSCROLL_INTERVAL_MS: u64 = 16;
+
+/// Computes the `(dx_logical, dy_logical)` auto-scroll step for one tick while
+/// dragging a selection at `(x_px, y_px)` relative to `editor_rect_px`.
+/// Returns `(0.0, 0.0)` when the cursor is inside the pane bounds.
+pub fn compute_drag_auto_scroll_delta(
+    editor_rect_px: [f32; 4],
+    x_px: f32,
+    y_px: f32,
+    scale_factor: f32,
+    line_height_logical: f32,
+) -> (f32, f32) {
+    let [ex, ey, ew, eh] = editor_rect_px;
+    if !ex.is_finite()
+        || !ey.is_finite()
+        || !ew.is_finite()
+        || !eh.is_finite()
+        || !x_px.is_finite()
+        || !y_px.is_finite()
+        || ew <= 0.0
+        || eh <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.1, 16.0)
+    } else {
+        1.0
+    };
+    let lh = if line_height_logical.is_finite() && line_height_logical > 0.0 {
+        line_height_logical
+    } else {
+        LINE_HEIGHT_LOGICAL
+    };
+    let right = ex + ew;
+    let bottom = ey + eh;
+
+    let dy = if y_px < ey {
+        let dist = (ey - y_px) / scale;
+        -lh * (0.35 + (dist / 60.0).min(2.65))
+    } else if y_px > bottom {
+        let dist = (y_px - bottom) / scale;
+        lh * (0.35 + (dist / 60.0).min(2.65))
+    } else {
+        0.0
+    };
+
+    let dx = if x_px < ex {
+        let dist = (ex - x_px) / scale;
+        -(14.0 + (dist / 3.0).min(48.0))
+    } else if x_px > right {
+        let dist = (x_px - right) / scale;
+        14.0 + (dist / 3.0).min(48.0)
+    } else {
+        0.0
+    };
+
+    (dx, dy)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditorScrollbarLayout {
     pub track_rect_px: [f32; 4],
@@ -3130,5 +3190,47 @@ mod tests {
         assert_eq!(no_hsb_bounds[3], (editor[1] + editor[3]).round() as i32);
         assert_eq!(with_hsb_bounds[2], (v_track[0] - 2.0).round() as i32);
         assert_eq!(with_hsb_bounds[3], (h_track[1] - 2.0).round() as i32);
+    }
+
+    #[test]
+    fn drag_auto_scroll_delta_direction_speed_and_bounds() {
+        let rect = [100.0, 50.0, 400.0, 300.0];
+        assert_eq!(
+            compute_drag_auto_scroll_delta(rect, 200.0, 150.0, 1.0, 20.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            compute_drag_auto_scroll_delta(rect, 100.0, 50.0, 1.0, 20.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            compute_drag_auto_scroll_delta(rect, 500.0, 350.0, 1.0, 20.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            compute_drag_auto_scroll_delta(rect, f32::NAN, 10.0, 1.0, 20.0),
+            (0.0, 0.0)
+        );
+
+        let (dx_up, dy_up) = compute_drag_auto_scroll_delta(rect, 200.0, 40.0, 1.0, 20.0);
+        assert_eq!(dx_up, 0.0);
+        assert!(dy_up < 0.0);
+
+        let (_, dy_up_far) = compute_drag_auto_scroll_delta(rect, 200.0, -100.0, 1.0, 20.0);
+        assert!(dy_up_far < dy_up);
+
+        let (dx_down, dy_down) = compute_drag_auto_scroll_delta(rect, 200.0, 360.0, 1.0, 20.0);
+        assert_eq!(dx_down, 0.0);
+        assert!(dy_down > 0.0);
+        assert!((dy_down + dy_up).abs() < 1e-4);
+
+        let (dx_left, dy_left) = compute_drag_auto_scroll_delta(rect, 80.0, 150.0, 1.0, 20.0);
+        assert!(dx_left < 0.0);
+        assert_eq!(dy_left, 0.0);
+
+        let (dx_right, dy_right) = compute_drag_auto_scroll_delta(rect, 520.0, 150.0, 1.0, 20.0);
+        assert!(dx_right > 0.0);
+        assert_eq!(dy_right, 0.0);
+        assert!((dx_left + dx_right).abs() < 1e-4);
     }
 }

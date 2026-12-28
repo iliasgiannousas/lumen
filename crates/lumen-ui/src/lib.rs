@@ -28,15 +28,15 @@ pub use confirm_modal::{
 };
 pub use drag_overlay::{DragOverlayLayout, DragOverlayState};
 pub use editor_view::{
-    ChooserLayout, EditorHScrollbarLayout, EditorScrollbarLayout, EditorView, FocusTarget,
-    LayoutMetrics, OccurrenceHighlight, PaneRect, SelectionLineSegment, SplitDividerMetrics,
-    compute_highlight_rect_px, compute_highlight_rect_px_in_pane,
-    compute_highlight_rect_px_in_pane_scrolled, compute_selection_line_segments,
-    compute_selection_line_segments_for_range, compute_selection_occurrence_highlights,
-    compute_underline_rect_px, compute_underline_rect_px_in_pane,
-    compute_underline_rect_px_in_pane_scrolled, editor_text_clip_bounds_px, format_diff_summary,
-    format_status_bar_with_git_diff, max_scroll_x_logical_for_pane, virtual_text_fits_pane,
-    virtual_text_fits_viewport,
+    ChooserLayout, DRAG_AUTOSCROLL_INTERVAL_MS, EditorHScrollbarLayout, EditorScrollbarLayout,
+    EditorView, FocusTarget, LayoutMetrics, OccurrenceHighlight, PaneRect, SelectionLineSegment,
+    SplitDividerMetrics, compute_drag_auto_scroll_delta, compute_highlight_rect_px,
+    compute_highlight_rect_px_in_pane, compute_highlight_rect_px_in_pane_scrolled,
+    compute_selection_line_segments, compute_selection_line_segments_for_range,
+    compute_selection_occurrence_highlights, compute_underline_rect_px,
+    compute_underline_rect_px_in_pane, compute_underline_rect_px_in_pane_scrolled,
+    editor_text_clip_bounds_px, format_diff_summary, format_status_bar_with_git_diff,
+    max_scroll_x_logical_for_pane, virtual_text_fits_pane, virtual_text_fits_viewport,
 };
 pub use hover_tooltip::{
     HoverDiagnosticHeader, HoverDisplayLine, HoverInlineStyle, HoverLineSpan, HoverTooltipLayout,

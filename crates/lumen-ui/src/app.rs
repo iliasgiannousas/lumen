@@ -28,8 +28,9 @@ use lumen_ui::completion_popup::{CompletionPopupLayout, CompletionPopupState};
 use lumen_ui::confirm_modal::{ConfirmModalState, PendingConfirmAction};
 use lumen_ui::drag_overlay::DragOverlayState;
 use lumen_ui::editor_view::{
-    ChooserLayout, EditorHScrollbarLayout, EditorScrollbarLayout, EditorView, FocusTarget,
-    LayoutMetrics, LspStatus, PaneRect, TOP_PAD_LOGICAL, max_scroll_x_logical_for_pane,
+    ChooserLayout, DRAG_AUTOSCROLL_INTERVAL_MS, EditorHScrollbarLayout, EditorScrollbarLayout,
+    EditorView, FocusTarget, LayoutMetrics, LspStatus, PaneRect, TOP_PAD_LOGICAL,
+    compute_drag_auto_scroll_delta, editor_text_clip_bounds_px, max_scroll_x_logical_for_pane,
 };
 use lumen_ui::hover_tooltip::{HoverDiagnosticHeader, HoverTooltipLayout, HoverTooltipState};
 use lumen_ui::palette::{PaletteAction, PaletteMode, PaletteState};
@@ -109,6 +110,7 @@ pub enum LumenEvent {
         line: usize,
         col: usize,
     },
+    DragScrollTick,
     ProjectSearchProgress {
         generation: u64,
         groups: Vec<FileSearchGroup>,
@@ -368,6 +370,10 @@ enum UiDebounceMsg {
     },
     CancelHover,
     CancelCompletion,
+    ScheduleDragScroll {
+        delay_ms: u64,
+    },
+    CancelDragScroll,
 }
 
 fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg> {
@@ -377,6 +383,7 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
         .spawn(move || {
             let mut pending_hover: Option<(Instant, LumenEvent)> = None;
             let mut pending_completion: Option<(Instant, LumenEvent)> = None;
+            let mut pending_drag_scroll: Option<Instant> = None;
             loop {
                 let now = Instant::now();
                 if pending_hover
@@ -393,13 +400,28 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                 {
                     sink.send(ev);
                 }
+                if pending_drag_scroll
+                    .as_ref()
+                    .is_some_and(|deadline| *deadline <= now)
+                {
+                    pending_drag_scroll = None;
+                    sink.send(LumenEvent::DragScrollTick);
+                }
 
-                let next_deadline = match (&pending_hover, &pending_completion) {
-                    (Some((a, _)), Some((b, _))) => Some((*a).min(*b)),
-                    (Some((a, _)), None) => Some(*a),
-                    (None, Some((b, _))) => Some(*b),
-                    (None, None) => None,
-                };
+                let mut next_deadline: Option<Instant> = None;
+                for d in [
+                    pending_hover.as_ref().map(|(t, _)| *t),
+                    pending_completion.as_ref().map(|(t, _)| *t),
+                    pending_drag_scroll,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    next_deadline = Some(match next_deadline {
+                        Some(cur) => cur.min(d),
+                        None => d,
+                    });
+                }
 
                 let msg = match next_deadline {
                     None => match rx.recv() {
@@ -467,6 +489,11 @@ fn spawn_ui_debounce_worker(sink: SearchEventSink) -> mpsc::Sender<UiDebounceMsg
                     }
                     UiDebounceMsg::CancelHover => pending_hover = None,
                     UiDebounceMsg::CancelCompletion => pending_completion = None,
+                    UiDebounceMsg::ScheduleDragScroll { delay_ms } => {
+                        pending_drag_scroll =
+                            Some(Instant::now() + Duration::from_millis(delay_ms));
+                    }
+                    UiDebounceMsg::CancelDragScroll => pending_drag_scroll = None,
                 }
             }
         });
@@ -1056,6 +1083,7 @@ pub struct App {
     git_branch: Option<String>,
     cursor_pos_px: Option<(f64, f64)>,
     mouse_dragging: bool,
+    drag_scroll_active: bool,
     last_click_time: Option<Instant>,
     last_click_char: Option<usize>,
     last_click_pane: Option<usize>,
@@ -1349,6 +1377,7 @@ impl App {
             git_branch,
             cursor_pos_px: None,
             mouse_dragging: false,
+            drag_scroll_active: false,
             last_click_time: None,
             last_click_char: None,
             last_click_pane: None,
@@ -9419,20 +9448,13 @@ impl App {
             return false;
         }
         if self.mouse_dragging && !self.palette.is_open() {
-            let pane_rect = self.active_pane_rect();
-            let scroll_y = self.get_active_scroll_y();
-            let new_char = self.editor_view.pixel_to_char_index_in_pane(
-                &pane_rect,
-                scroll_y,
-                self.active_doc(),
-                x,
-                y,
-            );
-            if new_char != self.active_doc().cursor_char() {
-                self.active_doc_mut().set_cursor_char(new_char, true);
-                return true;
+            let (changed, needs_tick) = self.update_drag_selection_at(x, y, false);
+            if needs_tick {
+                self.schedule_drag_scroll_tick();
+            } else {
+                self.cancel_drag_scroll_tick();
             }
-            return false;
+            return changed;
         }
         if self.sidebar_resizing
             || self.terminal_resizing
@@ -10273,7 +10295,110 @@ impl App {
         }
         self.terminal_selecting = false;
         self.mouse_dragging = false;
+        self.cancel_drag_scroll_tick();
         redraw
+    }
+
+    fn schedule_drag_scroll_tick(&mut self) {
+        if self.drag_scroll_active {
+            return;
+        }
+        if let Some(tx) = &self.ui_debounce_tx {
+            let _ = tx.send(UiDebounceMsg::ScheduleDragScroll {
+                delay_ms: DRAG_AUTOSCROLL_INTERVAL_MS,
+            });
+            self.drag_scroll_active = true;
+        }
+    }
+
+    fn cancel_drag_scroll_tick(&mut self) {
+        if !self.drag_scroll_active {
+            return;
+        }
+        self.drag_scroll_active = false;
+        if let Some(tx) = &self.ui_debounce_tx {
+            let _ = tx.send(UiDebounceMsg::CancelDragScroll);
+        }
+    }
+
+    fn update_drag_selection_at(&mut self, x: f64, y: f64, step_scroll: bool) -> (bool, bool) {
+        let Some(pane_id) = self.active_code_pane_id() else {
+            return (false, false);
+        };
+        let pane_rect = self.active_pane_rect();
+        let scale = self.editor_view.scale_factor_f32().max(0.1);
+        let line_h = self.editor_view.line_height_logical();
+        let cell_w = self.editor_view.mono_cell_width_logical();
+
+        let cur_scroll_y = self.get_active_scroll_y();
+        let max_scroll_y = self.editor_view.max_scroll_logical_for_height(
+            self.editor_view.editor_height_logical_for_pane(&pane_rect),
+            self.active_doc().len_lines(),
+        );
+        let max_scroll_x = max_scroll_x_logical_for_pane(
+            self.active_doc(),
+            &pane_rect,
+            scale,
+            cell_w,
+            self.editor_view.word_wrap(),
+        );
+        let cur_scroll_x = self
+            .editor_scroll_x_by_pane
+            .get(&pane_id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, max_scroll_x);
+        let has_hscrollbar =
+            EditorHScrollbarLayout::compute(pane_rect.editor, cur_scroll_x, max_scroll_x, scale)
+                .is_some();
+        let [cl, ct, cr, cb] = editor_text_clip_bounds_px(pane_rect.editor, has_hscrollbar, scale);
+        let clip_rect = [
+            cl as f32,
+            ct as f32,
+            (cr - cl).max(0) as f32,
+            (cb - ct).max(0) as f32,
+        ];
+
+        let (dx, dy) = compute_drag_auto_scroll_delta(clip_rect, x as f32, y as f32, scale, line_h);
+        let next_scroll_y = if step_scroll && dy != 0.0 {
+            (cur_scroll_y + dy).clamp(0.0, max_scroll_y)
+        } else {
+            cur_scroll_y
+        };
+        let next_scroll_x = if step_scroll && dx != 0.0 {
+            (cur_scroll_x + dx).clamp(0.0, max_scroll_x)
+        } else {
+            cur_scroll_x
+        };
+
+        let scrolled_y = (next_scroll_y - cur_scroll_y).abs() > 0.01;
+        let scrolled_x = (next_scroll_x - cur_scroll_x).abs() > 0.01;
+        if scrolled_y {
+            self.set_active_scroll_y(next_scroll_y);
+        }
+        if scrolled_x {
+            self.editor_scroll_x_by_pane.insert(pane_id, next_scroll_x);
+        }
+
+        let new_char = self.editor_view.pixel_to_char_index_in_pane(
+            &pane_rect,
+            next_scroll_y,
+            self.active_doc(),
+            x + (next_scroll_x * scale) as f64,
+            y,
+        );
+        let sel_changed = new_char != self.active_doc().cursor_char();
+        if sel_changed {
+            self.active_doc_mut().set_cursor_char(new_char, true);
+        }
+
+        let can_scroll_y =
+            (dy < 0.0 && next_scroll_y > 0.0) || (dy > 0.0 && next_scroll_y < max_scroll_y);
+        let can_scroll_x =
+            (dx < 0.0 && next_scroll_x > 0.0) || (dx > 0.0 && next_scroll_x < max_scroll_x);
+        let needs_tick = (dy != 0.0 && can_scroll_y) || (dx != 0.0 && can_scroll_x);
+
+        (scrolled_y || scrolled_x || sel_changed, needs_tick)
     }
 
     fn terminal_wheel_lines(&mut self, delta: MouseScrollDelta, scale_factor: f32) -> isize {
@@ -11852,6 +11977,23 @@ impl ApplicationHandler<LumenEvent> for App {
                     );
                 }
             }
+            LumenEvent::DragScrollTick => {
+                self.drag_scroll_active = false;
+                if self.mouse_dragging
+                    && !self.palette.is_open()
+                    && self.confirm_modal.is_none()
+                    && self.path_input.is_none()
+                    && let Some((x, y)) = self.cursor_pos_px
+                {
+                    let (changed, needs_tick) = self.update_drag_selection_at(x, y, true);
+                    if needs_tick {
+                        self.schedule_drag_scroll_tick();
+                    }
+                    if changed {
+                        self.request_redraw();
+                    }
+                }
+            }
             LumenEvent::HoverDwell {
                 generation,
                 kind,
@@ -12477,6 +12619,7 @@ impl App {
             git_branch,
             cursor_pos_px: None,
             mouse_dragging: false,
+            drag_scroll_active: false,
             last_click_time: None,
             last_click_char: None,
             last_click_pane: None,
@@ -12590,6 +12733,7 @@ impl App {
                 | Ok(LumenEvent::HoverResult { .. })
                 | Ok(LumenEvent::CompletionDwell { .. })
                 | Ok(LumenEvent::HoverDwell { .. })
+                | Ok(LumenEvent::DragScrollTick)
                 | Ok(LumenEvent::PrepareRenameResult { .. })
                 | Ok(LumenEvent::RenameResult { .. })
                 | Ok(LumenEvent::DocumentSymbolsResult { .. })
