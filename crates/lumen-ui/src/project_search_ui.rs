@@ -38,6 +38,9 @@ pub struct SidebarModeSwitcherLayout {
     pub files_text_origin_px: [f32; 2],
     pub search_text_origin_px: [f32; 2],
     pub projects_text_origin_px: [f32; 2],
+    pub files_bounds_px: [i32; 4],
+    pub search_bounds_px: [i32; 4],
+    pub projects_bounds_px: [i32; 4],
     pub bounds_px: [i32; 4],
 }
 
@@ -112,6 +115,19 @@ impl SidebarModeSwitcherLayout {
         let search_text_origin_px = center_origin(search_tab_rect_px, label_ws[1]);
         let projects_text_origin_px = center_origin(projects_tab_rect_px, label_ws[2]);
 
+        let tab_bounds = |rect: [f32; 4]| -> [i32; 4] {
+            let pad = (2.0 * scale).round();
+            let rect_right = rect[0] + rect[2];
+            let t_left = (rect[0] + pad).min(rect_right).round() as i32;
+            let t_top = rect[1].round() as i32;
+            let t_right = ((rect_right - pad).max(rect[0]).round() as i32).max(t_left);
+            let t_bottom = ((rect[1] + rect[3]).round() as i32).max(t_top);
+            [t_left, t_top, t_right, t_bottom]
+        };
+        let files_bounds_px = tab_bounds(files_tab_rect_px);
+        let search_bounds_px = tab_bounds(search_tab_rect_px);
+        let projects_bounds_px = tab_bounds(projects_tab_rect_px);
+
         let left = bar_x.round() as i32;
         let top = bar_y.round() as i32;
         let right = ((bar_x + bar_w).round() as i32).max(left);
@@ -127,6 +143,9 @@ impl SidebarModeSwitcherLayout {
             files_text_origin_px,
             search_text_origin_px,
             projects_text_origin_px,
+            files_bounds_px,
+            search_bounds_px,
+            projects_bounds_px,
             bounds_px: [left, top, right, bottom],
         })
     }

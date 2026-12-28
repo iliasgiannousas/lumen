@@ -1204,8 +1204,10 @@ impl GpuRenderer {
                 let row_attrs = Attrs::new()
                     .family(Family::Monospace)
                     .color(color.to_glyphon());
+                let row_pad_x = (crate::sidebar::SIDEBAR_PAD_X_LOGICAL * scale).round();
                 let row_logical_w =
-                    ((metrics.sidebar_w_px - row.text_origin_px[0]).max(1.0) / scale).max(1.0);
+                    (((metrics.sidebar_w_px - row_pad_x) - row.text_origin_px[0]).max(1.0) / scale)
+                        .max(1.0);
                 let buf = &mut self.sidebar_row_buffers[idx];
                 buf.set_size(Some(row_logical_w), Some(LINE_HEIGHT_LOGICAL));
                 buf.set_text(&row.display_text, &row_attrs, Shaping::Advanced, None);
@@ -2924,12 +2926,6 @@ impl GpuRenderer {
         );
 
         if let Some(ref sw) = switcher_layout {
-            let sw_bounds = TextBounds {
-                left: sw.bounds_px[0],
-                top: sw.bounds_px[1],
-                right: sw.bounds_px[2],
-                bottom: sw.bounds_px[3],
-            };
             let files_color = if sidebar_mode == SidebarMode::Files {
                 resolved_theme.accent_soft
             } else {
@@ -2950,7 +2946,12 @@ impl GpuRenderer {
                 left: sw.files_text_origin_px[0],
                 top: sw.files_text_origin_px[1],
                 scale,
-                bounds: sw_bounds,
+                bounds: TextBounds {
+                    left: sw.files_bounds_px[0],
+                    top: sw.files_bounds_px[1],
+                    right: sw.files_bounds_px[2],
+                    bottom: sw.files_bounds_px[3],
+                },
                 default_color: files_color.to_glyphon(),
                 custom_glyphs: &[],
             });
@@ -2959,7 +2960,12 @@ impl GpuRenderer {
                 left: sw.search_text_origin_px[0],
                 top: sw.search_text_origin_px[1],
                 scale,
-                bounds: sw_bounds,
+                bounds: TextBounds {
+                    left: sw.search_bounds_px[0],
+                    top: sw.search_bounds_px[1],
+                    right: sw.search_bounds_px[2],
+                    bottom: sw.search_bounds_px[3],
+                },
                 default_color: search_color.to_glyphon(),
                 custom_glyphs: &[],
             });
@@ -2968,7 +2974,12 @@ impl GpuRenderer {
                 left: sw.projects_text_origin_px[0],
                 top: sw.projects_text_origin_px[1],
                 scale,
-                bounds: sw_bounds,
+                bounds: TextBounds {
+                    left: sw.projects_bounds_px[0],
+                    top: sw.projects_bounds_px[1],
+                    right: sw.projects_bounds_px[2],
+                    bottom: sw.projects_bounds_px[3],
+                },
                 default_color: projects_color.to_glyphon(),
                 custom_glyphs: &[],
             });

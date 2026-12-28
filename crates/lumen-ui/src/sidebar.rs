@@ -163,8 +163,9 @@ impl SidebarLayout {
 
         let left = metrics.sidebar_rect_px[0].round() as i32;
         let top = top_y_px.round() as i32;
-        let right =
-            ((metrics.sidebar_rect_px[0] + metrics.sidebar_rect_px[2]).round() as i32).max(left);
+        let right = ((metrics.sidebar_rect_px[0] + metrics.sidebar_rect_px[2] - pad_x_px).round()
+            as i32)
+            .max(left);
         let bottom = (metrics.editor_bottom_y_px.round() as i32).max(top);
 
         Some(Self {

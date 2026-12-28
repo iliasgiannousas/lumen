@@ -390,6 +390,32 @@ fn sidebar_mode_switcher_and_sidebar_below_y_layout() {
         SidebarLayout::max_visible_rows_below_y(&m, content_top)
             <= SidebarLayout::max_visible_rows(&m)
     );
+    assert!(
+        sb.bounds_px[2] < (m.sidebar_rect_px[0] + m.sidebar_rect_px[2]).round() as i32,
+        "sidebar text bounds should leave right padding before the sidebar border"
+    );
+
+    for width in [192.0_f32, 240.0, 320.0] {
+        for scale in [1.0_f64, 1.5, 2.0] {
+            let mut v = EditorView::new(1280, 720, scale);
+            v.set_sidebar(true, width);
+            let vm = v.metrics(10);
+            let sw = SidebarModeSwitcherLayout::compute(&vm, SidebarMode::Files).unwrap();
+            assert_bounds_valid(sw.files_bounds_px, "sw.files_bounds");
+            assert_bounds_valid(sw.search_bounds_px, "sw.search_bounds");
+            assert_bounds_valid(sw.projects_bounds_px, "sw.projects_bounds");
+            assert!(sw.files_bounds_px[0] >= sw.bounds_px[0]);
+            assert!(sw.projects_bounds_px[2] <= sw.bounds_px[2]);
+            assert!(
+                sw.files_bounds_px[2] <= sw.search_bounds_px[0],
+                "Files tab text bounds must not overlap Search tab text bounds"
+            );
+            assert!(
+                sw.search_bounds_px[2] <= sw.projects_bounds_px[0],
+                "Search tab text bounds must not overlap Projects tab text bounds"
+            );
+        }
+    }
 }
 
 #[test]
